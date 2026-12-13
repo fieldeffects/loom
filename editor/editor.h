@@ -102,6 +102,8 @@ typedef struct {
     bool        painting;      ///< LMB/RMB held down on the viewport.
     uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
 
+    bool        input_dirty;  ///< An input callback fired since the last frame.
+
     uint32_t    pending_w;    ///< Pending framebuffer resize (0 = none).
     uint32_t    pending_h;
 } Editor;
@@ -227,11 +229,11 @@ static inline void editor_window_to_field(const Editor* restrict ed, GLFWwindow*
     *fy = (int)(y * sy);
 }
 
-static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
-    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+/** @brief Cursor logic in field coords (shared by the GLFW callback and the
+ *         LOOM_TEST_WIGGLE debug hook). */
+static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     Field* f = ed->field;
-    int fx, fy;
-    editor_window_to_field(ed, window, x, y, &fx, &fy);
+    ed->input_dirty = true;
     if (f->drag)
         field_hit_test_drag(f, fx, fy);
     else
@@ -240,6 +242,13 @@ static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
         field_viewport_hover(ed->viewport, fx, fy);
         if (ed->painting) editor_apply_paint(ed, fx, fy);  /* drag-paint */
     }
+}
+
+static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
+    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    int fx, fy;
+    editor_window_to_field(ed, window, x, y, &fx, &fy);
+    editor_cursor_at(ed, fx, fy);
 }
 
 static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm) {
@@ -265,6 +274,7 @@ static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
 
 static void editor_mouse_cb(GLFWwindow* window, int button, int action, int /*mods*/) {
     auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    ed->input_dirty = true;
     double x, y;
     glfwGetCursorPos(window, &x, &y);
     int fx, fy;
@@ -279,6 +289,7 @@ static void editor_mouse_cb(GLFWwindow* window, int button, int action, int /*mo
 
 static void editor_scroll_cb(GLFWwindow* window, double dx, double dy) {
     auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    ed->input_dirty = true;
     double x, y;
     glfwGetCursorPos(window, &x, &y);
     int fx, fy;
@@ -287,6 +298,8 @@ static void editor_scroll_cb(GLFWwindow* window, double dx, double dy) {
 }
 
 static void editor_key_cb(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
+    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    ed->input_dirty = true;
     if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
         glfwSetWindowShouldClose(window, GLFW_TRUE);
 }
@@ -447,67 +460,38 @@ static int editor_run(uint32_t w, uint32_t h) {
     double fps_t0 = glfwGetTime();
     int    fps_frames = 0;
 
+    /* Frame pacing: the Vulkan backend prefers MAILBOX (never blocks), so cap
+     * the active loop at the monitor refresh rate (fallback 60 Hz) — otherwise
+     * continuous editing spins at 100% CPU. Idle frames are throttled separately
+     * below via glfwWaitEventsTimeout. */
+    int refresh = 60;
+    const GLFWvidmode* vm = glfwGetVideoMode(glfwGetPrimaryMonitor());
+    if (vm && vm->refreshRate > 0) refresh = vm->refreshRate;
+    const double frame_interval = 1.0 / (double)refresh;
+    double next_frame = glfwGetTime() + frame_interval;
+    fprintf(stderr, "[render] frame pacing: %d Hz (interval %.2f ms)\n", refresh, frame_interval * 1000.0);
+
     while (!glfwWindowShouldClose(ed.window)) {
-        /* Non-blocking poll: the loop presents every iteration (paced by the
-         * swapchain), so the FPS counter reflects the real render rate. */
-        glfwPollEvents();
+        const double iter_t0 = glfwGetTime();
+        /* Idle throttle: the Vulkan backend prefers MAILBOX present mode
+         * (field/backend/vulkan_backend.h), so vkAcquireNextImageKHR never
+         * blocks and an unconditional present loop spins at 100% CPU even when
+         * nothing changes. When there is no work (no input, no repaint request,
+         * no pending resize) block on events instead of presenting. */
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0;
+        if (had_work) {
+            /* pace active frames to the refresh rate; events are still
+             * processed while waiting, so input latency stays <= 1 frame */
+            const double wait = next_frame - glfwGetTime();
+            if (wait > 0.0) glfwWaitEventsTimeout(wait); else glfwPollEvents();
+        } else {
+            glfwWaitEventsTimeout(0.1);
+        }
         editor_apply_pending_resize(&ed);
         field_new_frame(ed.field);
 
-        /* CPU-side redraw only when something changed; the present happens
-         * every iteration. */
-        const bool scene = ed.field->repaint;
-        if (scene)
-            field_draw_scene(ed.field);
-
-        uint32_t image_index;
-        if (!renderer_begin_frame(&ed.renderer, &image_index)) {
-            /* Swapchain out of date (window resized underneath us):
-             * resync field+renderer to the real framebuffer size. */
-            int fw = 0, fh = 0;
-            glfwGetFramebufferSize(ed.window, &fw, &fh);
-            if (fw > 0 && fh > 0) { ed.pending_w = (uint32_t)fw; ed.pending_h = (uint32_t)fh; }
-            fprintf(stderr, "[render] begin_frame out-of-date, resync to %dx%d\n", fw, fh);
-            editor_apply_pending_resize(&ed);
-            continue;
-        }
-        /* Dirty-rect uploads record into the per-frame command buffer, which
-         * begin_frame has just reset+begun — so they MUST come after
-         * begin_frame and before the render pass (copies are illegal inside
-         * it). Same order as the field_glfw host. */
-        if (scene)
-            editor_upload_dirty(&ed);
-        renderer_begin_render(&ed.renderer, image_index);
-        renderer_draw_layer(&ed.renderer, R_LAYER_BG);
-        renderer_draw_layer(&ed.renderer, R_LAYER_NG);
-        renderer_draw_layer(&ed.renderer, R_LAYER_FG);
-        renderer_draw_layer(&ed.renderer, R_LAYER_TL);
-        if (ed.field->staging)
-            renderer_draw_layer(&ed.renderer, R_LAYER_ST);
-        renderer_end_frame(&ed.renderer, image_index);
-
-        static int presented = 0;
-        ++presented;
-        if (presented % 60 == 1)
-            fprintf(stderr, "[render] presented #%d at %ux%u\n", presented, ed.renderer.width, ed.renderer.height);
-
-        /* FPS: presented frames over the elapsed window -> toolbar textbox. */
-        ++fps_frames;
-        {
-            const double now = glfwGetTime();
-            if (now - fps_t0 >= 0.5) {
-                char buf[TEXTBOX_SIZE];
-                snprintf(buf, sizeof buf, "FPS %.0f", (double)fps_frames / (now - fps_t0));
-                field_set_text_data(ed.fps_box, buf);
-                ed.field->repaint = true;   /* redraw the label next frame */
-                fps_frames = 0;
-                fps_t0 = now;
-            }
-        }
-
-        /* Debug hooks (headless CI / smoke tests), evaluated per presented frame:
-         *   LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after frame 2
-         *   LOOM_DUMP_FRAME=<path>       — dump composited layers every frame */
+        /* Debug hook: LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after
+         * iteration 2 (runs even when idle so tests stay deterministic). */
         static int frame_no = 0;
         ++frame_no;
         if (frame_no == 2) {
@@ -525,6 +509,111 @@ static int editor_run(uint32_t w, uint32_t h) {
                 }
             }
         }
+
+        /* Debug hook: LOOM_TEST_WIGGLE=1 — simulate continuous drag-painting:
+         * press LMB at frame 3, move the cursor in a small circle every frame
+         * until frame 300, then release. Exercises the full
+         * edit → repaint → upload → present path under load. */
+        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_WIGGLE")) {
+            const int cx = 640 + (int)(20.0 * cos(frame_no * 0.3));
+            const int cy = 650 + (int)(15.0 * sin(frame_no * 0.3));
+            if (frame_no == 3) editor_press(&ed, cx, cy, LMB);
+            else                editor_cursor_at(&ed, cx, cy);
+            if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
+            /* synthetic input bypasses GLFW — wake the idle wait so the test
+             * behaves like real mouse movement */
+            glfwPostEmptyEvent();
+        }
+
+        /* Idle: no input and nothing to repaint — skip draw/upload/present. */
+        const bool active = ed.input_dirty || ed.field->repaint;
+        ed.input_dirty = false;
+        if (!active) {
+            /* keep the FPS window honest across idle gaps */
+            fps_frames = 0;
+            fps_t0 = glfwGetTime();
+            continue;
+        }
+
+        /* CPU-side redraw only when something changed. */
+        const bool scene = ed.field->repaint;
+        double t_draw = 0, t_up = 0, t_present = 0;
+        const bool prof = getenv("LOOM_PROFILE") != nullptr;
+        if (scene) {
+            const double t0 = glfwGetTime();
+            field_draw_scene(ed.field);
+            t_draw = glfwGetTime() - t0;
+        }
+
+        uint32_t image_index;
+        double t_begin = 0;
+        {
+            const double t0 = prof ? glfwGetTime() : 0.0;
+            const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
+            if (prof) t_begin = glfwGetTime() - t0;
+            if (!ok) {
+                /* Swapchain out of date (window resized underneath us):
+                 * resync field+renderer to the real framebuffer size. */
+                int fw = 0, fh = 0;
+                glfwGetFramebufferSize(ed.window, &fw, &fh);
+                if (fw > 0 && fh > 0) { ed.pending_w = (uint32_t)fw; ed.pending_h = (uint32_t)fh; }
+                fprintf(stderr, "[render] begin_frame out-of-date, resync to %dx%d\n", fw, fh);
+                editor_apply_pending_resize(&ed);
+                continue;
+            }
+        }
+        /* Dirty-rect uploads record into the per-frame command buffer, which
+         * begin_frame has just reset+begun — so they MUST come after
+         * begin_frame and before the render pass (copies are illegal inside
+         * it). Same order as the field_glfw host. */
+        if (scene) {
+            const double t0 = glfwGetTime();
+            editor_upload_dirty(&ed);
+            t_up = glfwGetTime() - t0;
+        }
+        renderer_begin_render(&ed.renderer, image_index);
+        renderer_draw_layer(&ed.renderer, R_LAYER_BG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_FG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_TL);
+        if (ed.field->staging)
+            renderer_draw_layer(&ed.renderer, R_LAYER_ST);
+        {
+            const double t0 = glfwGetTime();
+            renderer_end_frame(&ed.renderer, image_index);
+            t_present = glfwGetTime() - t0;
+        }
+        next_frame = glfwGetTime() + frame_interval;
+        if (prof) {
+            static int prof_n = 0;
+            if (++prof_n % 30 == 1)
+                fprintf(stderr, "[prof] iter %.1f ms  begin %.1f ms  draw %.1f ms  upload %.1f ms  present %.1f ms  scene=%d\n",
+                        (glfwGetTime() - iter_t0) * 1e3, t_begin * 1e3, t_draw * 1e3, t_up * 1e3, t_present * 1e3, (int)scene);
+        }
+
+        static int presented = 0;
+        ++presented;
+        if (presented % 60 == 1)
+            fprintf(stderr, "[render] presented #%d at %ux%u\n", presented, ed.renderer.width, ed.renderer.height);
+
+        /* FPS: presented frames over the elapsed window -> toolbar textbox. */
+        ++fps_frames;
+        {
+            const double now = glfwGetTime();
+            if (now - fps_t0 >= 0.5) {
+                char buf[TEXTBOX_SIZE];
+                const double fps = (double)fps_frames / (now - fps_t0);
+                snprintf(buf, sizeof buf, "FPS %.0f", fps);
+                fprintf(stderr, "[fps] %.0f\n", fps);
+                field_set_text_data(ed.fps_box, buf);
+                ed.field->repaint = true;   /* redraw the label next frame */
+                fps_frames = 0;
+                fps_t0 = now;
+            }
+        }
+
+        /* Debug hook: LOOM_DUMP_FRAME=<path> — dump composited layers every
+         * presented frame (smoke tests). */
         {
             const char* p = getenv("LOOM_DUMP_FRAME");
             if (p) {

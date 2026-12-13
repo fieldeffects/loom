@@ -27,6 +27,9 @@
 #include "../field/field.h"
 #include "voxel.h"
 
+#include <math.h>
+#include <string.h>
+
 /** @brief Pick-buffer value meaning "no voxel at this pixel". */
 #define FIELD_VIEWPORT_PICK_NONE 0xFFFFFFFFu
 
@@ -193,8 +196,11 @@ static void field_viewport_fill_quad(Frame* restrict frame, const Viewport* rest
         int x0 = (int)ceilf(xmin), x1 = (int)floorf(xmax);
         if (x0 < (int)bounds->l) x0 = (int)bounds->l;
         if (x1 > (int)bounds->r) x1 = (int)bounds->r;
+        if (x0 > x1) continue;
+        /* rows/columns are pre-clamped to the (in-frame) bounds — direct writes */
+        uint32_t* restrict row = frame->data + (uint32_t)y * frame->width;
         for (int x = x0; x <= x1; ++x) {
-            field_frame_set(frame, (uint32_t)x, (uint32_t)y, colour);
+            row[x] = colour;
             if (pick_idx != FIELD_VIEWPORT_PICK_NONE && ext->pick) {
                 const uint32_t li = (uint32_t)(y - bounds->t) * (bounds->r - bounds->l + 1)
                                   + (uint32_t)(x - bounds->l);
@@ -205,6 +211,55 @@ static void field_viewport_fill_quad(Frame* restrict frame, const Viewport* rest
             }
         }
     }
+}
+
+/** @brief Fast filled rect: one dirty-mark + direct row writes.
+ *  @details field_draw_ltrb_f does a bounds-checked field_frame_set per pixel;
+ *          at fullscreen sizes that per-pixel overhead dominates. Here the
+ *          rect is clamped once and rows are written through a hoisted pointer. */
+static void field_viewport_fill_rect(Frame* restrict frame, const ltrb32u* restrict b,
+                                     uint32_t colour) {
+    int32_t l = (int32_t)b->l, t = (int32_t)b->t, r = (int32_t)b->r, bb = (int32_t)b->b;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r >= (int32_t)frame->width)  r  = (int32_t)frame->width - 1;
+    if (bb >= (int32_t)frame->height) bb = (int32_t)frame->height - 1;
+    if (l > r || t > bb) return;
+    field_frame_mark(frame, l, t, r, bb);
+    const uint32_t w = frame->width;
+    for (int32_t y = t; y <= bb; ++y) {
+        uint32_t* restrict row = frame->data + (uint32_t)y * w;
+        for (int32_t x = l; x <= r; ++x) row[x] = colour;
+    }
+}
+
+/** @brief Fast 1px line (DDA over the segment length, direct writes).
+ *  @details field_draw_segment_aa iterates the segment's whole bounding box
+ *          with a sqrtf per pixel — for long diagonal grid lines across a
+ *          fullscreen viewport that is millions of pixels per line. This
+ *          walks only the ~length pixels of the segment itself. */
+static void field_viewport_draw_line(Frame* restrict frame, const ltrb32u* restrict b,
+                                     float x0, float y0, float x1, float y1, uint32_t colour) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len = sqrtf(dx * dx + dy * dy);
+    const int steps = (int)ceilf(len) + 1;
+    if (steps <= 0) return;
+    const uint32_t w = frame->width;
+    for (int i = 0; i <= steps; ++i) {
+        const float fi = (float)i / (float)steps;
+        const int32_t px = (int32_t)floorf(x0 + dx * fi);
+        const int32_t py = (int32_t)floorf(y0 + dy * fi);
+        if (px < (int32_t)b->l || px > (int32_t)b->r || py < (int32_t)b->t || py > (int32_t)b->b)
+            continue;
+        if ((uint32_t)px < frame->width && (uint32_t)py < frame->height)
+            frame->data[(uint32_t)py * w + (uint32_t)px] = colour;
+    }
+    /* one dirty-mark for the whole line (field_frame_mark clamps to the frame) */
+    const int32_t l = (int32_t)floorf(fminf(x0, x1)) - 1;
+    const int32_t t = (int32_t)floorf(fminf(y0, y1)) - 1;
+    const int32_t r = (int32_t)ceilf(fmaxf(x0, x1)) + 1;
+    const int32_t bb = (int32_t)ceilf(fmaxf(y0, y1)) + 1;
+    field_frame_mark(frame, l, t, r, bb);
 }
 
 /* qsort_r is not portable; sort an index permutation with a static key ptr. */
@@ -224,47 +279,65 @@ static void field_viewport_draw(Entity* restrict entity) {
     Frame* restrict layer = field->layer[NG];
     const ltrb32u* restrict b = &entity->bounds;
 
-    /* Opaque viewport background over the BG grid. */
-    field_draw_ltrb_f(layer, b, VP_BACKGROUND);
+    /* Opaque viewport background over the BG grid (fast direct fill). */
+    field_viewport_fill_rect(layer, b, VP_BACKGROUND);
 
     /* Clear pick buffer. */
     if (ext->pick)
-        for (uint32_t i = 0; i < ext->pick_cap; ++i) ext->pick[i] = FIELD_VIEWPORT_PICK_NONE;
+        memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
 
-    /* Ground grid on the z = 0 plane (no picking). */
+    /* Ground grid on the z = 0 plane (no picking) — fast 1px lines; the
+     * field_draw_segment_aa bbox walk is far too slow for fullscreen diagonals. */
     if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
         for (int32_t gx = ext->bx0; gx <= ext->bx1; ++gx) {
             float x0, y0, x1, y1;
             field_viewport_project(entity, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
             field_viewport_project(entity, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
-            field_draw_segment_aa(layer, x0, y0, x1, y1, 1.0f, VP_GRID);
+            field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
         }
         for (int32_t gy = ext->by0; gy <= ext->by1; ++gy) {
             float x0, y0, x1, y1;
             field_viewport_project(entity, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
             field_viewport_project(entity, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
-            field_draw_segment_aa(layer, x0, y0, x1, y1, 1.0f, VP_GRID);
+            field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
         }
     }
 
-    /* Collect occupied cells inside the edit bounds. */
+    /* Collect occupied cells inside the edit bounds. Iterate only the world's
+     * allocated chunks overlapping the bounds (direct array reads) instead of
+     * probing the chunk hash for every cell in the bounds volume. */
     VoxelWorld* w = field_viewport_world;
     ext->cell_count = 0;
     if (w) {
-        for (int32_t z = ext->bz0; z < ext->bz1; ++z)
-            for (int32_t y = ext->by0; y < ext->by1; ++y)
-                for (int32_t x = ext->bx0; x < ext->bx1; ++x) {
-                    if (!voxel_occupied(w, x, y, z)) continue;
-                    if (ext->cell_count == ext->cell_cap) {
-                        ext->cell_cap *= 2;
-                        ext->cell = realloc(ext->cell, (size_t)ext->cell_cap * sizeof(VoxelCoord));
-                        ext->key  = realloc(ext->key, (size_t)ext->cell_cap * sizeof(double));
+        for (uint32_t ci = 0; ci < w->chunk_count; ++ci) {
+            const VoxelCoord cc = w->chunk_coords[ci];
+            const int32_t cx0 = cc.x * VOXEL_CHUNK_SIZE;
+            const int32_t cy0 = cc.y * VOXEL_CHUNK_SIZE;
+            const int32_t cz0 = cc.z * VOXEL_CHUNK_SIZE;
+            const int32_t ox0 = cx0 > ext->bx0 ? cx0 : ext->bx0;
+            const int32_t oy0 = cy0 > ext->by0 ? cy0 : ext->by0;
+            const int32_t oz0 = cz0 > ext->bz0 ? cz0 : ext->bz0;
+            const int32_t ox1 = cx0 + VOXEL_CHUNK_SIZE < ext->bx1 ? cx0 + VOXEL_CHUNK_SIZE : ext->bx1;
+            const int32_t oy1 = cy0 + VOXEL_CHUNK_SIZE < ext->by1 ? cy0 + VOXEL_CHUNK_SIZE : ext->by1;
+            const int32_t oz1 = cz0 + VOXEL_CHUNK_SIZE < ext->bz1 ? cz0 + VOXEL_CHUNK_SIZE : ext->bz1;
+            if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) continue;
+            const uint8_t* mat = w->chunks[ci].material;
+            for (int32_t z = oz0; z < oz1; ++z)
+                for (int32_t y = oy0; y < oy1; ++y)
+                    for (int32_t x = ox0; x < ox1; ++x) {
+                        const uint32_t li = voxel_chunk_index(x - cx0, y - cy0, z - cz0);
+                        if (!mat[li]) continue;
+                        if (ext->cell_count == ext->cell_cap) {
+                            ext->cell_cap *= 2;
+                            ext->cell = realloc(ext->cell, (size_t)ext->cell_cap * sizeof(VoxelCoord));
+                            ext->key  = realloc(ext->key, (size_t)ext->cell_cap * sizeof(double));
+                        }
+                        const uint32_t i = ext->cell_count++;
+                        ext->cell[i] = (VoxelCoord){ x, y, z };
+                        /* Depth along the view ray (1, 1, 2*VS/ES); larger = nearer. */
+                        ext->key[i] = (double)x + (double)y + (double)z * (2.0 * VP_VS / VP_ES);
                     }
-                    const uint32_t i = ext->cell_count++;
-                    ext->cell[i] = (VoxelCoord){ x, y, z };
-                    /* Depth along the view ray (1, 1, 2*VS/ES); larger = nearer. */
-                    ext->key[i] = (double)x + (double)y + (double)z * (2.0 * VP_VS / VP_ES);
-                }
+        }
     }
 
     /* Painter's algorithm: far cells first. */
@@ -344,28 +417,27 @@ static void field_viewport_draw(Entity* restrict entity) {
                     break;
             }
             for (int e = 0; e < 4; ++e)
-                field_draw_segment_aa(layer, p[e][0], p[e][1], p[(e + 1) & 3][0], p[(e + 1) & 3][1],
-                                      0.75f, VP_HIGHLIGHT);
+                field_viewport_draw_line(layer, b, p[e][0], p[e][1], p[(e + 1) & 3][0], p[(e + 1) & 3][1],
+                                         VP_HIGHLIGHT);
         }
     }
 
-    /* This entity fills all of NG; re-flag every other entity so panels and
-     * widgets drawn after it (higher node indices) are repainted on top in
-     * the same field_draw_scene pass. */
-    for (uint32_t n = 0; n < field->nodes; ++n) {
+    /* This entity fills all of NG opaquely, so anything drawn BEFORE it in
+     * field_draw_scene (lower node indices — the root canvas and this node's
+     * own ST_NODE frame) is covered anyway; do not re-flag them (that would
+     * repaint a fullscreen grey panel + the whole BG grid under the viewport
+     * on every scene). Re-flag only nodes drawn AFTER this one so panels and
+     * widgets on top repaint in the same pass. The frame still repaints
+     * together with the viewport whenever it is flagged externally (resize
+     * flags all entities) — this entity sits later in the same node, so it
+     * always draws on top in that pass and the screen cannot go grey. */
+    const uint32_t self_n = (uint32_t)(entity->parent - field->node);
+    for (uint32_t n = self_n + 1; n < field->nodes; ++n) {
         if (!field->node[n].visible) continue;
-        for (uint32_t i = 0; i < field->node[n].entities; ++i) {
-            auto e = &field->node[n].at[i];
-            if (e != entity) e->repaint = true;
-        }
+        for (uint32_t i = 0; i < field->node[n].entities; ++i)
+            field->node[n].at[i].repaint = true;
     }
-    /* Keep this entity dirty. The viewport node's ST_NODE frame paints an
-     * opaque grey panel over the whole NG layer whenever it repaints
-     * (resize, FPS text tick, hit tests...), and this entity — drawn after the
-     * frame within the same node — must redraw on top in the same pass or the
-     * screen goes grey. field_draw_scene only runs when field->repaint is
-     * set, so staying dirty costs nothing on unchanged frames. */
-    entity->repaint = true;
+    entity->repaint = false;
 }
 
 /**

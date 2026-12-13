@@ -10,6 +10,8 @@
 
 This project builds an **engine**. The engine provides: platform integration, rendering, a volumetric voxel-field world, ECS, a scripting content plane, and asset/tooling infrastructure. Game design, content, and tuning live on the game side and in S7 data; they are not the engine's concern except where the engine must expose capability.
 
+**Speed is the main purpose of this engine.** The world will hold a vast amount of voxels, so every subsystem — field storage, SDF maintenance, raymarching, editing — must be built and kept fast: cache-friendly cell layout, bounded dirty-region recompute, per-cell/per-pixel work in C (never Scheme), and optimization driven by profiling (Tracy), not speculation. When a design choice trades clarity for speed in a hot path, choose speed and document the cost; when it trades speed for clarity in a cold path, choose clarity.
+
 ---
 
 ## 2. Technology Decisions
