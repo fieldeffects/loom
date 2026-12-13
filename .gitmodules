@@ -1,3 +1,9 @@
 [submodule "field"]
 	path = field
 	url = https://github.com/fieldeffects/field.git
+[submodule "plane"]
+	path = plane
+	url = https://github.com/fieldeffects/plane.git
+[submodule "manifold"]
+	path = manifold
+	url = https://github.com/fieldeffects/manifold.git
