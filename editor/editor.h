@@ -99,8 +99,20 @@ typedef struct {
     GLFWwindow* window;
     RendererContext renderer;
 
-    bool        painting;      ///< LMB/RMB held down on the viewport.
+    bool        painting;      ///< LMB/RMB held down on the viewport (paint mode).
     uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
+
+    /** @brief Drag modes — what a held mouse button does on the viewport. */
+    enum {
+        DRAG_NONE = 0,
+        DRAG_PAINT,            ///< LMB/RMB — add/delete voxels
+        DRAG_ROTATE,           ///< ALT + LMB — rotate the scene
+        DRAG_SCALE,            ///< SHIFT + LMB — scale the scene
+        DRAG_PAN,              ///< MMB — move around
+    };
+    int      drag_mode;        ///< Active DRAG_* while a button is held.
+    uint32_t drag_button;       ///< The button that started the drag.
+    int      last_fx, last_fy; ///< Previous cursor position (field coords, for deltas).
 
     bool        input_dirty;  ///< An input callback fired since the last frame.
 
@@ -229,6 +241,34 @@ static inline void editor_window_to_field(const Editor* restrict ed, GLFWwindow*
     *fy = (int)(y * sy);
 }
 
+/** @brief Apply a view-transform drag (rotate / scale / pan) by the cursor
+ *         delta since the last event. */
+static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
+    auto ext = (Viewport*)ed->viewport->extension;
+    const int dx = fx - ed->last_fx;
+    const int dy = fy - ed->last_fy;
+    switch (ed->drag_mode) {
+        case DRAG_ROTATE:
+            ext->rot += (float)dx * 0.01f;
+            break;
+        case DRAG_SCALE: {
+            float z = ext->zoom * expf((float)-dy * 0.004f);
+            if (z < 0.2f) z = 0.2f;
+            if (z > 16.0f) z = 16.0f;
+            ext->zoom = z;
+            break;
+        }
+        case DRAG_PAN:
+            ext->pan_x += (float)dx;
+            ext->pan_y += (float)dy;
+            break;
+        default:
+            break;
+    }
+    ed->viewport->repaint = true;
+    ed->field->repaint = true;
+}
+
 /** @brief Cursor logic in field coords (shared by the GLFW callback and the
  *         LOOM_TEST_WIGGLE debug hook). */
 static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
@@ -240,8 +280,13 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
         field_hit_test(f, fx, fy);
     if (editor_over_viewport(ed, fx, fy)) {
         field_viewport_hover(ed->viewport, fx, fy);
-        if (ed->painting) editor_apply_paint(ed, fx, fy);  /* drag-paint */
+        if (ed->drag_mode == DRAG_PAINT)
+            editor_apply_paint(ed, fx, fy);              /* drag-paint */
+        else if (ed->drag_mode != DRAG_NONE)
+            editor_apply_view_drag(ed, fx, fy);          /* rotate/scale/pan */
     }
+    ed->last_fx = fx;
+    ed->last_fy = fy;
 }
 
 static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
@@ -251,28 +296,40 @@ static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
     editor_cursor_at(ed, fx, fy);
 }
 
-static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm) {
+static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, int mods) {
     Field* f = ed->field;
     const uint32_t sc = field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y);
     const uint32_t sn = field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y);
     field_hit_test_down(f, x, y, bm);
     if (f->pressed == ed->viewport) {
-        ed->painting = true;
-        ed->paint_button = bm;
-        editor_apply_paint(ed, x, y);
+        ed->last_fx = x;
+        ed->last_fy = y;
+        ed->drag_button = bm;
+        if (bm == MMB)                                          ed->drag_mode = DRAG_PAN;
+        else if (bm == LMB && (mods & GLFW_MOD_ALT))            ed->drag_mode = DRAG_ROTATE;
+        else if (bm == LMB && (mods & GLFW_MOD_SHIFT))          ed->drag_mode = DRAG_SCALE;
+        else if (bm == LMB || bm == RMB) {
+            ed->drag_mode = DRAG_PAINT;
+            ed->painting = true;
+            ed->paint_button = bm;
+            editor_apply_paint(ed, x, y);
+        }
     }
-    fprintf(stderr, "[input] press bm=%u at %d,%d SC=%u SN=%u pressed_vp=%d occupied=%llu field=%ux%u vp=%ux%u\n",
-            bm, x, y, sc, sn, f->pressed == ed->viewport,
+    fprintf(stderr, "[input] press bm=%u at %d,%d SC=%u SN=%u pressed_vp=%d mode=%d occupied=%llu field=%ux%u vp=%ux%u\n",
+            bm, x, y, sc, sn, f->pressed == ed->viewport, ed->drag_mode,
             (unsigned long long)voxel_occupied_count(&ed->world),
             f->width, f->height, ed->viewport->width, ed->viewport->height);
 }
 
 static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
     field_hit_test_up(ed->field, x, y, bm);
-    if (bm == ed->paint_button) ed->painting = false;
+    if (bm == ed->drag_button) {
+        ed->drag_mode = DRAG_NONE;
+        ed->painting = false;
+    }
 }
 
-static void editor_mouse_cb(GLFWwindow* window, int button, int action, int /*mods*/) {
+static void editor_mouse_cb(GLFWwindow* window, int button, int action, int mods) {
     auto ed = (Editor*)glfwGetWindowUserPointer(window);
     ed->input_dirty = true;
     double x, y;
@@ -282,7 +339,7 @@ static void editor_mouse_cb(GLFWwindow* window, int button, int action, int /*mo
     uint32_t bm = button == GLFW_MOUSE_BUTTON_LEFT  ? LMB :
                   button == GLFW_MOUSE_BUTTON_RIGHT ? RMB : MMB;
     if (action == GLFW_PRESS)
-        editor_press(ed, fx, fy, bm);
+        editor_press(ed, fx, fy, bm, mods);
     else if (action == GLFW_RELEASE)
         editor_release(ed, fx, fy, bm);
 }
@@ -501,11 +558,30 @@ static int editor_run(uint32_t w, uint32_t h) {
                 char btn[8] = {0};
                 if (sscanf(click, "%d,%d,%7s", &cx, &cy, btn) == 3) {
                     const uint32_t bm = strcmp(btn, "RMB") == 0 ? RMB : LMB;
-                    editor_press(&ed, cx, cy, bm);
+                    editor_press(&ed, cx, cy, bm, 0);
                     editor_release(&ed, cx, cy, bm);
                     ed.field->repaint = true;   /* repaint so the next frame shows the edit */
                     printf("[editor] injected click %d,%d %s (occupied=%llu)\n", cx, cy, btn,
                            (unsigned long long)voxel_occupied_count(&ed.world));
+                }
+            }
+        }
+
+        /* Debug hook: LOOM_TEST_VIEW=rot,zoom,panx,pany — set the viewport view
+         * transform after iteration 2 (smoke-test rotate/scale/pan rendering). */
+        if (frame_no == 2) {
+            const char* v = getenv("LOOM_TEST_VIEW");
+            if (v) {
+                float rot = 0, zoom = 1, px = 0, py = 0;
+                if (sscanf(v, "%f,%f,%f,%f", &rot, &zoom, &px, &py) == 4) {
+                    auto ext = (Viewport*)ed.viewport->extension;
+                    ext->rot = rot;
+                    ext->zoom = zoom;
+                    ext->pan_x = px;
+                    ext->pan_y = py;
+                    ed.viewport->repaint = true;
+                    ed.field->repaint = true;
+                    printf("[editor] injected view rot=%f zoom=%f pan=%f,%f\n", rot, zoom, px, py);
                 }
             }
         }
@@ -517,7 +593,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_WIGGLE")) {
             const int cx = 640 + (int)(20.0 * cos(frame_no * 0.3));
             const int cy = 650 + (int)(15.0 * sin(frame_no * 0.3));
-            if (frame_no == 3) editor_press(&ed, cx, cy, LMB);
+            if (frame_no == 3) editor_press(&ed, cx, cy, LMB, 0);
             else                editor_cursor_at(&ed, cx, cy);
             if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
             /* synthetic input bypasses GLFW — wake the idle wait so the test
@@ -746,6 +822,47 @@ static int editor_headless(uint32_t w, uint32_t h) {
     editor_delete_at(&ed, (int)sx, (int)sy);
     CHECK(voxel_occupied(&ed.world, gx, gy, 0) == false, "RMB deletes the ground voxel");
     #undef REDRAW
+
+    /* View transform round-trip: rotate + zoom + pan, project a known ground
+     * cell, invert via pick_ground — must land back on the same cell. */
+    {
+        auto ext = (Viewport*)vp->extension;
+        ext->rot = 0.7f;
+        ext->zoom = 1.5f;
+        ext->pan_x = 30.0f;
+        ext->pan_y = -20.0f;
+        float sx, sy;
+        field_viewport_project(vp, 5.5f, -2.5f, 0.0f, &sx, &sy);   /* centre of cell (5,-3,0) */
+        VoxelCoord g = field_viewport_pick_ground(vp, (int)sx, (int)sy);
+        CHECK(g.x == 5 && g.y == -3 && g.z == 0,
+              "view transform round-trip: project(5.5,-2.5,0) -> pick_ground = (%d,%d,%d), want (5,-3,0)",
+              g.x, g.y, g.z);
+        ext->rot = 0.0f;
+        ext->zoom = 1.0f;
+        ext->pan_x = 0.0f;
+        ext->pan_y = 0.0f;
+    }
+
+    /* Rotated view: at rot=pi the -X/-Y sides face the camera and must be
+     * rendered (not hollow) and pickable. Use an isolated voxel so nothing
+     * occludes the face. */
+    {
+        voxel_set(&ed.world, 10, 10, 0, 1);
+        auto ext = (Viewport*)vp->extension;
+        ext->rot = 3.14159265358979f;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        float sx, sy;
+        field_viewport_project(vp, 10.0f, 10.5f, 0.5f, &sx, &sy);   /* centre of -X face of (10,10,0) */
+        VoxelCoord cell;
+        int face = -1;
+        const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
+        CHECK(hit && cell.x == 10 && cell.y == 10 && cell.z == 0 && face == VP_FACE_NX,
+              "rot=pi: -X face of (10,10,0) pickable (hit=%d cell=%d,%d,%d face=%d)",
+              (int)hit, cell.x, cell.y, cell.z, face);
+        ext->rot = 0.0f;
+        voxel_set(&ed.world, 10, 10, 0, 0);
+    }
 
     /* Re-render and composite everything to a frame; write PPM. */
     ed.field->repaint = true;

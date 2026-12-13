@@ -9,7 +9,7 @@
 (define tb-title-uid   #x202)
 (define tb-hint-uid    #x203)
 (define tb-fps-uid     #x204)
-(define toolbar-width   320)
+(define toolbar-width   560)
 (define toolbar-height  56)
 (define toolbar-anchors ANCHOR_NONE)
 
@@ -40,10 +40,10 @@
       NodeID:   toolbar-id
       Left:     10
       Top:      32
-      Width:    300
+      Width:    540
       Height:   20
       Type:     ST_TEXTBOX
-      Label:    "LMB add voxel / RMB delete"
+      Label:    "LMB add / RMB delete / ALT+LMB rotate / SHIFT+LMB zoom / MMB pan"
       CoreType: F_CT_STATIC
       Flags:    TRANSPARENT
     )

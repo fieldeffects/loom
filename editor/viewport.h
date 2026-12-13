@@ -33,11 +33,15 @@
 /** @brief Pick-buffer value meaning "no voxel at this pixel". */
 #define FIELD_VIEWPORT_PICK_NONE 0xFFFFFFFFu
 
-/** @brief Face ids recorded in the pick buffer (add-offset direction). */
+/** @brief Face ids recorded in the pick buffer (add-offset direction).
+ *         Which side faces are drawn depends on the view yaw — see
+ *         field_viewport_draw. */
 typedef enum {
     VP_FACE_TOP = 0,   ///< +Z face (top) — add offset (0, 0, +1)
-    VP_FACE_X   = 1,   ///< +X face        — add offset (+1, 0, 0)
-    VP_FACE_Y   = 2,   ///< +Y face        — add offset (0, +1, 0)
+    VP_FACE_PX  = 1,   ///< +X face        — add offset (+1, 0, 0)
+    VP_FACE_PY  = 2,   ///< +Y face        — add offset (0, +1, 0)
+    VP_FACE_NX  = 3,   ///< -X face        — add offset (-1, 0, 0)
+    VP_FACE_NY  = 4,   ///< -Y face        — add offset (0, -1, 0)
     VP_FACE_LIMIT
 } ViewportFace;
 
@@ -68,6 +72,14 @@ typedef struct Viewport {
     VoxelCoord hover;      ///< Cell under the cursor.
     int       hover_face;  ///< Face under the cursor, or -1.
     bool      hover_valid;
+
+    /* View transform (editor camera): yaw rotation around the world origin,
+     * uniform zoom, and screen-space pan. Applied in field_viewport_project;
+     * field_viewport_pick_ground inverts it. The pick buffer is built with the
+     * same projection, so face picking stays exact under any view. */
+    float rot;             ///< Yaw angle (radians).
+    float zoom;            ///< Uniform scale (> 0).
+    float pan_x, pan_y;    ///< Screen-space pan offset (pixels).
 
     /* Edit bounds (inclusive min, exclusive max) — the editor clips edits. */
     int32_t bx0, by0, bz0, bx1, by1, bz1;
@@ -106,14 +118,22 @@ static inline void field_viewport_bind_world(VoxelWorld* w) { field_viewport_wor
     return (r << 24) | (g << 16) | (b << 8) | (c & 0xFF);
 }
 
-/** @brief Project a world cell corner to viewport-local float pixels. */
+/** @brief Project a world point to viewport float pixels, applying the view
+ *         transform (yaw around the world origin, uniform zoom, then pan):
+ *             rotate (wx, wy) by ext->rot, scale all axes by ext->zoom,
+ *             orthographic-iso project, add (ox + pan_x, oy + pan_y). */
 static inline void field_viewport_project(const Entity* restrict e,
                                                        float wx, float wy, float wz,
                                                        float* restrict sx, float* restrict sy) {
-    const float ox = (float)e->bounds.l + (float)e->width * 0.5f;
-    const float oy = (float)e->bounds.t + (float)e->height * 0.55f;
-    *sx = (wx - wy) * VP_HS + ox;
-    *sy = (wx + wy) * VP_VS - wz * VP_ES + oy;
+    const auto ext = (const Viewport*)e->extension;
+    const float ox = (float)e->bounds.l + (float)e->width * 0.5f + ext->pan_x;
+    const float oy = (float)e->bounds.t + (float)e->height * 0.55f + ext->pan_y;
+    const float c = cosf(ext->rot), s = sinf(ext->rot);
+    const float rx = (wx * c - wy * s) * ext->zoom;
+    const float ry = (wx * s + wy * c) * ext->zoom;
+    const float rz = wz * ext->zoom;
+    *sx = (rx - ry) * VP_HS + ox;
+    *sy = (rx + ry) * VP_VS - rz * VP_ES + oy;
 }
 
 /* --- sector handlers ------------------------------------------------------- */
@@ -125,6 +145,10 @@ static void* field_viewport_create(Entity* restrict entity, const SectorDescript
     ext->bx1 =  24; ext->by1 =  24; ext->bz1 = 32;
     ext->hover_valid = false;
     ext->hover_face = -1;
+    ext->rot = 0.0f;
+    ext->zoom = 1.0f;
+    ext->pan_x = 0.0f;
+    ext->pan_y = 0.0f;
     field_viewport_entity = entity;
     return ext;
 }
@@ -262,6 +286,55 @@ static void field_viewport_draw_line(Frame* restrict frame, const ltrb32u* restr
     field_frame_mark(frame, l, t, r, bb);
 }
 
+/** @brief Compute the 4 screen-space corners of a voxel face. */
+static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c, int face,
+                                     float p[4][2]) {
+    switch (face) {
+        case VP_FACE_TOP:
+            field_viewport_project(entity, c.x,     c.y,     c.z + 1, &p[0][0], &p[0][1]);
+            field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[1][0], &p[1][1]);
+            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
+            break;
+        case VP_FACE_PX:
+            field_viewport_project(entity, c.x + 1, c.y,     c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[3][0], &p[3][1]);
+            break;
+        case VP_FACE_NX:
+            field_viewport_project(entity, c.x, c.y,     c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project(entity, c.x, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project(entity, c.x, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, c.x, c.y,     c.z + 1, &p[3][0], &p[3][1]);
+            break;
+        case VP_FACE_PY:
+            field_viewport_project(entity, c.x,     c.y + 1, c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
+            break;
+        case VP_FACE_NY:
+            field_viewport_project(entity, c.x,     c.y, c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project(entity, c.x + 1, c.y, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project(entity, c.x + 1, c.y, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, c.x,     c.y, c.z + 1, &p[3][0], &p[3][1]);
+            break;
+    }
+}
+
+/** @brief Per-face shade (top brightest; negative sides darker). */
+[[nodiscard]] static inline float field_viewport_face_shade(int face) {
+    switch (face) {
+        case VP_FACE_TOP: return 1.00f;
+        case VP_FACE_PX:  return 0.78f;
+        case VP_FACE_NX:  return 0.66f;
+        case VP_FACE_PY:  return 0.58f;
+        case VP_FACE_NY:  return 0.50f;
+        default:         return 1.0f;
+    }
+}
+
 /* qsort_r is not portable; sort an index permutation with a static key ptr. */
 static const double* field_viewport_sort_keys;
 static int field_viewport_idx_cmp(const void* a, const void* b) {
@@ -334,14 +407,22 @@ static void field_viewport_draw(Entity* restrict entity) {
                         }
                         const uint32_t i = ext->cell_count++;
                         ext->cell[i] = (VoxelCoord){ x, y, z };
-                        /* Depth along the view ray (1, 1, 2*VS/ES); larger = nearer. */
-                        ext->key[i] = (double)x + (double)y + (double)z * (2.0 * VP_VS / VP_ES);
                     }
         }
     }
 
-    /* Painter's algorithm: far cells first. */
+    /* Painter's algorithm: far cells first. Depth key is computed in VIEW
+     * space (rotated x/y), so it stays correct at any yaw: larger = nearer.
+     * The camera direction in world space is R^-1(1,1,1) = (c+s, c-s, 1) —
+     * its x/y signs select which side faces (+X/-X, +Y/-Y) are visible. */
     if (ext->cell_count > 0) {
+        const float c = cosf(ext->rot), sn = sinf(ext->rot);
+        const float vx = c + sn;    /* world-space view dir, x component */
+        const float vy = c - sn;    /* world-space view dir, y component */
+        for (uint32_t i = 0; i < ext->cell_count; ++i) {
+            const VoxelCoord cc = ext->cell[i];
+            ext->key[i] = (double)((cc.x * c - cc.y * sn) + (cc.x * sn + cc.y * c) + cc.z);
+        }
         uint32_t* order = malloc((size_t)ext->cell_count * sizeof(uint32_t));
         for (uint32_t i = 0; i < ext->cell_count; ++i) order[i] = i;
         field_viewport_sort_keys = ext->key;
@@ -353,69 +434,44 @@ static void field_viewport_draw(Entity* restrict entity) {
             const uint8_t mat = voxel_get(w, c.x, c.y, c.z);
             const uint32_t base = field_viewport_palette(mat);
 
-            /* Visible faces: the +X/+Y/+Z faces whose neighbour cell is empty. */
+            /* Visible faces: top always (camera is above); the X/Y side
+             * facing the camera, and only when the neighbour cell is empty. */
             for (int face = 0; face < VP_FACE_LIMIT; ++face) {
                 bool visible = false;
                 switch (face) {
                     case VP_FACE_TOP: visible = !voxel_occupied(w, c.x, c.y, c.z + 1); break;
-                    case VP_FACE_X:   visible = !voxel_occupied(w, c.x + 1, c.y, c.z); break;
-                    case VP_FACE_Y:   visible = !voxel_occupied(w, c.x, c.y + 1, c.z); break;
+                    case VP_FACE_PX:  visible = vx > 0.0f && !voxel_occupied(w, c.x + 1, c.y, c.z); break;
+                    case VP_FACE_NX:  visible = vx < 0.0f && !voxel_occupied(w, c.x - 1, c.y, c.z); break;
+                    case VP_FACE_PY:  visible = vy > 0.0f && !voxel_occupied(w, c.x, c.y + 1, c.z); break;
+                    case VP_FACE_NY:  visible = vy < 0.0f && !voxel_occupied(w, c.x, c.y - 1, c.z); break;
                 }
                 if (!visible) continue;
 
                 float p[4][2];
-                switch (face) {
-                    case VP_FACE_TOP:
-                        field_viewport_project(entity, c.x,     c.y,     c.z + 1, &p[0][0], &p[0][1]);
-                        field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[1][0], &p[1][1]);
-                        field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                        field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
-                        break;
-                    case VP_FACE_X:
-                        field_viewport_project(entity, c.x + 1, c.y,     c.z,     &p[0][0], &p[0][1]);
-                        field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-                        field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                        field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[3][0], &p[3][1]);
-                        break;
-                    case VP_FACE_Y:
-                        field_viewport_project(entity, c.x,     c.y + 1, c.z,     &p[0][0], &p[0][1]);
-                        field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-                        field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                        field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
-                        break;
-                }
-                const float shade = face == VP_FACE_TOP ? 1.0f : face == VP_FACE_X ? 0.78f : 0.58f;
-                field_viewport_fill_quad(layer, ext, b, p, field_viewport_shade(base, shade), i, face);
+                field_viewport_face_quad(entity, c, face, p);
+                field_viewport_fill_quad(layer, ext, b, p, field_viewport_shade(base, field_viewport_face_shade(face)), i, face);
             }
         }
         free(order);
     }
 
-    /* Hover highlight: outline the hovered cell's three faces. */
+    /* Hover highlight: outline the hovered cell's camera-facing faces. */
     if (ext->hover_valid) {
         const VoxelCoord c = ext->hover;
+        const float c0 = cosf(ext->rot), s0 = sinf(ext->rot);
+        const float vx = c0 + s0, vy = c0 - s0;
         for (int face = 0; face < VP_FACE_LIMIT; ++face) {
-            float p[4][2];
+            bool visible = false;
             switch (face) {
-                case VP_FACE_TOP:
-                    field_viewport_project(entity, c.x,     c.y,     c.z + 1, &p[0][0], &p[0][1]);
-                    field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[1][0], &p[1][1]);
-                    field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                    field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
-                    break;
-                case VP_FACE_X:
-                    field_viewport_project(entity, c.x + 1, c.y,     c.z,     &p[0][0], &p[0][1]);
-                    field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-                    field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                    field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[3][0], &p[3][1]);
-                    break;
-                case VP_FACE_Y:
-                    field_viewport_project(entity, c.x,     c.y + 1, c.z,     &p[0][0], &p[0][1]);
-                    field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-                    field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-                    field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
-                    break;
+                case VP_FACE_TOP: visible = true; break;   /* camera is always above */
+                case VP_FACE_PX:  visible = vx > 0.0f; break;
+                case VP_FACE_NX:  visible = vx < 0.0f; break;
+                case VP_FACE_PY:  visible = vy > 0.0f; break;
+                case VP_FACE_NY:  visible = vy < 0.0f; break;
             }
+            if (!visible) continue;
+            float p[4][2];
+            field_viewport_face_quad(entity, c, face, p);
             for (int e = 0; e < 4; ++e)
                 field_viewport_draw_line(layer, b, p[e][0], p[e][1], p[(e + 1) & 3][0], p[(e + 1) & 3][1],
                                          VP_HIGHLIGHT);
@@ -490,12 +546,17 @@ static inline uint32_t field_viewport_register(Field* field) {
  */
 [[nodiscard]] static inline VoxelCoord field_viewport_pick_ground(const Entity* restrict entity,
                                                                  int sx, int sy) {
-    const float ox = (float)entity->bounds.l + (float)entity->width * 0.5f;
-    const float oy = (float)entity->bounds.t + (float)entity->height * 0.55f;
-    const float u = ((float)sx - ox) / VP_HS;          /* = x - y          */
-    const float s = ((float)sy - oy) / VP_VS;         /* = x + y  (z = 0) */
-    const float x = (u + s) * 0.5f;
-    const float y = (s - u) * 0.5f;
+    const auto ext = (const Viewport*)entity->extension;
+    const float ox = (float)entity->bounds.l + (float)entity->width * 0.5f + ext->pan_x;
+    const float oy = (float)entity->bounds.t + (float)entity->height * 0.55f + ext->pan_y;
+    const float u = ((float)sx - ox) / VP_HS;          /* = rx - ry        */
+    const float s = ((float)sy - oy) / VP_VS;           /* = rx + ry (z=0)  */
+    const float rx = (u + s) * 0.5f;
+    const float ry = (s - u) * 0.5f;
+    /* invert zoom + yaw (rotation by -rot) */
+    const float c = cosf(ext->rot), sn = sinf(ext->rot);
+    const float x = (rx * c + ry * sn) / ext->zoom;
+    const float y = (-rx * sn + ry * c) / ext->zoom;
     return (VoxelCoord){ (int32_t)floorf(x), (int32_t)floorf(y), 0 };
 }
 
@@ -503,8 +564,10 @@ static inline uint32_t field_viewport_register(Field* field) {
 [[nodiscard]] static inline VoxelCoord field_viewport_face_offset(int face) {
     switch (face) {
         case VP_FACE_TOP: return (VoxelCoord){ 0, 0, 1 };
-        case VP_FACE_X:   return (VoxelCoord){ 1, 0, 0 };
-        case VP_FACE_Y:   return (VoxelCoord){ 0, 1, 0 };
+        case VP_FACE_PX:  return (VoxelCoord){ 1, 0, 0 };
+        case VP_FACE_NX:  return (VoxelCoord){ -1, 0, 0 };
+        case VP_FACE_PY:  return (VoxelCoord){ 0, 1, 0 };
+        case VP_FACE_NY:  return (VoxelCoord){ 0, -1, 0 };
         default:          return (VoxelCoord){ 0, 0, 0 };
     }
 }
