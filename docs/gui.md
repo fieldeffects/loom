@@ -22,6 +22,7 @@ field/
 ├── geometry.h         — frame/raster helpers (field_draw_ltrb_f, field_draw_segment_aa, …)
 ├── fonts.h            — built-in font
 ├── backend/
+│   ├── renderer_window.h — platform-agnostic window handle (GLFW or SDL3)
 │   ├── field_glfw.h   — reference two-thread GLFW host (read it for loop semantics)
 │   ├── vulkan_backend.h / opengl_backend.h — renderer_* API, one per backend
 └── plugins/
@@ -146,13 +147,15 @@ uint32_t t = field_register_sector(&(SectorHandlers){
 
 ---
 
-## 5. Host loop contract (GLFW + GPU backend)
+## 5. Host loop contract (SDL3 host + GPU backend)
 
-`editor/editor.h` implements it; `field/backend/field_glfw.h` is the
-reference. Per iteration:
+`editor/editor.h` is the SDL3 host (AGENTS.md §2 mandates SDL3 for this
+project); `field/backend/field_glfw.h` remains as the reference GLFW host.
+Per iteration:
 
-1. `glfwPollEvents()` — present **every** iteration (non-blocking poll), so
-   the FPS counter reflects the real rate.
+1. Pump events — `SDL_PollEvent` when active, `SDL_WaitEventTimeout` when
+   idle (the idle throttle: the Vulkan backend prefers MAILBOX, which never
+   blocks, so an unconditional present loop would spin at 100% CPU).
 2. Apply pending framebuffer resize (`field_resize_field` + renderer resize +
    full re-upload).
 3. `field_new_frame(field)` — runs plugin frame hooks once.
@@ -165,12 +168,12 @@ reference. Per iteration:
 7. `renderer_begin_render` → `renderer_draw_layer` for BG, NG, FG, TL (and ST
    when staging) → `renderer_end_frame`.
 
-Window hints that matter: `GLFW_SCALE_FRAMEBUFFER = FALSE` keeps
-framebuffer size == window size so cursor coords map 1:1 onto the field
-layers; map window→field coords with `glfwGetWindowSize` scaling anyway
-(`editor_window_to_field`). Register the framebuffer-size callback **before**
-the first poll — the compositor may constrain the initial window size, and the
-field/renderer must be sized to the *actual* framebuffer.
+Window handling that matters: size the field/renderer to the **actual
+framebuffer** (`SDL_GetWindowSizeInPixels`), not the requested window size —
+on Wayland/X11 the two can differ (compositor constrain, content scale). Map
+window→field mouse coords with the window-size ratio (`editor_window_to_field`).
+Pump events once before sizing so the initial pixel-size event is never
+missed.
 
 Resize path (`editor_apply_pending_resize`): `field_resize_field` re-anchors
 anchored nodes and restamps stencils; then fix up fullscreen plugin entities
@@ -181,21 +184,28 @@ of every layer.
 
 ## 6. Input
 
-Forward GLFW callbacks to the field input API with **field (framebuffer)
-coordinates**: `field_hit_test` (move), `field_hit_test_drag` (move while
-dragging), `field_hit_test_down/up(f, x, y, button_bitmask)` (`LMB`/`RMB`/
-`MMB`), `field_scroll`. After `field_hit_test_down`, `field->pressed` is the
-pressed entity (compare against your viewport entity handle to decide whether
-the click is an edit). Drag-paint by re-applying the edit on cursor moves while
-`pressed`.
+Forward window events to the field input API with **field (framebuffer)
+coordinates** (see §5 for the mapping): `field_hit_test` (mouse move),
+`field_hit_test_drag` (move while dragging), `field_hit_test_down/up(f, x, y,
+button_bitmask)` (`LMB`/`RMB`/`MMB`), `field_scroll`. The host reads modifiers
+itself (SDL: `SDL_GetModState()`) to pick drag modes. After
+`field_hit_test_down`, `field->pressed` is the pressed entity (compare against
+your viewport entity handle to decide whether the click is an edit).
+Drag-paint by re-applying the edit on cursor moves while pressed.
 
 ---
 
 ## 7. Rendering backends
 
 Selected at configure time: `-DLOOM_RENDERER=vulkan` (default) or `opengl`.
-Both implement the same `renderer_*` interface over a `GLFWwindow*`
-(`field/backend/vulkan_backend.h` / `opengl_backend.h`). Shaders in `shaders/`
+Both implement the same `renderer_*` interface over a **RendererWindow**
+(`field/backend/renderer_window.h`): an opaque window handle + platform tag
+(`RENDERER_WINDOW_SDL3(win)` / `RENDERER_WINDOW_GLFW(win)`), selected at
+compile time with `FIELD_PLATFORM_SDL3` / `FIELD_PLATFORM_GLFW` (GLFW is the
+default when neither is defined, so the GLFW host keeps working). The backend
+dispatches Vulkan instance extensions + surface creation and GL proc loading
++ swap on the tag (`field/backend/vulkan_backend.h` / `opengl_backend.h`).
+Shaders in `shaders/`
 are compiled to SPIR-V by `glslangValidator` at build time and `#embed`ed by
 the backend; layer textures are uploaded with `renderer_upload_layer` /
 `renderer_update_layer_rect` and composited in layer order by

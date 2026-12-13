@@ -36,10 +36,11 @@ target_include_directories(field INTERFACE ${CMAKE_SOURCE_DIR})
 set(LOOM_RENDERER "vulkan" CACHE STRING "Rendering backend: vulkan or opengl")
 set_property(CACHE LOOM_RENDERER PROPERTY STRINGS vulkan opengl)
 
-set( GLFW_BUILD_DOCS OFF CACHE BOOL  "GLFW lib only" )
-set( GLFW_INSTALL OFF CACHE BOOL  "GLFW lib only" )
-
-add_subdirectory(glfw build/glfw)
+# Platform layer: SDL3 (AGENTS.md §2). The field renderer backends are
+# platform-agnostic (field/backend/renderer_window.h) — FIELD_PLATFORM_SDL3
+# selects the SDL3 path (SDL_Vulkan_CreateSurface / SDL_GL_*).
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 
 # s7 Scheme interpreter (INTERFACE target compiling s7/s7.c into the host) —
 # drives the editor layout (editor/init.scm) via field/field_s7.h.
@@ -97,8 +98,8 @@ if(LOOM_RENDERER STREQUAL "vulkan")
     add_dependencies(loom shaders)
 endif()
 
-target_compile_definitions(loom PRIVATE ${RENDERER_DEFS})
-target_link_libraries(loom field s7 ${RENDERER_LIBS} glfw m dl Threads::Threads)
+target_compile_definitions(loom PRIVATE ${RENDERER_DEFS} FIELD_PLATFORM_SDL3)
+target_link_libraries(loom field s7 ${RENDERER_LIBS} PkgConfig::SDL3 m dl Threads::Threads)
 
 target_compile_options(loom PRIVATE
     -Wall

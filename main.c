@@ -2,7 +2,7 @@
  * @file main.c
  * @brief loom — voxel editor entry point.
  *
- *   loom                interactive editor (GLFW window + field GUI + GPU backend)
+ *   loom                interactive editor (SDL3 window + field GUI + GPU backend)
  *   loom --headless     self-test: voxel world + pick/add/delete + software
  *                       render to editor_headless.ppm (no window needed)
  */

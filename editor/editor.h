@@ -19,8 +19,8 @@
  * The voxel world itself is editor/voxel.h (chunked, authoritative; edits go
  * straight to it — rendering is a derived view).
  *
- * Single-threaded host loop (unlike the old synth's two-thread field_glfw.h):
- * glfwPollEvents() → forward events → field_new_frame → field_draw_scene →
+ * Single-threaded SDL3 host loop (unlike the old synth's two-thread
+ * field_glfw.h): pump SDL events → field_new_frame → field_draw_scene →
  * upload dirty layers → render. Rendering happens only when field->repaint.
  *
  * Run modes (main.c):
@@ -96,7 +96,8 @@ typedef struct {
     Entity*     fps_box;          ///< Toolbar FPS readout (uid: editor-fps-uid).
     uint32_t    viewport_type;
 
-    GLFWwindow* window;
+    SDL_Window*     window;
+    bool            quit;
     RendererContext renderer;
 
     bool        painting;      ///< LMB/RMB held down on the viewport (paint mode).
@@ -225,20 +226,25 @@ static void editor_apply_paint(Editor* restrict ed, int x, int y) {
            field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y) == ed->viewport_node->index;
 }
 
-/* --- GLFW callbacks ------------------------------------------------------------ */
+/* --- input --------------------------------------------------------------------- */
 
-/** @brief Map a cursor position from window coords to field (framebuffer) coords.
- *  The field layers are framebuffer-sized; glfwGetCursorPos is window-relative.
- *  Identical when framebuffer == window size (scale 1); scales correctly on
- *  HiDPI otherwise. */
-static inline void editor_window_to_field(const Editor* restrict ed, GLFWwindow* window,
+/** @brief Map a cursor position from window (logical) coords to field
+ *  (framebuffer pixel) coords. The field layers are framebuffer-sized
+ *  (SDL_GetWindowSizeInPixels); SDL mouse events are window-relative, so the
+ *  ratio scales correctly on HiDPI/scaled displays. */
+static inline void editor_window_to_field(const Editor* restrict ed, SDL_Window* window,
                                           double x, double y, int* restrict fx, int* restrict fy) {
     int ww = 1, wh = 1;
-    glfwGetWindowSize(window, &ww, &wh);
+    SDL_GetWindowSize(window, &ww, &wh);
     const double sx = ww > 0 ? (double)ed->field->width / (double)ww : 1.0;
     const double sy = wh > 0 ? (double)ed->field->height / (double)wh : 1.0;
     *fx = (int)(x * sx);
     *fy = (int)(y * sy);
+}
+
+/** @brief Monotonic time in seconds (SDL performance counter). */
+static inline double editor_now(void) {
+    return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
 }
 
 /** @brief Apply a view-transform drag (rotate / scale / pan) by the cursor
@@ -269,8 +275,8 @@ static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
     ed->field->repaint = true;
 }
 
-/** @brief Cursor logic in field coords (shared by the GLFW callback and the
- *         LOOM_TEST_WIGGLE debug hook). */
+/** @brief Cursor logic in field coords (shared by the SDL event handler and
+ *         the LOOM_TEST_WIGGLE debug hook). */
 static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     Field* f = ed->field;
     ed->input_dirty = true;
@@ -289,14 +295,7 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     ed->last_fy = fy;
 }
 
-static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
-    auto ed = (Editor*)glfwGetWindowUserPointer(window);
-    int fx, fy;
-    editor_window_to_field(ed, window, x, y, &fx, &fy);
-    editor_cursor_at(ed, fx, fy);
-}
-
-static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, int mods) {
+static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Keymod mods) {
     Field* f = ed->field;
     const uint32_t sc = field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y);
     const uint32_t sn = field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y);
@@ -306,8 +305,8 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, int mod
         ed->last_fy = y;
         ed->drag_button = bm;
         if (bm == MMB)                                          ed->drag_mode = DRAG_PAN;
-        else if (bm == LMB && (mods & GLFW_MOD_ALT))            ed->drag_mode = DRAG_ROTATE;
-        else if (bm == LMB && (mods & GLFW_MOD_SHIFT))          ed->drag_mode = DRAG_SCALE;
+        else if (bm == LMB && (mods & SDL_KMOD_ALT))            ed->drag_mode = DRAG_ROTATE;
+        else if (bm == LMB && (mods & SDL_KMOD_SHIFT))          ed->drag_mode = DRAG_SCALE;
         else if (bm == LMB || bm == RMB) {
             ed->drag_mode = DRAG_PAINT;
             ed->painting = true;
@@ -329,52 +328,69 @@ static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
     }
 }
 
-static void editor_mouse_cb(GLFWwindow* window, int button, int action, int mods) {
-    auto ed = (Editor*)glfwGetWindowUserPointer(window);
-    ed->input_dirty = true;
-    double x, y;
-    glfwGetCursorPos(window, &x, &y);
-    int fx, fy;
-    editor_window_to_field(ed, window, x, y, &fx, &fy);
-    uint32_t bm = button == GLFW_MOUSE_BUTTON_LEFT  ? LMB :
-                  button == GLFW_MOUSE_BUTTON_RIGHT ? RMB : MMB;
-    if (action == GLFW_PRESS)
-        editor_press(ed, fx, fy, bm, mods);
-    else if (action == GLFW_RELEASE)
-        editor_release(ed, fx, fy, bm);
-}
+/* --- SDL3 event handling ---------------------------------------------------------- */
 
-static void editor_scroll_cb(GLFWwindow* window, double dx, double dy) {
-    auto ed = (Editor*)glfwGetWindowUserPointer(window);
-    ed->input_dirty = true;
-    double x, y;
-    glfwGetCursorPos(window, &x, &y);
-    int fx, fy;
-    editor_window_to_field(ed, window, x, y, &fx, &fy);
-    field_scroll(ed->field, fx, fy, (int)dx, (int)dy);
-}
-
-static void editor_key_cb(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
-    auto ed = (Editor*)glfwGetWindowUserPointer(window);
-    ed->input_dirty = true;
-    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
-        glfwSetWindowShouldClose(window, GLFW_TRUE);
-}
-
-Editor* g_editor_for_resize = nullptr;
-
-static void editor_fb_size_cb(GLFWwindow* /*window*/, int w, int h) {
-    /* Recorded here, applied on the main loop (the only thread touching the
-     * renderer) — same split as the old field_glfw host. */
-    if (w <= 0 || h <= 0) return;
-    if (g_editor_for_resize) {
-        g_editor_for_resize->pending_w = (uint32_t)w;
-        g_editor_for_resize->pending_h = (uint32_t)h;
+/** @brief Handle one SDL event (window-relative mouse coords → field coords). */
+static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e) {
+    switch (e->type) {
+        case SDL_EVENT_QUIT:
+            ed->quit = true;
+            break;
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_RESIZED: {
+            /* Recorded here, applied on the main loop (the only thread touching
+             * the renderer) — same split as the old field_glfw host. */
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(ed->window, &w, &h);
+            if (w > 0 && h > 0) { ed->pending_w = (uint32_t)w; ed->pending_h = (uint32_t)h; }
+            break;
+        }
+        case SDL_EVENT_MOUSE_MOTION: {
+            int fx, fy;
+            editor_window_to_field(ed, ed->window, e->motion.x, e->motion.y, &fx, &fy);
+            editor_cursor_at(ed, fx, fy);
+            break;
+        }
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP: {
+            ed->input_dirty = true;
+            int fx, fy;
+            editor_window_to_field(ed, ed->window, e->button.x, e->button.y, &fx, &fy);
+            const uint32_t bm = e->button.button == SDL_BUTTON_LEFT  ? LMB :
+                                e->button.button == SDL_BUTTON_RIGHT ? RMB : MMB;
+            if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+                editor_press(ed, fx, fy, bm, SDL_GetModState());
+            else
+                editor_release(ed, fx, fy, bm);
+            break;
+        }
+        case SDL_EVENT_MOUSE_WHEEL: {
+            ed->input_dirty = true;
+            int fx, fy;
+            editor_window_to_field(ed, ed->window, e->wheel.x, e->wheel.y, &fx, &fy);
+            field_scroll(ed->field, fx, fy, (int)e->wheel.x, (int)e->wheel.y);
+            break;
+        }
+        case SDL_EVENT_KEY_DOWN:
+            ed->input_dirty = true;
+            if (e->key.key == SDLK_ESCAPE)
+                ed->quit = true;
+            break;
+        default:
+            break;
     }
 }
 
-static void editor_error_cb(int error, const char* description) {
-    fprintf(stderr, "[glfw] error %d: %s\n", error, description);
+/** @brief Drain pending SDL events; when wait_ms > 0, block up to wait_ms for
+ *         the first event first (idle path — wakes on input, resize, quit). */
+static void editor_pump_events(Editor* restrict ed, int wait_ms) {
+    SDL_Event e;
+    if (wait_ms > 0) {
+        if (!SDL_WaitEventTimeout(&e, wait_ms)) return;
+        editor_handle_event(ed, &e);
+    }
+    while (SDL_PollEvent(&e))
+        editor_handle_event(ed, &e);
 }
 
 /* --- presentation -------------------------------------------------------------- */
@@ -431,7 +447,7 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
     field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
     field_frame_copy_at(ed->field->layer[SC], &vn->buffer, frame->bounds.l, frame->bounds.t);
 
-    if (renderer_resize(&ed->renderer, ed->window, w, h))
+    if (renderer_resize(&ed->renderer, RENDERER_WINDOW_SDL3(ed->window), w, h))
         editor_upload_all(ed);
     ed->field->repaint = true;
 }
@@ -442,71 +458,64 @@ static int editor_write_ppm(const Frame* restrict f, const char* path);
 
 /** @brief Run the interactive editor window. Returns the process exit code. */
 static int editor_run(uint32_t w, uint32_t h) {
-    glfwSetErrorCallback(editor_error_cb);
-    glfwInitHint(GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR);
-    if (!glfwInit()) {
-        fprintf(stderr, "[editor] glfwInit failed\n");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "[editor] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
 #if defined(LOOM_RENDERER_OPENGL)
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-#else
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
 #endif
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
-    /* Same presentation hints as the field GLFW host: SCALE_FRAMEBUFFER FALSE
-     * keeps framebuffer size == window size, so cursor coordinates (window
-     * space) map 1:1 onto the field layers. */
-    glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
-    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
-    glfwWindowHint(GLFW_SAMPLES, 0);
-    glfwWindowHint(GLFW_MAXIMIZED, GLFW_FALSE);
-    glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_FALSE);
-    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
+    /* Same presentation shape as the old GLFW host: resizable, floating
+     * (always-on-top), undecorated. The Vulkan backend needs SDL_WINDOW_VULKAN
+     * so SDL_Vulkan_CreateSurface can make a surface for it. */
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALWAYS_ON_TOP;
+#if defined(LOOM_RENDERER_OPENGL)
+    flags |= SDL_WINDOW_OPENGL;
+#else
+    flags |= SDL_WINDOW_VULKAN;
+#endif
 
     Editor ed;
     memset(&ed, 0, sizeof(ed));
     voxel_world_init(&ed.world);
 
-    ed.window = glfwCreateWindow((int)w, (int)h, "loom — voxel editor", nullptr, nullptr);
+    ed.window = SDL_CreateWindow("loom — voxel editor", (int)w, (int)h, flags);
     if (!ed.window) {
-        fprintf(stderr, "[editor] glfwCreateWindow failed\n");
-        glfwTerminate();
+        fprintf(stderr, "[editor] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
         return 1;
     }
-    /* Register input callbacks before the first poll so the initial
-     * framebuffer-size event (the compositor may constrain the window) is
-     * never missed. */
-    glfwSetWindowUserPointer(ed.window, &ed);
-    g_editor_for_resize = &ed;
-    glfwSetCursorPosCallback(ed.window, editor_cursor_cb);
-    glfwSetMouseButtonCallback(ed.window, editor_mouse_cb);
-    glfwSetScrollCallback(ed.window, editor_scroll_cb);
-    glfwSetKeyCallback(ed.window, editor_key_cb);
-    glfwSetFramebufferSizeCallback(ed.window, editor_fb_size_cb);
 #if defined(LOOM_RENDERER_OPENGL)
-    glfwMakeContextCurrent(ed.window);
-    glfwSwapInterval(1);
+    SDL_GLContext glctx = SDL_GL_CreateContext(ed.window);
+    if (!glctx) {
+        fprintf(stderr, "[editor] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(ed.window);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_GL_SetSwapInterval(1);
 #endif
+    /* Pump once before sizing so the initial pixel-size event (the compositor
+     * may constrain the window) is never missed. */
+    editor_pump_events(&ed, 0);
 
-    /* Size the field and renderer to the ACTUAL framebuffer, not the requested
-     * window size — on Wayland/X11 the two can differ (compositor constrain,
-     * content scale). With SCALE_FRAMEBUFFER FALSE they stay in sync. */
+    /* Size the field and renderer to the ACTUAL framebuffer (pixel size), not
+     * the requested window size — on Wayland/X11 the two can differ
+     * (compositor constrain, content scale). */
     {
         int fw = 0, fh = 0;
-        glfwGetFramebufferSize(ed.window, &fw, &fh);
+        SDL_GetWindowSizeInPixels(ed.window, &fw, &fh);
         if (fw > 0 && fh > 0) { w = (uint32_t)fw; h = (uint32_t)fh; }
     }
 
     editor_build_ui(&ed, w, h);
 
-    if (!renderer_init(&ed.renderer, ed.window, w, h)) {
+    if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
         fprintf(stderr, "[editor] failed to initialize %s backend\n", EDITOR_RENDERER_NAME);
-        glfwDestroyWindow(ed.window);
-        glfwTerminate();
+        SDL_DestroyWindow(ed.window);
+        SDL_Quit();
         return 1;
     }
     printf("[editor] renderer: %s (%ux%u) — LMB add voxel, RMB delete, Esc quit\n",
@@ -514,22 +523,25 @@ static int editor_run(uint32_t w, uint32_t h) {
     editor_upload_all(&ed);
 
     /* FPS counter state: presented frames over a rolling 0.5 s window. */
-    double fps_t0 = glfwGetTime();
+    double fps_t0 = editor_now();
     int    fps_frames = 0;
 
     /* Frame pacing: the Vulkan backend prefers MAILBOX (never blocks), so cap
      * the active loop at the monitor refresh rate (fallback 60 Hz) — otherwise
      * continuous editing spins at 100% CPU. Idle frames are throttled separately
-     * below via glfwWaitEventsTimeout. */
+     * below via SDL_WaitEventTimeout. */
     int refresh = 60;
-    const GLFWvidmode* vm = glfwGetVideoMode(glfwGetPrimaryMonitor());
-    if (vm && vm->refreshRate > 0) refresh = vm->refreshRate;
+    {
+        SDL_DisplayID disp = SDL_GetDisplayForWindow(ed.window);
+        const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(disp);
+        if (dm && dm->refresh_rate > 0.0f) refresh = (int)(dm->refresh_rate + 0.5f);
+    }
     const double frame_interval = 1.0 / (double)refresh;
-    double next_frame = glfwGetTime() + frame_interval;
+    double next_frame = editor_now() + frame_interval;
     fprintf(stderr, "[render] frame pacing: %d Hz (interval %.2f ms)\n", refresh, frame_interval * 1000.0);
 
-    while (!glfwWindowShouldClose(ed.window)) {
-        const double iter_t0 = glfwGetTime();
+    while (!ed.quit) {
+        const double iter_t0 = editor_now();
         /* Idle throttle: the Vulkan backend prefers MAILBOX present mode
          * (field/backend/vulkan_backend.h), so vkAcquireNextImageKHR never
          * blocks and an unconditional present loop spins at 100% CPU even when
@@ -539,10 +551,10 @@ static int editor_run(uint32_t w, uint32_t h) {
         if (had_work) {
             /* pace active frames to the refresh rate; events are still
              * processed while waiting, so input latency stays <= 1 frame */
-            const double wait = next_frame - glfwGetTime();
-            if (wait > 0.0) glfwWaitEventsTimeout(wait); else glfwPollEvents();
+            const double wait = next_frame - editor_now();
+            if (wait > 0.0) editor_pump_events(&ed, (int)(wait * 1000.0) + 1); else editor_pump_events(&ed, 0);
         } else {
-            glfwWaitEventsTimeout(0.1);
+            editor_pump_events(&ed, 100);
         }
         editor_apply_pending_resize(&ed);
         field_new_frame(ed.field);
@@ -596,9 +608,10 @@ static int editor_run(uint32_t w, uint32_t h) {
             if (frame_no == 3) editor_press(&ed, cx, cy, LMB, 0);
             else                editor_cursor_at(&ed, cx, cy);
             if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
-            /* synthetic input bypasses GLFW — wake the idle wait so the test
+            /* synthetic input bypasses SDL — wake the idle wait so the test
              * behaves like real mouse movement */
-            glfwPostEmptyEvent();
+            SDL_Event ue = { .type = SDL_EVENT_USER };
+            SDL_PushEvent(&ue);
         }
 
         /* Idle: no input and nothing to repaint — skip draw/upload/present. */
@@ -607,7 +620,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         if (!active) {
             /* keep the FPS window honest across idle gaps */
             fps_frames = 0;
-            fps_t0 = glfwGetTime();
+            fps_t0 = editor_now();
             continue;
         }
 
@@ -616,22 +629,22 @@ static int editor_run(uint32_t w, uint32_t h) {
         double t_draw = 0, t_up = 0, t_present = 0;
         const bool prof = getenv("LOOM_PROFILE") != nullptr;
         if (scene) {
-            const double t0 = glfwGetTime();
+            const double t0 = editor_now();
             field_draw_scene(ed.field);
-            t_draw = glfwGetTime() - t0;
+            t_draw = editor_now() - t0;
         }
 
         uint32_t image_index;
         double t_begin = 0;
         {
-            const double t0 = prof ? glfwGetTime() : 0.0;
+            const double t0 = prof ? editor_now() : 0.0;
             const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
-            if (prof) t_begin = glfwGetTime() - t0;
+            if (prof) t_begin = editor_now() - t0;
             if (!ok) {
                 /* Swapchain out of date (window resized underneath us):
                  * resync field+renderer to the real framebuffer size. */
                 int fw = 0, fh = 0;
-                glfwGetFramebufferSize(ed.window, &fw, &fh);
+                SDL_GetWindowSizeInPixels(ed.window, &fw, &fh);
                 if (fw > 0 && fh > 0) { ed.pending_w = (uint32_t)fw; ed.pending_h = (uint32_t)fh; }
                 fprintf(stderr, "[render] begin_frame out-of-date, resync to %dx%d\n", fw, fh);
                 editor_apply_pending_resize(&ed);
@@ -643,9 +656,9 @@ static int editor_run(uint32_t w, uint32_t h) {
          * begin_frame and before the render pass (copies are illegal inside
          * it). Same order as the field_glfw host. */
         if (scene) {
-            const double t0 = glfwGetTime();
+            const double t0 = editor_now();
             editor_upload_dirty(&ed);
-            t_up = glfwGetTime() - t0;
+            t_up = editor_now() - t0;
         }
         renderer_begin_render(&ed.renderer, image_index);
         renderer_draw_layer(&ed.renderer, R_LAYER_BG);
@@ -655,16 +668,16 @@ static int editor_run(uint32_t w, uint32_t h) {
         if (ed.field->staging)
             renderer_draw_layer(&ed.renderer, R_LAYER_ST);
         {
-            const double t0 = glfwGetTime();
+            const double t0 = editor_now();
             renderer_end_frame(&ed.renderer, image_index);
-            t_present = glfwGetTime() - t0;
+            t_present = editor_now() - t0;
         }
-        next_frame = glfwGetTime() + frame_interval;
+        next_frame = editor_now() + frame_interval;
         if (prof) {
             static int prof_n = 0;
             if (++prof_n % 30 == 1)
                 fprintf(stderr, "[prof] iter %.1f ms  begin %.1f ms  draw %.1f ms  upload %.1f ms  present %.1f ms  scene=%d\n",
-                        (glfwGetTime() - iter_t0) * 1e3, t_begin * 1e3, t_draw * 1e3, t_up * 1e3, t_present * 1e3, (int)scene);
+                        (editor_now() - iter_t0) * 1e3, t_begin * 1e3, t_draw * 1e3, t_up * 1e3, t_present * 1e3, (int)scene);
         }
 
         static int presented = 0;
@@ -675,7 +688,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         /* FPS: presented frames over the elapsed window -> toolbar textbox. */
         ++fps_frames;
         {
-            const double now = glfwGetTime();
+            const double now = editor_now();
             if (now - fps_t0 >= 0.5) {
                 char buf[TEXTBOX_SIZE];
                 const double fps = (double)fps_frames / (now - fps_t0);
@@ -708,8 +721,8 @@ static int editor_run(uint32_t w, uint32_t h) {
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     voxel_world_free(&ed.world);
-    glfwDestroyWindow(ed.window);
-    glfwTerminate();
+    SDL_DestroyWindow(ed.window);
+    SDL_Quit();
     return 0;
 }
 
