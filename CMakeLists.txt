@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.16)
 
 # Default to Clang unless the user explicitly overrides the compiler.
 if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
@@ -17,9 +17,22 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "Choose the type of build." FORCE)
 endif()
 
-project(FIELD LANGUAGES C)
+project(LOOM LANGUAGES C)
 
-# Rendering backend selection: vulkan (default) or opengl
+
+# Repo root on the include path so both the library ("field/…") and the app
+# ("editor/…") resolve uniformly from any directory.
+include_directories(${CMAKE_SOURCE_DIR})
+
+# The standalone field GUI library: header-only, backend-free (no Vulkan /
+# OpenGL / GLFW), used by the editor for its whole UI (viewport + toolbar).
+# Host programs attach it by linking this INTERFACE target and including
+# field/field.h.
+add_library(field INTERFACE)
+target_include_directories(field INTERFACE ${CMAKE_SOURCE_DIR})
+
+# Rendering backend selection: vulkan (default) or opengl. Both implement the
+# same renderer_* interface (see field/backend/*.h).
 set(LOOM_RENDERER "vulkan" CACHE STRING "Rendering backend: vulkan or opengl")
 set_property(CACHE LOOM_RENDERER PROPERTY STRINGS vulkan opengl)
 
@@ -27,10 +40,13 @@ set( GLFW_BUILD_DOCS OFF CACHE BOOL  "GLFW lib only" )
 set( GLFW_INSTALL OFF CACHE BOOL  "GLFW lib only" )
 
 add_subdirectory(glfw build/glfw)
+
+# s7 Scheme interpreter (INTERFACE target compiling s7/s7.c into the host) —
+# drives the editor layout (editor/init.scm) via field/field_s7.h.
 add_subdirectory(s7 build/s7)
+find_package(Threads REQUIRED)
 
 if(LOOM_RENDERER STREQUAL "opengl")
-    # OpenGL backend
     find_package(OpenGL REQUIRED)
     include_directories(${OPENGL_INCLUDE_DIRS})
     set(RENDERER_LIBS ${OPENGL_LIBRARIES})
@@ -38,14 +54,15 @@ if(LOOM_RENDERER STREQUAL "opengl")
     set(RENDERER_SOURCES "")
     message(STATUS "Renderer: OpenGL 3.3 Core")
 elseif(LOOM_RENDERER STREQUAL "vulkan")
-    # Vulkan backend — headers vendored in third_party/vulkan, library from system
+    # Vulkan backend — headers vendored in third_party/vulkan, loader from system
     set(Vulkan_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/vulkan)
     find_package(Vulkan REQUIRED)
-    include_directories(${Vulkan_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/vulkan ${CMAKE_SOURCE_DIR})
+    include_directories(${Vulkan_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/vulkan)
     set(RENDERER_LIBS ${Vulkan_LIBRARIES})
     set(RENDERER_DEFS LOOM_RENDERER_VULKAN)
 
-    # Compile GLSL shaders to SPIR-V at build time
+    # Compile GLSL shaders to SPIR-V at build time; the backend #embeds the
+    # .spv files next to the sources (field/backend/vulkan_backend.h).
     set(SHADER_DIR ${CMAKE_SOURCE_DIR}/shaders)
     set(SHADER_SOURCES
         ${SHADER_DIR}/layer.vert
@@ -61,8 +78,8 @@ elseif(LOOM_RENDERER STREQUAL "vulkan")
             OUTPUT ${SPV_OUTPUT}
             COMMAND glslangValidator -V ${SHADER} -o ${SPV_OUTPUT}
             DEPENDS ${SHADER}
-            COMMENT "Compiling shader ${SHADER_NAME} -> SPIR-V"
             VERBATIM
+            COMMENT "Compiling shader ${SHADER_NAME} to SPIR-V"
         )
         list(APPEND SHADER_OUTPUTS ${SPV_OUTPUT})
     endforeach()
@@ -72,6 +89,8 @@ else()
     message(FATAL_ERROR "Unknown LOOM_RENDERER: '${LOOM_RENDERER}'. Use 'vulkan' or 'opengl'.")
 endif()
 
+# The loom editor: single translation unit (main.c includes editor/*.h),
+# header-only style like the field library itself.
 add_executable(loom main.c)
 
 if(LOOM_RENDERER STREQUAL "vulkan")
@@ -79,7 +98,7 @@ if(LOOM_RENDERER STREQUAL "vulkan")
 endif()
 
 target_compile_definitions(loom PRIVATE ${RENDERER_DEFS})
-target_link_libraries(loom ${RENDERER_LIBS} glfw s7)
+target_link_libraries(loom field s7 ${RENDERER_LIBS} glfw m dl Threads::Threads)
 
 target_compile_options(loom PRIVATE
     -Wall

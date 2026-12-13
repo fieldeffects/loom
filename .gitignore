@@ -10,5 +10,5 @@ cmake-build-asan-gl
 .bak
 .cache
 .idea
-AGENTS.md
 shaders/*.spv
+editor_headless.ppm

@@ -1,0 +1,699 @@
+/**
+ * @file editor/editor.h
+ * @brief loom voxel editor — application glue.
+ *
+ * The editor is a field-library application: the whole UI (a fullscreen voxel
+ * viewport node + a toolbar node) is declared in s7 — editor/common.scm
+ * (helpers), one .scm per node type (viewport.scm, toolbar.scm), and the
+ * entry point editor/init.scm — and built through the field s7 bindings
+ * (field/field_s7.h: load-module / place-node), the same convention as old
+ * loom's modules/*.scm. See docs/gui.md. The window is
+ * a GLFW host with the field GPU backend (field/backend/) that uploads the
+ * field layers as textures. Input events are forwarded to the field input
+ * API; clicks that land on the viewport entity are additionally picked
+ * against the viewport's per-pixel buffer (editor/viewport.h):
+ *
+ *     LMB — add a voxel on the picked face (or on the z = 0 ground plane)
+ *     RMB — delete the picked voxel
+ *
+ * The voxel world itself is editor/voxel.h (chunked, authoritative; edits go
+ * straight to it — rendering is a derived view).
+ *
+ * Single-threaded host loop (unlike the old synth's two-thread field_glfw.h):
+ * glfwPollEvents() → forward events → field_new_frame → field_draw_scene →
+ * upload dirty layers → render. Rendering happens only when field->repaint.
+ *
+ * Run modes (main.c):
+ *     loom                — interactive editor window
+ *     loom --headless     — no window: build the UI, run voxel/pick/render
+ *                           self-tests, dump a composited frame to PPM
+ */
+#pragma once
+
+/* Select the GPU backend (same interface in both, see field/backend/*.h). */
+#if defined(LOOM_RENDERER_OPENGL)
+    #include "../field/backend/opengl_backend.h"
+    #define EDITOR_RENDERER_NAME "OpenGL 3.3 Core"
+#elif defined(LOOM_RENDERER_VULKAN)
+    #include "../field/backend/vulkan_backend.h"
+    #define EDITOR_RENDERER_NAME "Vulkan"
+#else
+    #error "No renderer selected. Define LOOM_RENDERER_OPENGL or LOOM_RENDERER_VULKAN."
+#endif
+
+#include "../field/field.h"
+#include "../field/field_s7.h"
+#include "voxel.h"
+#include "viewport.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The editor layout, declared in s7 and evaluated by editor_build_ui:
+ *   common.scm   — shared helpers (sector macro, …)
+ *   viewport.scm, toolbar.scm — one file per node type (<prefix>-descriptor)
+ *   init.scm     — entry point: load-module + place-node per node
+ * Same convention as old loom's modules/*.scm + patches/init.scm.
+ * See docs/gui.md. */
+static const char editor_common_scm[] = {
+    #embed "common.scm"
+    , 0
+};
+static const char editor_viewport_scm[] = {
+    #embed "viewport.scm"
+    , 0
+};
+static const char editor_toolbar_scm[] = {
+    #embed "toolbar.scm"
+    , 0
+};
+static const char editor_init_scm[] = {
+    #embed "init.scm"
+    , 0
+};
+
+/* Renderer layer slots (compositing order) — map to the backend's textures. */
+enum {
+    R_LAYER_BG = 0,
+    R_LAYER_NG = 1,
+    R_LAYER_FG = 2,
+    R_LAYER_TL = 3,
+    R_LAYER_ST = 4,
+};
+
+/** @brief Default window size. */
+#define EDITOR_WIDTH  1280
+#define EDITOR_HEIGHT 720
+
+/** @brief The editor application state. */
+typedef struct {
+    Field*      field;
+    s7_scheme*  s7;               ///< Scheme interpreter that built the UI.
+    VoxelWorld  world;
+    Node*       viewport_node;     ///< Filled from init.scm's editor-viewport-node.
+    Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
+    Entity*     fps_box;          ///< Toolbar FPS readout (uid: editor-fps-uid).
+    uint32_t    viewport_type;
+
+    GLFWwindow* window;
+    RendererContext renderer;
+
+    bool        painting;      ///< LMB/RMB held down on the viewport.
+    uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
+
+    uint32_t    pending_w;    ///< Pending framebuffer resize (0 = none).
+    uint32_t    pending_h;
+} Editor;
+
+/* --- UI construction --------------------------------------------------------- */
+
+/** @brief Read an integer variable published by init.scm. */
+[[nodiscard]] static uint32_t editor_s7_uid(const Editor* restrict ed, const char* name) {
+    s7_pointer v = s7_name_to_value(ed->s7, name);
+    return s7_is_integer(v) ? (uint32_t)s7_integer(v) : 0;
+}
+
+/** @brief Create the field, then build the whole editor UI from s7:
+ *         editor/common.scm + one script per node type + editor/init.scm
+ *         (which calls load-module/place-node for the viewport and toolbar).
+ *         Afterwards the host grabs the node and entity handles it needs
+ *         from the variables init.scm publishes. */
+static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
+    Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
+    ed->field = f;
+    ed->viewport_type = field_viewport_register(f);
+    field_viewport_bind_world(&ed->world);
+
+    s7_scheme* s7 = s7_init();
+    ed->s7 = s7;
+    field_s7_bind(s7, f);   /* *field*, constants, create-node / place-node / load-module / … */
+    /* The viewport plugin sector type + the window size, for init.scm. */
+    s7_define_variable(s7, "ST_VIEWPORT",     s7_make_integer(s7, (s7_int)ed->viewport_type));
+    s7_define_variable(s7, "*editor-width*",  s7_make_integer(s7, (s7_int)w));
+    s7_define_variable(s7, "*editor-height*", s7_make_integer(s7, (s7_int)h));
+
+    /* Load the layout scripts in dependency order: helpers, node types, entry. */
+    static const struct { const char* name; const char* src; s7_int bytes; } scm_files[] = {
+        { "editor/common.scm",   editor_common_scm,   (s7_int)(sizeof(editor_common_scm) - 1)   },
+        { "editor/viewport.scm", editor_viewport_scm, (s7_int)(sizeof(editor_viewport_scm) - 1) },
+        { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
+        { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
+    };
+    for (size_t i = 0; i < sizeof(scm_files) / sizeof(scm_files[0]); ++i) {
+        printf("[editor] loading %s (%lld bytes)\n", scm_files[i].name, (long long)scm_files[i].bytes);
+        s7_load_c_string(s7, scm_files[i].src, scm_files[i].bytes);
+    }
+
+    /* Fetch the handles the host drives directly. */
+    s7_pointer vn = s7_name_to_value(s7, "editor-viewport-node");
+    ed->viewport_node = s7_is_c_pointer(vn) ? (Node*)s7_c_pointer(vn) : nullptr;
+    ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
+    ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
+    if (!ed->viewport_node || !ed->viewport || !ed->fps_box)
+        fprintf(stderr, "[editor] init.scm did not publish the expected handles "
+                        "(node=%p viewport=%p fps=%p)\n",
+                (void*)ed->viewport_node, (void*)ed->viewport, (void*)ed->fps_box);
+
+    /* Normalise the viewport entity's bounds r/b (inclusive) — see viewport.h. */
+    if (ed->viewport) field_viewport_set_size(ed->viewport, w, h);
+}
+
+/* --- editing ------------------------------------------------------------------ */
+
+/** @brief Is a cell inside the viewport's edit bounds? */
+[[nodiscard]] static inline bool editor_in_bounds(const Editor* restrict ed, VoxelCoord c) {
+    auto ext = (const Viewport*)ed->viewport->extension;
+    return c.x >= ext->bx0 && c.x < ext->bx1 &&
+           c.y >= ext->by0 && c.y < ext->by1 &&
+           c.z >= ext->bz0 && c.z < ext->bz1;
+}
+
+/** @brief LMB: add a voxel at the picked face, or on the ground plane. */
+static void editor_add_at(Editor* restrict ed, int x, int y) {
+    Entity* vp = ed->viewport;
+    VoxelCoord cell;
+    int face = -1;
+    VoxelCoord target;
+    if (field_viewport_pick(vp, x, y, &cell, &face)) {
+        VoxelCoord off = field_viewport_face_offset(face);
+        target = (VoxelCoord){ cell.x + off.x, cell.y + off.y, cell.z + off.z };
+    } else {
+        target = field_viewport_pick_ground(vp, x, y);
+    }
+    if (editor_in_bounds(ed, target) && !voxel_occupied(&ed->world, target.x, target.y, target.z))
+        voxel_set(&ed->world, target.x, target.y, target.z, 1);
+    vp->repaint = true;
+    ed->field->repaint = true;
+}
+
+/** @brief RMB: delete the picked voxel. */
+static void editor_delete_at(Editor* restrict ed, int x, int y) {
+    Entity* vp = ed->viewport;
+    VoxelCoord cell;
+    int face = -1;
+    if (field_viewport_pick(vp, x, y, &cell, &face))
+        voxel_set(&ed->world, cell.x, cell.y, cell.z, 0);
+    vp->repaint = true;
+    ed->field->repaint = true;
+}
+
+/** @brief Apply the current paint button at a screen position. */
+static void editor_apply_paint(Editor* restrict ed, int x, int y) {
+    if (ed->paint_button == RMB)      editor_delete_at(ed, x, y);
+    else if (ed->paint_button == LMB) editor_add_at(ed, x, y);
+}
+
+/** @brief Is the screen point over the viewport entity (not over a panel)? */
+[[nodiscard]] static inline bool editor_over_viewport(const Editor* restrict ed, int x, int y) {
+    const Field* f = ed->field;
+    return field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y) == ed->viewport->index &&
+           field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y) == ed->viewport_node->index;
+}
+
+/* --- GLFW callbacks ------------------------------------------------------------ */
+
+/** @brief Map a cursor position from window coords to field (framebuffer) coords.
+ *  The field layers are framebuffer-sized; glfwGetCursorPos is window-relative.
+ *  Identical when framebuffer == window size (scale 1); scales correctly on
+ *  HiDPI otherwise. */
+static inline void editor_window_to_field(const Editor* restrict ed, GLFWwindow* window,
+                                          double x, double y, int* restrict fx, int* restrict fy) {
+    int ww = 1, wh = 1;
+    glfwGetWindowSize(window, &ww, &wh);
+    const double sx = ww > 0 ? (double)ed->field->width / (double)ww : 1.0;
+    const double sy = wh > 0 ? (double)ed->field->height / (double)wh : 1.0;
+    *fx = (int)(x * sx);
+    *fy = (int)(y * sy);
+}
+
+static void editor_cursor_cb(GLFWwindow* window, double x, double y) {
+    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    Field* f = ed->field;
+    int fx, fy;
+    editor_window_to_field(ed, window, x, y, &fx, &fy);
+    if (f->drag)
+        field_hit_test_drag(f, fx, fy);
+    else
+        field_hit_test(f, fx, fy);
+    if (editor_over_viewport(ed, fx, fy)) {
+        field_viewport_hover(ed->viewport, fx, fy);
+        if (ed->painting) editor_apply_paint(ed, fx, fy);  /* drag-paint */
+    }
+}
+
+static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm) {
+    Field* f = ed->field;
+    const uint32_t sc = field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y);
+    const uint32_t sn = field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y);
+    field_hit_test_down(f, x, y, bm);
+    if (f->pressed == ed->viewport) {
+        ed->painting = true;
+        ed->paint_button = bm;
+        editor_apply_paint(ed, x, y);
+    }
+    fprintf(stderr, "[input] press bm=%u at %d,%d SC=%u SN=%u pressed_vp=%d occupied=%llu field=%ux%u vp=%ux%u\n",
+            bm, x, y, sc, sn, f->pressed == ed->viewport,
+            (unsigned long long)voxel_occupied_count(&ed->world),
+            f->width, f->height, ed->viewport->width, ed->viewport->height);
+}
+
+static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
+    field_hit_test_up(ed->field, x, y, bm);
+    if (bm == ed->paint_button) ed->painting = false;
+}
+
+static void editor_mouse_cb(GLFWwindow* window, int button, int action, int /*mods*/) {
+    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    double x, y;
+    glfwGetCursorPos(window, &x, &y);
+    int fx, fy;
+    editor_window_to_field(ed, window, x, y, &fx, &fy);
+    uint32_t bm = button == GLFW_MOUSE_BUTTON_LEFT  ? LMB :
+                  button == GLFW_MOUSE_BUTTON_RIGHT ? RMB : MMB;
+    if (action == GLFW_PRESS)
+        editor_press(ed, fx, fy, bm);
+    else if (action == GLFW_RELEASE)
+        editor_release(ed, fx, fy, bm);
+}
+
+static void editor_scroll_cb(GLFWwindow* window, double dx, double dy) {
+    auto ed = (Editor*)glfwGetWindowUserPointer(window);
+    double x, y;
+    glfwGetCursorPos(window, &x, &y);
+    int fx, fy;
+    editor_window_to_field(ed, window, x, y, &fx, &fy);
+    field_scroll(ed->field, fx, fy, (int)dx, (int)dy);
+}
+
+static void editor_key_cb(GLFWwindow* window, int key, int /*scancode*/, int action, int /*mods*/) {
+    if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS)
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+}
+
+Editor* g_editor_for_resize = nullptr;
+
+static void editor_fb_size_cb(GLFWwindow* /*window*/, int w, int h) {
+    /* Recorded here, applied on the main loop (the only thread touching the
+     * renderer) — same split as the old field_glfw host. */
+    if (w <= 0 || h <= 0) return;
+    if (g_editor_for_resize) {
+        g_editor_for_resize->pending_w = (uint32_t)w;
+        g_editor_for_resize->pending_h = (uint32_t)h;
+    }
+}
+
+static void editor_error_cb(int error, const char* description) {
+    fprintf(stderr, "[glfw] error %d: %s\n", error, description);
+}
+
+/* --- presentation -------------------------------------------------------------- */
+
+/** @brief Upload all field layers to the backend textures (init / after resize). */
+static void editor_upload_all(Editor* restrict ed) {
+    renderer_upload_layer(&ed->renderer, R_LAYER_BG, ed->field->layer[BG]->data,
+                          ed->field->layer[BG]->width, ed->field->layer[BG]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_NG, ed->field->layer[NG]->data,
+                          ed->field->layer[NG]->width, ed->field->layer[NG]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_FG, ed->field->layer[FG]->data,
+                          ed->field->layer[FG]->width, ed->field->layer[FG]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_TL, ed->field->layer[TL]->data,
+                          ed->field->layer[TL]->width, ed->field->layer[TL]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_ST, ed->field->layer[ST]->data,
+                          ed->field->layer[ST]->width, ed->field->layer[ST]->height);
+}
+
+/** @brief Upload only the dirty rect of each layer (per-frame path). */
+static void editor_upload_dirty(Editor* restrict ed) {
+    static const int map[][2] = {
+        { R_LAYER_BG, BG }, { R_LAYER_NG, NG }, { R_LAYER_FG, FG },
+        { R_LAYER_TL, TL }, { R_LAYER_ST, ST },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+        Frame* fr = ed->field->layer[map[i][1]];
+        if (!fr->is_dirty) continue;
+        renderer_update_layer_rect(&ed->renderer, map[i][0], fr->data, fr->width, fr->height,
+                                   fr->dirty.l, fr->dirty.t,
+                                   fr->dirty.r - fr->dirty.l + 1,
+                                   fr->dirty.b - fr->dirty.t + 1);
+        fr->is_dirty = false;
+    }
+}
+
+/** @brief Apply a pending window resize: resize the field (layers + anchored
+ *         nodes + stencils), fix up the viewport entity, resize the renderer,
+ *         re-upload all layers. */
+static void editor_apply_pending_resize(Editor* restrict ed) {
+    if (!ed->pending_w) return;
+    const uint32_t w = ed->pending_w, h = ed->pending_h;
+    ed->pending_w = 0;
+
+    field_resize_field(ed->field, w, h);
+
+    /* The viewport node is anchored (ALL) so field_resize_field re-anchored it;
+     * now resize the viewport entity itself and re-stamp the stencils. */
+    Node* vn = ed->viewport_node;
+    Entity* frame = &vn->at[0];
+    ed->viewport->bounds.l = frame->bounds.l;
+    ed->viewport->bounds.t = frame->bounds.t;
+    field_viewport_set_size(ed->viewport, vn->width, vn->height);
+    const ltrb32u local = { 0, 0, vn->width - 1, vn->height - 1 };
+    field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
+    field_frame_copy_at(ed->field->layer[SC], &vn->buffer, frame->bounds.l, frame->bounds.t);
+
+    if (renderer_resize(&ed->renderer, ed->window, w, h))
+        editor_upload_all(ed);
+    ed->field->repaint = true;
+}
+
+/* --- interactive host loop ------------------------------------------------------ */
+
+static int editor_write_ppm(const Frame* restrict f, const char* path);
+
+/** @brief Run the interactive editor window. Returns the process exit code. */
+static int editor_run(uint32_t w, uint32_t h) {
+    glfwSetErrorCallback(editor_error_cb);
+    glfwInitHint(GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR);
+    if (!glfwInit()) {
+        fprintf(stderr, "[editor] glfwInit failed\n");
+        return 1;
+    }
+#if defined(LOOM_RENDERER_OPENGL)
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+#else
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+#endif
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+    /* Same presentation hints as the field GLFW host: SCALE_FRAMEBUFFER FALSE
+     * keeps framebuffer size == window size, so cursor coordinates (window
+     * space) map 1:1 onto the field layers. */
+    glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);
+    glfwWindowHint(GLFW_DECORATED, GLFW_FALSE);
+    glfwWindowHint(GLFW_SAMPLES, 0);
+    glfwWindowHint(GLFW_MAXIMIZED, GLFW_FALSE);
+    glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_FALSE);
+    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, GLFW_FALSE);
+
+    Editor ed;
+    memset(&ed, 0, sizeof(ed));
+    voxel_world_init(&ed.world);
+
+    ed.window = glfwCreateWindow((int)w, (int)h, "loom — voxel editor", nullptr, nullptr);
+    if (!ed.window) {
+        fprintf(stderr, "[editor] glfwCreateWindow failed\n");
+        glfwTerminate();
+        return 1;
+    }
+    /* Register input callbacks before the first poll so the initial
+     * framebuffer-size event (the compositor may constrain the window) is
+     * never missed. */
+    glfwSetWindowUserPointer(ed.window, &ed);
+    g_editor_for_resize = &ed;
+    glfwSetCursorPosCallback(ed.window, editor_cursor_cb);
+    glfwSetMouseButtonCallback(ed.window, editor_mouse_cb);
+    glfwSetScrollCallback(ed.window, editor_scroll_cb);
+    glfwSetKeyCallback(ed.window, editor_key_cb);
+    glfwSetFramebufferSizeCallback(ed.window, editor_fb_size_cb);
+#if defined(LOOM_RENDERER_OPENGL)
+    glfwMakeContextCurrent(ed.window);
+    glfwSwapInterval(1);
+#endif
+
+    /* Size the field and renderer to the ACTUAL framebuffer, not the requested
+     * window size — on Wayland/X11 the two can differ (compositor constrain,
+     * content scale). With SCALE_FRAMEBUFFER FALSE they stay in sync. */
+    {
+        int fw = 0, fh = 0;
+        glfwGetFramebufferSize(ed.window, &fw, &fh);
+        if (fw > 0 && fh > 0) { w = (uint32_t)fw; h = (uint32_t)fh; }
+    }
+
+    editor_build_ui(&ed, w, h);
+
+    if (!renderer_init(&ed.renderer, ed.window, w, h)) {
+        fprintf(stderr, "[editor] failed to initialize %s backend\n", EDITOR_RENDERER_NAME);
+        glfwDestroyWindow(ed.window);
+        glfwTerminate();
+        return 1;
+    }
+    printf("[editor] renderer: %s (%ux%u) — LMB add voxel, RMB delete, Esc quit\n",
+           EDITOR_RENDERER_NAME, w, h);
+    editor_upload_all(&ed);
+
+    /* FPS counter state: presented frames over a rolling 0.5 s window. */
+    double fps_t0 = glfwGetTime();
+    int    fps_frames = 0;
+
+    while (!glfwWindowShouldClose(ed.window)) {
+        /* Non-blocking poll: the loop presents every iteration (paced by the
+         * swapchain), so the FPS counter reflects the real render rate. */
+        glfwPollEvents();
+        editor_apply_pending_resize(&ed);
+        field_new_frame(ed.field);
+
+        /* CPU-side redraw only when something changed; the present happens
+         * every iteration. */
+        const bool scene = ed.field->repaint;
+        if (scene)
+            field_draw_scene(ed.field);
+
+        uint32_t image_index;
+        if (!renderer_begin_frame(&ed.renderer, &image_index)) {
+            /* Swapchain out of date (window resized underneath us):
+             * resync field+renderer to the real framebuffer size. */
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(ed.window, &fw, &fh);
+            if (fw > 0 && fh > 0) { ed.pending_w = (uint32_t)fw; ed.pending_h = (uint32_t)fh; }
+            fprintf(stderr, "[render] begin_frame out-of-date, resync to %dx%d\n", fw, fh);
+            editor_apply_pending_resize(&ed);
+            continue;
+        }
+        /* Dirty-rect uploads record into the per-frame command buffer, which
+         * begin_frame has just reset+begun — so they MUST come after
+         * begin_frame and before the render pass (copies are illegal inside
+         * it). Same order as the field_glfw host. */
+        if (scene)
+            editor_upload_dirty(&ed);
+        renderer_begin_render(&ed.renderer, image_index);
+        renderer_draw_layer(&ed.renderer, R_LAYER_BG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_FG);
+        renderer_draw_layer(&ed.renderer, R_LAYER_TL);
+        if (ed.field->staging)
+            renderer_draw_layer(&ed.renderer, R_LAYER_ST);
+        renderer_end_frame(&ed.renderer, image_index);
+
+        static int presented = 0;
+        ++presented;
+        if (presented % 60 == 1)
+            fprintf(stderr, "[render] presented #%d at %ux%u\n", presented, ed.renderer.width, ed.renderer.height);
+
+        /* FPS: presented frames over the elapsed window -> toolbar textbox. */
+        ++fps_frames;
+        {
+            const double now = glfwGetTime();
+            if (now - fps_t0 >= 0.5) {
+                char buf[TEXTBOX_SIZE];
+                snprintf(buf, sizeof buf, "FPS %.0f", (double)fps_frames / (now - fps_t0));
+                field_set_text_data(ed.fps_box, buf);
+                ed.field->repaint = true;   /* redraw the label next frame */
+                fps_frames = 0;
+                fps_t0 = now;
+            }
+        }
+
+        /* Debug hooks (headless CI / smoke tests), evaluated per presented frame:
+         *   LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after frame 2
+         *   LOOM_DUMP_FRAME=<path>       — dump composited layers every frame */
+        static int frame_no = 0;
+        ++frame_no;
+        if (frame_no == 2) {
+            const char* click = getenv("LOOM_TEST_CLICK");
+            if (click) {
+                int cx = 0, cy = 0;
+                char btn[8] = {0};
+                if (sscanf(click, "%d,%d,%7s", &cx, &cy, btn) == 3) {
+                    const uint32_t bm = strcmp(btn, "RMB") == 0 ? RMB : LMB;
+                    editor_press(&ed, cx, cy, bm);
+                    editor_release(&ed, cx, cy, bm);
+                    ed.field->repaint = true;   /* repaint so the next frame shows the edit */
+                    printf("[editor] injected click %d,%d %s (occupied=%llu)\n", cx, cy, btn,
+                           (unsigned long long)voxel_occupied_count(&ed.world));
+                }
+            }
+        }
+        {
+            const char* p = getenv("LOOM_DUMP_FRAME");
+            if (p) {
+                Frame out;
+                field_frame_init(&out, ed.field->width, ed.field->height);
+                field_composite(ed.field, &out, 0, 0);
+                if (editor_write_ppm(&out, p) == 0)
+                    printf("[editor] dumped frame (%ux%u) to %s\n",
+                           ed.field->width, ed.field->height, p);
+                field_frame_flush(&out);
+            }
+        }
+    }
+
+    renderer_destroy(&ed.renderer);
+    fieldDestroyField(ed.field);
+    s7_free(ed.s7);
+    voxel_world_free(&ed.world);
+    glfwDestroyWindow(ed.window);
+    glfwTerminate();
+    return 0;
+}
+
+/* --- headless self-test ---------------------------------------------------------- */
+
+static int g_fail_count = 0;
+#define CHECK(cond, ...) do { \
+    if (cond) { printf("  ok: " __VA_ARGS__); printf("\n"); } \
+    else { ++g_fail_count; printf("  FAIL: " __VA_ARGS__); printf("\n"); } \
+} while (0)
+
+/** @brief Write a composited frame as a binary PPM (P6). Returns 0 on success. */
+static int editor_write_ppm(const Frame* restrict f, const char* path) {
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return -1;
+    fprintf(fp, "P6\n%u %u\n255\n", f->width, f->height);
+    for (uint32_t i = 0; i < f->width * f->height; ++i) {
+        const uint32_t px = f->data[i];
+        const uint8_t rgb[3] = {
+            (uint8_t)((px >> 24) & 0xFF),
+            (uint8_t)((px >> 16) & 0xFF),
+            (uint8_t)((px >>  8) & 0xFF),
+        };
+        fwrite(rgb, 1, 3, fp);
+    }
+    fclose(fp);
+    return 0;
+}
+
+/**
+ * @brief Headless mode: no window/GPU. Builds the field UI, exercises the
+ *        voxel world and the pick/add/delete path, renders one frame in
+ *        software (field_composite) and writes it to editor_headless.ppm.
+ * @return 0 when all checks pass, 1 otherwise.
+ */
+static int editor_headless(uint32_t w, uint32_t h) {
+    int rc = 0;
+    printf("[headless] voxel world tests\n");
+    {
+        VoxelWorld t;
+        voxel_world_init(&t);
+        CHECK(voxel_floor_div(-1, 16) == -1, "floor_div(-1,16) == -1");
+        CHECK(voxel_floor_div(-16, 16) == -1 && voxel_floor_div(-17, 16) == -2, "floor_div negatives");
+        CHECK(voxel_local_coord(-1, 0, 0).x == 15, "local_coord(-1) wraps to 15");
+        CHECK(voxel_chunk_coord(-1, 0, 0).x == -1, "chunk_coord(-1) == -1");
+        voxel_set(&t, -1, -1, -1, 3);
+        CHECK(voxel_get(&t, -1, -1, -1) == 3, "set/get across negative boundary");
+        CHECK(voxel_get(&t, -17, -1, -1) == 0, "neighbour cell empty");
+        voxel_set(&t, 16, 0, 0, 1);
+        CHECK(voxel_get(&t, 16, 0, 0) == 1 && t.chunk_count == 2, "second chunk allocated (chunk_count=2)");
+        CHECK(t.chunks[voxel_find_chunk(&t, voxel_chunk_coord(16, 0, 0))].dirty, "edited chunk dirty");
+        voxel_set(&t, -1, -1, -1, 0);
+        CHECK(!voxel_occupied(&t, -1, -1, -1) && voxel_occupied_count(&t) == 1, "delete + occupied_count");
+        voxel_world_free(&t);
+    }
+
+    printf("[headless] build UI, edit, render one frame (%ux%u)\n", w, h);
+    Editor ed;
+    memset(&ed, 0, sizeof(ed));
+    voxel_world_init(&ed.world);
+    editor_build_ui(&ed, w, h);
+
+    /* Seed a small stepped pyramid (like Larvae's make_voxel_pyramid). */
+    for (int32_t z = 0; z < 5; ++z) {
+        const int32_t half = 4 - z;
+        for (int32_t y = -half; y <= half; ++y)
+            for (int32_t x = -half; x <= half; ++x)
+                voxel_set(&ed.world, x, y, z, 1);
+    }
+    CHECK(voxel_occupied_count(&ed.world) == 165, "pyramid has 165 voxels (9^2+7^2+5^2+3^2+1^2, got %llu)",
+          (unsigned long long)voxel_occupied_count(&ed.world));
+
+    /* Render the scene into the layers (this also fills the pick buffer).
+     * The interactive loop redraws every repaint; here we redraw explicitly
+     * between edits so picks always see the current frame. */
+    #define REDRAW() do { ed.field->repaint = true; field_draw_scene(ed.field); } while (0)
+    REDRAW();
+
+    /* Pick the centre of the top face of the pyramid apex (0,0,4). */
+    Entity* vp = ed.viewport;
+    float sx, sy;
+    field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
+    VoxelCoord cell;
+    int face = -1;
+    const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
+    CHECK(hit && cell.x == 0 && cell.y == 0 && cell.z == 4 && face == VP_FACE_TOP,
+          "pick apex top face -> cell (0,0,4) face TOP (got %d,%d,%d face %d)",
+          cell.x, cell.y, cell.z, face);
+
+    /* RMB path: delete the picked voxel. */
+    ed.paint_button = RMB;
+    editor_delete_at(&ed, (int)sx, (int)sy);
+    CHECK(!voxel_occupied(&ed.world, 0, 0, 4), "RMB delete removes apex");
+
+    /* LMB path: add on the picked face -> cell above the remaining top (0,0,3)+Z = (0,0,4). */
+    REDRAW();
+    field_viewport_project(vp, 0.5f, 0.5f, 4.0f, &sx, &sy);
+    ed.paint_button = LMB;
+    editor_add_at(&ed, (int)sx, (int)sy);
+    CHECK(voxel_occupied(&ed.world, 0, 0, 4), "LMB add on top face restores (0,0,4)");
+
+    /* LMB on empty space: ground-plane add at a far corner of the grid. */
+    const int32_t gx = 20, gy = 20;
+    field_viewport_project(vp, (float)gx + 0.5f, (float)gy + 0.5f, 0.0f, &sx, &sy);
+    editor_add_at(&ed, (int)sx, (int)sy);
+    CHECK(voxel_occupied(&ed.world, gx, gy, 0), "LMB on empty ground adds (%d,%d,0)", gx, gy);
+
+    /* RMB on the freshly added voxel deletes it. */
+    REDRAW();
+    editor_delete_at(&ed, (int)sx, (int)sy);
+    CHECK(voxel_occupied(&ed.world, gx, gy, 0) == false, "RMB deletes the ground voxel");
+    #undef REDRAW
+
+    /* Re-render and composite everything to a frame; write PPM. */
+    ed.field->repaint = true;
+    field_draw_scene(ed.field);
+
+    /* Regression: an unrelated global repaint (the interactive loop's FPS text
+     * tick sets only field->repaint) must NOT erase the viewport — the node
+     * frame repaints grey, the viewport entity must redraw on top in the same
+     * pass. Pre-fix this pass left the NG layer grey. */
+    ed.field->repaint = true;
+    field_draw_scene(ed.field);
+
+    Frame out;
+    field_frame_init(&out, w, h);
+    field_composite(ed.field, &out, 0, 0);
+
+    uint64_t pink = 0, panel = 0, grid = 0;
+    for (uint32_t i = 0; i < w * h; ++i) {
+        const uint32_t px = out.data[i];
+        if (px == 0xE08BD0FF || px == field_viewport_shade(0xE08BD0FF, 0.78f) ||
+            px == field_viewport_shade(0xE08BD0FF, 0.58f)) ++pink;
+        if (px == SECONDBACKGROUND) ++panel;
+        if (px == VP_GRID) ++grid;
+    }
+    CHECK(pink > 500, "voxel pixels rendered (%llu pink-ish px)", (unsigned long long)pink);
+    CHECK(panel > 1000, "toolbar panel rendered (%llu px)", (unsigned long long)panel);
+    CHECK(grid > 100, "ground grid rendered (%llu px)", (unsigned long long)grid);
+
+    const int wr = editor_write_ppm(&out, "editor_headless.ppm");
+    CHECK(wr == 0, "wrote editor_headless.ppm");
+    field_frame_flush(&out);
+
+    fieldDestroyField(ed.field);
+    s7_free(ed.s7);
+    voxel_world_free(&ed.world);
+
+    printf("[headless] %s (%d failures)\n", g_fail_count ? "FAILED" : "ALL PASS", g_fail_count);
+    if (g_fail_count) rc = 1;
+    return rc;
+}

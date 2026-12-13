@@ -1,0 +1,23 @@
+#|
+ | editor/init.scm — default editor layout (entry point).
+ |
+ | The host (editor/editor.h) evaluates, in order: common.scm (helpers),
+ | one .scm per node type (viewport.scm, toolbar.scm, …), then this file.
+ | Each node type is instantiated with (load-module "<prefix>") and placed
+ | with (place-node …) — one pair of calls per node, like old loom's
+ | patches/init.scm.
+ |
+ | The C host reads back the published variables editor-viewport-node,
+ | editor-viewport-uid and editor-fps-uid to grab its node/entity handles.
+ | See docs/gui.md.
+ |#
+
+(define editor-viewport-node (load-module "viewport"))
+(place-node editor-viewport-node 0 0)
+
+(define editor-toolbar-node (load-module "toolbar"))
+(place-node editor-toolbar-node 12 12)
+
+;; Handles published for the C host (read back via s7_name_to_value).
+(define editor-viewport-uid viewport-uid)
+(define editor-fps-uid      tb-fps-uid)
