@@ -15,6 +15,8 @@
  *
  *     LMB — add a voxel on the picked face (or on the z = 0 ground plane)
  *     RMB — delete the picked voxel
+ * While a paint button is held (drag), edits stay on the z plane captured at
+ * the press, so dragging never changes z.
  *
  * The voxel world itself is editor/voxel.h (chunked, authoritative; edits go
  * straight to it — rendering is a derived view).
@@ -102,6 +104,7 @@ typedef struct {
 
     bool        painting;      ///< LMB/RMB held down on the viewport (paint mode).
     uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
+    int32_t     paint_z;       ///< Z plane locked at button press; drags paint on it.
 
     /** @brief Drag modes — what a held mouse button does on the viewport. */
     enum {
@@ -184,7 +187,24 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
            c.z >= ext->bz0 && c.z < ext->bz1;
 }
 
-/** @brief LMB: add a voxel at the picked face, or on the ground plane. */
+/** @brief Add a voxel at a cell (bounds-checked) and request a repaint. */
+static void editor_add_cell(Editor* restrict ed, VoxelCoord t) {
+    if (editor_in_bounds(ed, t) && !voxel_occupied(&ed->world, t.x, t.y, t.z))
+        voxel_set(&ed->world, t.x, t.y, t.z, 1);
+    ed->viewport->repaint = true;
+    ed->field->repaint = true;
+}
+
+/** @brief Delete the voxel at a cell (bounds-checked) and request a repaint. */
+static void editor_delete_cell(Editor* restrict ed, VoxelCoord c) {
+    if (editor_in_bounds(ed, c))
+        voxel_set(&ed->world, c.x, c.y, c.z, 0);
+    ed->viewport->repaint = true;
+    ed->field->repaint = true;
+}
+
+/** @brief LMB press: add a voxel at the picked face, or on the ground plane,
+ *         and lock the drag's z plane to the target's z. */
 static void editor_add_at(Editor* restrict ed, int x, int y) {
     Entity* vp = ed->viewport;
     VoxelCoord cell;
@@ -196,27 +216,33 @@ static void editor_add_at(Editor* restrict ed, int x, int y) {
     } else {
         target = field_viewport_pick_ground(vp, x, y);
     }
-    if (editor_in_bounds(ed, target) && !voxel_occupied(&ed->world, target.x, target.y, target.z))
-        voxel_set(&ed->world, target.x, target.y, target.z, 1);
-    vp->repaint = true;
-    ed->field->repaint = true;
+    ed->paint_z = target.z;
+    editor_add_cell(ed, target);
 }
 
-/** @brief RMB: delete the picked voxel. */
+/** @brief RMB press: delete the picked voxel and lock the drag's z plane to
+ *         the picked cell (ground plane when the press hits empty space). */
 static void editor_delete_at(Editor* restrict ed, int x, int y) {
     Entity* vp = ed->viewport;
     VoxelCoord cell;
     int face = -1;
-    if (field_viewport_pick(vp, x, y, &cell, &face))
-        voxel_set(&ed->world, cell.x, cell.y, cell.z, 0);
-    vp->repaint = true;
-    ed->field->repaint = true;
+    if (field_viewport_pick(vp, x, y, &cell, &face)) {
+        ed->paint_z = cell.z;
+        editor_delete_cell(ed, cell);
+    } else {
+        ed->paint_z = field_viewport_pick_ground(vp, x, y).z;
+        vp->repaint = true;
+        ed->field->repaint = true;
+    }
 }
 
-/** @brief Apply the current paint button at a screen position. */
+/** @brief Apply the current paint button at a screen position during a drag.
+ *         The target is the inverse projection onto the z plane locked at
+ *         button press, so the drag edits cells at a constant z. */
 static void editor_apply_paint(Editor* restrict ed, int x, int y) {
-    if (ed->paint_button == RMB)      editor_delete_at(ed, x, y);
-    else if (ed->paint_button == LMB) editor_add_at(ed, x, y);
+    const VoxelCoord target = field_viewport_pick_plane(ed->viewport, x, y, ed->paint_z);
+    if (ed->paint_button == RMB)      editor_delete_cell(ed, target);
+    else if (ed->paint_button == LMB) editor_add_cell(ed, target);
 }
 
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
@@ -285,11 +311,19 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     else
         field_hit_test(f, fx, fy);
     if (editor_over_viewport(ed, fx, fy)) {
-        field_viewport_hover(ed->viewport, fx, fy);
-        if (ed->drag_mode == DRAG_PAINT)
+        if (ed->drag_mode == DRAG_PAINT) {
             editor_apply_paint(ed, fx, fy);              /* drag-paint */
-        else if (ed->drag_mode != DRAG_NONE)
+            /* cursor shows where the next edit lands: the locked plane */
+            field_viewport_hover_plane(ed->viewport, fx, fy, ed->paint_z);
+        } else if (ed->drag_mode != DRAG_NONE) {
             editor_apply_view_drag(ed, fx, fy);          /* rotate/scale/pan */
+            /* the pick buffer is stale until the redraw this drag triggers,
+             * so don't hover from it — the cursor reappears on the next move */
+            field_viewport_hover_clear(ed->viewport);
+        } else
+            field_viewport_hover(ed->viewport, fx, fy);   /* selection cursor */
+    } else {
+        field_viewport_hover_clear(ed->viewport);         /* off the viewport: no cursor */
     }
     ed->last_fx = fx;
     ed->last_fy = fy;
@@ -311,7 +345,9 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Key
             ed->drag_mode = DRAG_PAINT;
             ed->painting = true;
             ed->paint_button = bm;
-            editor_apply_paint(ed, x, y);
+            if (bm == RMB) editor_delete_at(ed, x, y);   /* press edit + lock paint_z */
+            else           editor_add_at(ed, x, y);
+            field_viewport_hover_plane(ed->viewport, x, y, ed->paint_z);  /* cursor at press */
         }
     }
     fprintf(stderr, "[input] press bm=%u at %d,%d SC=%u SN=%u pressed_vp=%d mode=%d occupied=%llu field=%ux%u vp=%ux%u\n",
@@ -834,6 +870,55 @@ static int editor_headless(uint32_t w, uint32_t h) {
     REDRAW();
     editor_delete_at(&ed, (int)sx, (int)sy);
     CHECK(voxel_occupied(&ed.world, gx, gy, 0) == false, "RMB deletes the ground voxel");
+
+    /* Drag-paint z-lock: press LMB on the apex top face — adds (0,0,5) and
+     * locks the drag to z=5. Dragging over empty ground far away must paint
+     * on the z=5 plane, never drop to the z=0 ground plane. The screen point
+     * of ground cell (15,15) lies over world (20.5,20.5) at z=5 (the iso
+     * projection shifts x+y with z), so the drag must add (20,20,5). */
+    REDRAW();
+    field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
+    editor_press(&ed, (int)sx, (int)sy, LMB, 0);
+    CHECK(ed.drag_mode == DRAG_PAINT && ed.paint_z == 5 && voxel_occupied(&ed.world, 0, 0, 5),
+          "press LMB on apex top: mode=PAINT paint_z=5, added (0,0,5) (mode=%d paint_z=%d)",
+          ed.drag_mode, (int)ed.paint_z);
+    float dx, dy;
+    field_viewport_project(vp, 15.5f, 15.5f, 0.0f, &dx, &dy);
+    editor_cursor_at(&ed, (int)dx, (int)dy);
+    CHECK(voxel_occupied(&ed.world, 20, 20, 5) && !voxel_occupied(&ed.world, 20, 20, 0) &&
+          !voxel_occupied(&ed.world, 15, 15, 5),
+          "drag keeps the press z: added (20,20,5); (20,20,0) and (15,15,5) untouched");
+    {
+        auto hext = (Viewport*)vp->extension;
+        CHECK(hext->hover_valid && hext->hover_face == -1 &&
+              hext->hover.x == 20 && hext->hover.y == 20 && hext->hover.z == 5,
+              "drag cursor shows the locked-plane target (20,20,5) (got %d,%d,%d face %d)",
+              hext->hover.x, hext->hover.y, hext->hover.z, hext->hover_face);
+    }
+    editor_release(&ed, (int)dx, (int)dy, LMB);
+    CHECK(ed.drag_mode == DRAG_NONE && !ed.painting, "release ends the paint drag");
+    voxel_set(&ed.world, 0, 0, 5, 0);
+    voxel_set(&ed.world, 20, 20, 5, 0);
+
+    /* Selection cursor: hovering a voxel sets the hover cell AND the
+     * field-level repaint (so the highlight redraws on the next frame);
+     * hovering empty ground or hover_clear hides it. */
+    REDRAW();
+    field_viewport_project(vp, 0.5f, 0.5f, 4.5f, &sx, &sy);   /* apex (0,0,4) top face */
+    ed.field->repaint = false;
+    field_viewport_hover(vp, (int)sx, (int)sy);
+    auto vpext = (Viewport*)vp->extension;
+    CHECK(vpext->hover_valid && vpext->hover.x == 0 && vpext->hover.y == 0 && vpext->hover.z == 4 &&
+          ed.field->repaint,
+          "hover on apex: cursor at (0,0,4), field->repaint set (highlight redraws at once)");
+    field_viewport_project(vp, 15.5f, 15.5f, 0.0f, &dx, &dy); /* empty ground */
+    field_viewport_hover(vp, (int)dx, (int)dy);
+    CHECK(vpext->hover_valid && vpext->hover_face == -1 &&
+          vpext->hover.x == 15 && vpext->hover.y == 15 && vpext->hover.z == 0 && ed.field->repaint,
+          "hover on empty ground shows the grid cursor at (15,15,0) (got %d,%d,%d face %d)",
+          vpext->hover.x, vpext->hover.y, vpext->hover.z, vpext->hover_face);
+    field_viewport_hover_clear(vp);
+    CHECK(!vpext->hover_valid, "hover_clear hides the cursor");
     #undef REDRAW
 
     /* View transform round-trip: rotate + zoom + pan, project a known ground

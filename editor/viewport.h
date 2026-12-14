@@ -455,9 +455,22 @@ static void field_viewport_draw(Entity* restrict entity) {
         free(order);
     }
 
-    /* Hover highlight: outline the hovered cell's camera-facing faces. */
+    /* Hover highlight (selection cursor): a picked voxel gets its
+     * camera-facing faces outlined (cube cursor); otherwise the cell on the
+     * hover plane (ground z = 0, or the locked paint plane during a drag)
+     * gets a flat square at that height (grid cursor). */
     if (ext->hover_valid) {
         const VoxelCoord c = ext->hover;
+        if (ext->hover_face < 0) {
+            float p[4][2];
+            field_viewport_project(entity, (float)c.x,     (float)c.y,     (float)c.z, &p[0][0], &p[0][1]);
+            field_viewport_project(entity, (float)c.x + 1, (float)c.y,     (float)c.z, &p[1][0], &p[1][1]);
+            field_viewport_project(entity, (float)c.x + 1, (float)c.y + 1, (float)c.z, &p[2][0], &p[2][1]);
+            field_viewport_project(entity, (float)c.x,     (float)c.y + 1, (float)c.z, &p[3][0], &p[3][1]);
+            for (int e = 0; e < 4; ++e)
+                field_viewport_draw_line(layer, b, p[e][0], p[e][1], p[(e + 1) & 3][0], p[(e + 1) & 3][1],
+                                         VP_HIGHLIGHT);
+        } else {
         const float c0 = cosf(ext->rot), s0 = sinf(ext->rot);
         const float vx = c0 + s0, vy = c0 - s0;
         for (int face = 0; face < VP_FACE_LIMIT; ++face) {
@@ -475,6 +488,7 @@ static void field_viewport_draw(Entity* restrict entity) {
             for (int e = 0; e < 4; ++e)
                 field_viewport_draw_line(layer, b, p[e][0], p[e][1], p[(e + 1) & 3][0], p[(e + 1) & 3][1],
                                          VP_HIGHLIGHT);
+        }
         }
     }
 
@@ -540,24 +554,37 @@ static inline uint32_t field_viewport_register(Field* field) {
 }
 
 /**
- * @brief Project a screen point onto the z = 0 ground plane (for placing a
- *        voxel where the cursor hits no existing voxel).
- * @return the ground cell (floored), regardless of occupancy.
+ * @brief Project a screen point onto the horizontal plane at world height
+ *        @p z (inverse of field_viewport_project for a fixed z): the z = 0
+ *        ground plane for placing a voxel where the cursor hits no existing
+ *        voxel, or the z plane locked at button press during a drag.
+ * @return the cell on that plane (floored), regardless of occupancy.
  */
-[[nodiscard]] static inline VoxelCoord field_viewport_pick_ground(const Entity* restrict entity,
-                                                                 int sx, int sy) {
+[[nodiscard]] static inline VoxelCoord field_viewport_pick_plane(const Entity* restrict entity,
+                                                                 int sx, int sy, int32_t z) {
     const auto ext = (const Viewport*)entity->extension;
     const float ox = (float)entity->bounds.l + (float)entity->width * 0.5f + ext->pan_x;
     const float oy = (float)entity->bounds.t + (float)entity->height * 0.55f + ext->pan_y;
-    const float u = ((float)sx - ox) / VP_HS;          /* = rx - ry        */
-    const float s = ((float)sy - oy) / VP_VS;           /* = rx + ry (z=0)  */
+    const float rz = (float)z * ext->zoom;
+    const float u = ((float)sx - ox) / VP_HS;               /* = rx - ry         */
+    const float s = (((float)sy - oy) + rz * VP_ES) / VP_VS; /* = rx + ry at z    */
     const float rx = (u + s) * 0.5f;
     const float ry = (s - u) * 0.5f;
     /* invert zoom + yaw (rotation by -rot) */
     const float c = cosf(ext->rot), sn = sinf(ext->rot);
     const float x = (rx * c + ry * sn) / ext->zoom;
     const float y = (-rx * sn + ry * c) / ext->zoom;
-    return (VoxelCoord){ (int32_t)floorf(x), (int32_t)floorf(y), 0 };
+    return (VoxelCoord){ (int32_t)floorf(x), (int32_t)floorf(y), z };
+}
+
+/**
+ * @brief Project a screen point onto the z = 0 ground plane (for placing a
+ *        voxel where the cursor hits no existing voxel).
+ * @return the ground cell (floored), regardless of occupancy.
+ */
+[[nodiscard]] static inline VoxelCoord field_viewport_pick_ground(const Entity* restrict entity,
+                                                                 int sx, int sy) {
+    return field_viewport_pick_plane(entity, sx, sy, 0);
 }
 
 /** @brief Add-offset for a picked face: the empty neighbouring cell. */
@@ -572,22 +599,49 @@ static inline uint32_t field_viewport_register(Field* field) {
     }
 }
 
-/** @brief Update the hover cell (host calls on cursor move over the viewport). */
-static inline void field_viewport_hover(Entity* restrict entity, int sx, int sy) {
+/** @brief Set/clear the selection cursor and request an immediate redraw
+ *         (field-level repaint, so the highlight shows on the next frame). */
+static inline void field_viewport_set_hover(Entity* restrict entity, bool valid,
+                                            VoxelCoord c, int face) {
     auto ext = (Viewport*)entity->extension;
+    const bool changed = valid != ext->hover_valid ||
+                         (valid && (ext->hover.x != c.x || ext->hover.y != c.y ||
+                                    ext->hover.z != c.z || ext->hover_face != face));
+    if (!changed) return;
+    ext->hover_valid = valid;
+    if (valid) {
+        ext->hover = c;
+        ext->hover_face = face;
+    } else {
+        ext->hover_face = -1;
+    }
+    entity->repaint = true;
+    entity->parent->parent->repaint = true;
+}
+
+/** @brief Update the selection cursor on a cursor move over the viewport.
+ *         A voxel under the cursor gets the cube cursor (picked cell + face);
+ *         empty space gets the grid cursor: the cell on the z = 0 ground
+ *         plane (hover_face = -1, drawn as a flat square on the grid). */
+static inline void field_viewport_hover(Entity* restrict entity, int sx, int sy) {
     VoxelCoord c;
     int face = -1;
-    if (field_viewport_pick(entity, sx, sy, &c, &face)) {
-        if (!ext->hover_valid || ext->hover.x != c.x || ext->hover.y != c.y ||
-            ext->hover.z != c.z || ext->hover_face != face) {
-            ext->hover = c;
-            ext->hover_face = face;
-            ext->hover_valid = true;
-            entity->repaint = true;
-        }
-    } else if (ext->hover_valid) {
-        ext->hover_valid = false;
-        ext->hover_face = -1;
-        entity->repaint = true;
-    }
+    if (field_viewport_pick(entity, sx, sy, &c, &face))
+        field_viewport_set_hover(entity, true, c, face);
+    else
+        field_viewport_set_hover(entity, true, field_viewport_pick_plane(entity, sx, sy, 0), -1);
+}
+
+/** @brief Selection cursor for a paint drag: always the cell on the locked
+ *         plane @p z where the next edit lands (hover_face = -1). */
+static inline void field_viewport_hover_plane(Entity* restrict entity, int sx, int sy, int32_t z) {
+    field_viewport_set_hover(entity, true, field_viewport_pick_plane(entity, sx, sy, z), -1);
+}
+
+/** @brief Hide the selection cursor (cursor off the viewport, or mid
+ *         rotate/scale/pan where the pick buffer is stale until redraw). */
+static inline void field_viewport_hover_clear(Entity* restrict entity) {
+    auto ext = (Viewport*)entity->extension;
+    if (ext->hover_valid)
+        field_viewport_set_hover(entity, false, (VoxelCoord){ 0, 0, 0 }, -1);
 }
