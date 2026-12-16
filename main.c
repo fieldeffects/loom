@@ -6,11 +6,16 @@
  *   loom --headless     self-test: voxel world + pick/add/delete + software
  *                       render to editor_headless.ppm (no window needed)
  */
+#include <stdlib.h>
 #include <string.h>
 #include "editor/editor.h"
 
 int main(int argc, char** argv) {
+    /* Debug hook: LOOM_WIN=WxH overrides the editor window size (testing). */
+    uint32_t w = EDITOR_WIDTH, h = EDITOR_HEIGHT;
+    const char* sz = getenv("LOOM_WIN");
+    if (sz) sscanf(sz, "%u,%u", &w, &h);
     if (argc > 1 && strcmp(argv[1], "--headless") == 0)
-        return editor_headless(EDITOR_WIDTH, EDITOR_HEIGHT);
-    return editor_run(EDITOR_WIDTH, EDITOR_HEIGHT);
+        return editor_headless(w, h);
+    return editor_run(w, h);
 }

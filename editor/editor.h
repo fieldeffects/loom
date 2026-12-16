@@ -47,6 +47,7 @@
 #include "../field/field_s7.h"
 #include "voxel.h"
 #include "viewport.h"
+#include "splat_gpu.h"   /* no-op unless LOOM_RENDERER_VULKAN */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +97,16 @@ typedef struct {
     Node*       viewport_node;     ///< Filled from init.scm's editor-viewport-node.
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
     Entity*     fps_box;          ///< Toolbar FPS readout (uid: editor-fps-uid).
+    Entity*     splat_box;       ///< Toolbar "gaussian splats" checkbox (uid: editor-splat-uid).
     uint32_t    viewport_type;
+
+    SplatCache  splats;            ///< Render-only Gaussian-splat cache over `world`.
+    uint32_t    splat_dispatched_rev;  ///< splat cache revision last sent to the GPU
+    bool        splat_mode;        ///< Checkbox: render the world as soft 3D Gaussians.
+    bool        splat_gpu_ok;      ///< Host has a GPU compute path for splats (Vulkan).
+#if defined(LOOM_RENDERER_VULKAN)
+    SplatGpu    splat_gpu;
+#endif
 
     SDL_Window*     window;
     bool            quit;
@@ -168,10 +178,19 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->viewport_node = s7_is_c_pointer(vn) ? (Node*)s7_c_pointer(vn) : nullptr;
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
-    if (!ed->viewport_node || !ed->viewport || !ed->fps_box)
+    ed->splat_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-splat-uid"));
+    if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->splat_box)
         fprintf(stderr, "[editor] init.scm did not publish the expected handles "
-                        "(node=%p viewport=%p fps=%p)\n",
-                (void*)ed->viewport_node, (void*)ed->viewport, (void*)ed->fps_box);
+                        "(node=%p viewport=%p fps=%p splat=%p)\n",
+                (void*)ed->viewport_node, (void*)ed->viewport, (void*)ed->fps_box,
+                (void*)ed->splat_box);
+
+    /* Render-only Gaussian-splat cache over the authoritative voxel world
+     * (regenerated per dirty chunk; physics/mutations never see it). */
+    splat_cache_init(&ed->splats, &ed->world);
+    ed->splats.palette = field_viewport_palette;
+    if (ed->viewport)
+        field_viewport_set_splat(ed->viewport, &ed->splats, false, false);
 
     /* Normalise the viewport entity's bounds r/b (inclusive) — see viewport.h. */
     if (ed->viewport) field_viewport_set_size(ed->viewport, w, h);
@@ -243,6 +262,20 @@ static void editor_apply_paint(Editor* restrict ed, int x, int y) {
     const VoxelCoord target = field_viewport_pick_plane(ed->viewport, x, y, ed->paint_z);
     if (ed->paint_button == RMB)      editor_delete_cell(ed, target);
     else if (ed->paint_button == LMB) editor_add_cell(ed, target);
+}
+
+/** @brief Poll the toolbar "gaussian splats" checkbox and apply a mode change:
+ *         switch the viewport between hard voxel faces and the soft Gaussian
+ *         cloud (render-only; the voxel world stays authoritative). */
+static void editor_poll_splat(Editor* restrict ed) {
+    if (!ed->splat_box) return;
+    const bool want = ed->splat_box->value[CP_COARSE] > 0.5f;
+    if (want == ed->splat_mode) return;
+    ed->splat_mode = want;
+    if (ed->viewport)
+        field_viewport_set_splat(ed->viewport, &ed->splats, want, ed->splat_gpu_ok);
+    fprintf(stderr, "[editor] render mode: %s\n",
+            want ? "GAUSSIAN SPLATS (soft cloud)" : "voxel faces");
 }
 
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
@@ -431,6 +464,10 @@ static void editor_pump_events(Editor* restrict ed, int wait_ms) {
 
 /* --- presentation -------------------------------------------------------------- */
 
+/* Renderer slot 5 is reserved for the SN stencil (uploaded so the splat
+ * compute pass can clip splats to the viewport via the node stencil). */
+#define R_LAYER_SN 5
+
 /** @brief Upload all field layers to the backend textures (init / after resize). */
 static void editor_upload_all(Editor* restrict ed) {
     renderer_upload_layer(&ed->renderer, R_LAYER_BG, ed->field->layer[BG]->data,
@@ -443,13 +480,15 @@ static void editor_upload_all(Editor* restrict ed) {
                           ed->field->layer[TL]->width, ed->field->layer[TL]->height);
     renderer_upload_layer(&ed->renderer, R_LAYER_ST, ed->field->layer[ST]->data,
                           ed->field->layer[ST]->width, ed->field->layer[ST]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_SN, ed->field->layer[SN]->data,
+                          ed->field->layer[SN]->width, ed->field->layer[SN]->height);
 }
 
 /** @brief Upload only the dirty rect of each layer (per-frame path). */
 static void editor_upload_dirty(Editor* restrict ed) {
     static const int map[][2] = {
         { R_LAYER_BG, BG }, { R_LAYER_NG, NG }, { R_LAYER_FG, FG },
-        { R_LAYER_TL, TL }, { R_LAYER_ST, ST },
+        { R_LAYER_TL, TL }, { R_LAYER_ST, ST }, { R_LAYER_SN, SN },
     };
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
         Frame* fr = ed->field->layer[map[i][1]];
@@ -481,10 +520,25 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
     field_viewport_set_size(ed->viewport, vn->width, vn->height);
     const ltrb32u local = { 0, 0, vn->width - 1, vn->height - 1 };
     field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
-    field_frame_copy_at(ed->field->layer[SC], &vn->buffer, frame->bounds.l, frame->bounds.t);
+    /* Restamp SC for every visible node, not just the viewport: the viewport
+     * node is fullscreen, so copying its buffer alone would clobber the stencil
+     * entries of nodes drawn on top of it (e.g. the toolbar checkbox). */
+    for (uint32_t n = 1; n < ed->field->nodes; ++n) {
+        Node* nd = &ed->field->node[n];
+        if (!nd->visible) continue;
+        Entity* fr = nullptr;
+        for (uint32_t i = 0; i < nd->entities; ++i)
+            if (nd->at[i].type == ST_NODE) { fr = &nd->at[i]; break; }
+        if (!fr) continue;
+        field_frame_copy_at(ed->field->layer[SC], &nd->buffer, fr->bounds.l, fr->bounds.t);
+    }
 
     if (renderer_resize(&ed->renderer, RENDERER_WINDOW_SDL3(ed->window), w, h))
         editor_upload_all(ed);
+#if defined(LOOM_RENDERER_VULKAN)
+    if (ed->splat_gpu_ok)
+        splat_gpu_resize(&ed->splat_gpu, &ed->renderer, w, h);
+#endif
     ed->field->repaint = true;
 }
 
@@ -557,6 +611,15 @@ static int editor_run(uint32_t w, uint32_t h) {
     printf("[editor] renderer: %s (%ux%u) — LMB add voxel, RMB delete, Esc quit\n",
            EDITOR_RENDERER_NAME, w, h);
     editor_upload_all(&ed);
+#if defined(LOOM_RENDERER_VULKAN)
+    /* GPU compute path for the Gaussian-splat render option (16×16 tiles,
+     * per-tile front-to-back alpha compositing — editor/splat_gpu.h). */
+    ed.splat_gpu_ok = splat_gpu_init(&ed.splat_gpu, &ed.renderer, w, h);
+    if (ed.splat_gpu_ok && ed.viewport)
+        field_viewport_set_splat(ed.viewport, &ed.splats, ed.splat_mode, true);
+    else
+        fprintf(stderr, "[editor] splat GPU compute unavailable — splat mode will rasterize on CPU\n");
+#endif
 
     /* FPS counter state: presented frames over a rolling 0.5 s window. */
     double fps_t0 = editor_now();
@@ -593,6 +656,7 @@ static int editor_run(uint32_t w, uint32_t h) {
             editor_pump_events(&ed, 100);
         }
         editor_apply_pending_resize(&ed);
+        editor_poll_splat(&ed);
         field_new_frame(ed.field);
 
         /* Debug hook: LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after
@@ -610,6 +674,32 @@ static int editor_run(uint32_t w, uint32_t h) {
                     editor_release(&ed, cx, cy, bm);
                     ed.field->repaint = true;   /* repaint so the next frame shows the edit */
                     printf("[editor] injected click %d,%d %s (occupied=%llu)\n", cx, cy, btn,
+                           (unsigned long long)voxel_occupied_count(&ed.world));
+                }
+            }
+        }
+
+        /* Debug hook: LOOM_TEST_SPLAT_ON_AT / LOOM_TEST_SPLAT_OFF_AT=<frame> —
+         * drive the splat checkbox value directly (window-size independent). */
+        if (ed.splat_box) {
+            const char* on = getenv("LOOM_TEST_SPLAT_ON_AT");
+            const char* off = getenv("LOOM_TEST_SPLAT_OFF_AT");
+            if (on && frame_no == atoi(on))  ed.splat_box->value[CP_COARSE] = 1.0f;
+            if (off && frame_no == atoi(off)) ed.splat_box->value[CP_COARSE] = 0.0f;
+        }
+
+        /* Debug hook: LOOM_TEST_BLOB=WxHxD — paint a WxHxD voxel box at (8,8,0). */
+        if (frame_no == 2) {
+            const char* blob = getenv("LOOM_TEST_BLOB");
+            if (blob) {
+                int bw = 0, bh = 0, bd = 0;
+                if (sscanf(blob, "%d,%d,%d", &bw, &bh, &bd) == 3) {
+                    for (int z = 0; z < bd; ++z)
+                        for (int y = 0; y < bh; ++y)
+                            for (int x = 0; x < bw; ++x)
+                                voxel_set(&ed.world, 8 + x, 8 + y, z, 1);
+                    ed.field->repaint = true;
+                    printf("[editor] injected blob %dx%dx%d (occupied=%llu)\n", bw, bh, bd,
                            (unsigned long long)voxel_occupied_count(&ed.world));
                 }
             }
@@ -639,8 +729,8 @@ static int editor_run(uint32_t w, uint32_t h) {
          * until frame 300, then release. Exercises the full
          * edit → repaint → upload → present path under load. */
         if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_WIGGLE")) {
-            const int cx = 640 + (int)(20.0 * cos(frame_no * 0.3));
-            const int cy = 650 + (int)(15.0 * sin(frame_no * 0.3));
+            const int cx = (int)ed.field->width / 2 + (int)(20.0 * cos(frame_no * 0.3));
+            const int cy = (int)ed.field->height / 2 + (int)(15.0 * sin(frame_no * 0.3));
             if (frame_no == 3) editor_press(&ed, cx, cy, LMB, 0);
             else                editor_cursor_at(&ed, cx, cy);
             if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
@@ -662,6 +752,7 @@ static int editor_run(uint32_t w, uint32_t h) {
 
         /* CPU-side redraw only when something changed. */
         const bool scene = ed.field->repaint;
+        /* (the viewport's splat branch rebuilds the cache during the draw above) */
         double t_draw = 0, t_up = 0, t_present = 0;
         const bool prof = getenv("LOOM_PROFILE") != nullptr;
         if (scene) {
@@ -696,9 +787,29 @@ static int editor_run(uint32_t w, uint32_t h) {
             editor_upload_dirty(&ed);
             t_up = editor_now() - t0;
         }
+#if defined(LOOM_RENDERER_VULKAN)
+        /* Splat compute dispatch (outside the render pass): the viewport draw
+         * above rebuilt the screen-space splat cache; upload + dispatch it —
+         * but only when the cache revision actually moved (edit or view
+         * change) or the output image was just (re)created. Hover-only
+         * repaints skip the full-screen dispatch entirely. */
+        if (scene && ed.splat_mode && ed.splat_gpu_ok &&
+            (ed.splats.revision != ed.splat_dispatched_rev || !ed.splat_gpu.image_ready)) {
+            splat_gpu_frame(&ed.splat_gpu, &ed.renderer, &ed.splats,
+                            &ed.viewport->bounds,
+                            (uint32_t)(ed.viewport_node - ed.field->node),
+                            ed.renderer.width, ed.renderer.height);
+            ed.splat_dispatched_rev = ed.splats.revision;
+        }
+#endif
         renderer_begin_render(&ed.renderer, image_index);
         renderer_draw_layer(&ed.renderer, R_LAYER_BG);
         renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+#if defined(LOOM_RENDERER_VULKAN)
+        /* Gaussian-splat overlay between NG and FG (hover highlight in FG stays on top). */
+        if (ed.splat_mode && ed.splat_gpu_ok)
+            splat_gpu_draw(&ed.splat_gpu, &ed.renderer);
+#endif
         renderer_draw_layer(&ed.renderer, R_LAYER_FG);
         renderer_draw_layer(&ed.renderer, R_LAYER_TL);
         if (ed.field->staging)
@@ -753,6 +864,11 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
     }
 
+#if defined(LOOM_RENDERER_VULKAN)
+    if (ed.splat_gpu_ok)
+        splat_gpu_destroy(&ed.splat_gpu, &ed.renderer);
+#endif
+    splat_cache_free(&ed.splats);
     renderer_destroy(&ed.renderer);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
@@ -919,6 +1035,147 @@ static int editor_headless(uint32_t w, uint32_t h) {
           vpext->hover.x, vpext->hover.y, vpext->hover.z, vpext->hover_face);
     field_viewport_hover_clear(vp);
     CHECK(!vpext->hover_valid, "hover_clear hides the cursor");
+
+    /* --- Gaussian-splat render option (toolbar checkbox) ----------------------
+     * Splats are a render-only cache regenerated per dirty chunk; the voxel
+     * world stays the sole source of truth for edits/picking. Headless has no
+     * GPU, so the CPU raster path (same 16×16 tiles + compositing math as the
+     * GPU compute path) is exercised here. */
+    printf("[headless] gaussian splat render option\n");
+    Entity* sbox = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "editor-splat-uid"));
+    CHECK(sbox != nullptr, "init.scm published editor-splat-uid (splat checkbox)");
+    {
+        const int cx = (int)(sbox->bounds.l + sbox->bounds.r) / 2;
+        const int cy = (int)(sbox->bounds.t + sbox->bounds.b) / 2;
+        editor_press(&ed, cx, cy, LMB, 0);
+        editor_release(&ed, cx, cy, LMB);
+        editor_poll_splat(&ed);
+    }
+    CHECK(sbox->value[CP_COARSE] > 0.5f, "press on splat checkbox toggles value on");
+    CHECK(ed.splat_mode, "checkbox on -> splat render mode (soft Gaussian cloud)");
+    REDRAW();
+    CHECK(ed.splats.built && ed.splats.proj_count > 0,
+          "splat cache rebuilt per dirty region (%u projected / %u cached splats)",
+          ed.splats.proj_count, ed.splats.all_count);
+    {
+        /* one splat per iso-zero surface face (the 5 camera-relevant faces —
+         * bottom -Z is never visible from the fixed above-camera): brute-force
+         * the exposed-face count over the edit bounds */
+        auto vext = (Viewport*)vp->extension;
+        uint64_t exposed = 0;
+        for (int32_t z = vext->bz0; z < vext->bz1; ++z)
+            for (int32_t y = vext->by0; y < vext->by1; ++y)
+                for (int32_t x = vext->bx0; x < vext->bx1; ++x) {
+                    if (!voxel_occupied(&ed.world, x, y, z)) continue;
+                    for (int f = 0; f < SPLAT_FACE_LIMIT; ++f)
+                        if (!voxel_occupied(&ed.world, x + SPLAT_FACE_DIR[f][0],
+                                             y + SPLAT_FACE_DIR[f][1], z + SPLAT_FACE_DIR[f][2]))
+                            ++exposed;
+                }
+        CHECK(ed.splats.all_count == exposed,
+              "one splat per iso-zero surface face (%llu == %llu)",
+              (unsigned long long)ed.splats.all_count, (unsigned long long)exposed);
+    }
+    /* isolated voxel -> exactly 6 face splats; its TOP splat normal is +Z (SDF gradient) */
+    editor_add_cell(&ed, (VoxelCoord){ 15, -15, 2 });
+    REDRAW();
+    {
+        uint32_t n6 = 0;
+        bool top_ok = false;
+        for (uint32_t i = 0; i < ed.splats.all_count; ++i) {
+            const Splat* s = &ed.splats.all[i];
+            if (s->cx == 15 && s->cy == -15 && s->cz == 2) {
+                ++n6;
+                if (s->face == SPLAT_FACE_TOP && fabsf(s->nz - 1.0f) < 0.05f) top_ok = true;
+            }
+        }
+        CHECK(n6 == SPLAT_FACE_LIMIT, "isolated voxel emits one splat per exposed face (got %u, want %d)",
+              n6, SPLAT_FACE_LIMIT);
+        CHECK(top_ok, "top-face splat normal is +Z from the SDF gradient");
+    }
+    editor_delete_cell(&ed, (VoxelCoord){ 15, -15, 2 });
+    REDRAW();
+    /* picking still works in splat mode (front-most splat wins) */
+    field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
+    {
+        VoxelCoord cell;
+        int face = -1;
+        const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
+        CHECK(hit && cell.x == 0 && cell.y == 0 && cell.z == 4 && face == VP_FACE_TOP,
+              "splat mode: pick apex top -> (0,0,4) face TOP (got %d,%d,%d face %d)",
+              cell.x, cell.y, cell.z, face);
+    }
+    /* not spotty: the apex top-face diamond must be densely covered by
+     * overlapping low-opacity splats (no holes), and its centre must be a
+     * saturated soft blend, not one faint disc over the background. */
+    {
+        float p[4][2];
+        field_viewport_face_quad(vp, (VoxelCoord){ 0, 0, 4 }, VP_FACE_TOP, p);
+        float minx = p[0][0], maxx = p[0][0], miny = p[0][1], maxy = p[0][1];
+        for (int e = 1; e < 4; ++e) {
+            if (p[e][0] < minx) minx = p[e][0];
+            if (p[e][0] > maxx) maxx = p[e][0];
+            if (p[e][1] < miny) miny = p[e][1];
+            if (p[e][1] > maxy) maxy = p[e][1];
+        }
+        uint32_t total = 0, covered = 0;
+        for (int y = (int)floorf(miny); y <= (int)ceilf(maxy); ++y)
+            for (int x = (int)floorf(minx); x <= (int)ceilf(maxx); ++x) {
+                int sign = 0;
+                bool inside = true;
+                for (int e = 0; e < 4 && inside; ++e) {
+                    const float* a = p[e];
+                    const float* bq = p[(e + 1) & 3];
+                    const float cross = (bq[0] - a[0]) * ((float)y + 0.5f - a[1]) -
+                                        (bq[1] - a[1]) * ((float)x + 0.5f - a[0]);
+                    if (cross != 0.0f) {
+                        const int s = cross > 0.0f ? 1 : -1;
+                        if (sign == 0) sign = s;
+                        else if (s != sign) inside = false;
+                    }
+                }
+                if (!inside) continue;
+                ++total;
+                const uint32_t px = field_frame_get(ed.field->layer[NG], (uint32_t)x, (uint32_t)y);
+                if (px != VP_BACKGROUND && px != VP_GRID) ++covered;
+            }
+        CHECK(total > 0 && covered * 100 >= total * 85,
+              "apex diamond densely covered, not spotty (%u/%u px)", covered, total);
+        const uint32_t px = field_frame_get(ed.field->layer[NG], (uint32_t)sx, (uint32_t)sy);
+        const uint32_t r = (px >> 24) & 0xFF, g = (px >> 16) & 0xFF, b = (px >> 8) & 0xFF;
+        CHECK(px != VP_BACKGROUND && px != 0xE08BD0FF && r > 150 && b > 150,
+              "apex centre is a saturated soft blend, not a single faint disc (got %08X r=%u g=%u b=%u)",
+              px, r, g, b);
+    }
+    /* editing still works in splat mode: LMB on the picked apex face adds (0,0,5) */
+    ed.paint_button = LMB;
+    editor_add_at(&ed, (int)sx, (int)sy);
+    CHECK(voxel_occupied(&ed.world, 0, 0, 5), "splat mode: LMB adds on apex top -> (0,0,5)");
+    editor_delete_cell(&ed, (VoxelCoord){ 0, 0, 5 });
+    REDRAW();
+    /* toggle back off */
+    {
+        const int cx = (int)(sbox->bounds.l + sbox->bounds.r) / 2;
+        const int cy = (int)(sbox->bounds.t + sbox->bounds.b) / 2;
+        editor_press(&ed, cx, cy, LMB, 0);
+        editor_release(&ed, cx, cy, LMB);
+        editor_poll_splat(&ed);
+    }
+    CHECK(!ed.splat_mode && sbox->value[CP_COARSE] < 0.5f,
+          "second press -> back to voxel-face mode");
+    REDRAW();
+    {
+        VoxelCoord cell;
+        int face = -1;
+        field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
+        const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
+        CHECK(hit && cell.x == 0 && cell.y == 0 && cell.z == 4 && face == VP_FACE_TOP,
+              "face mode again: pick apex top -> (0,0,4) face TOP (got %d,%d,%d face %d)",
+              cell.x, cell.y, cell.z, face);
+    }
+    /* leave the viewport flagged for repaint, as the earlier hover_clear did,
+     * so the following direct field_draw_scene tests (rot=pi pick) redraw it */
+    vp->repaint = true;
     #undef REDRAW
 
     /* View transform round-trip: rotate + zoom + pan, project a known ground
@@ -993,6 +1250,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     CHECK(wr == 0, "wrote editor_headless.ppm");
     field_frame_flush(&out);
 
+    splat_cache_free(&ed.splats);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
     voxel_world_free(&ed.world);

@@ -21,3 +21,4 @@
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
 (define editor-fps-uid      tb-fps-uid)
+(define editor-splat-uid    tb-splat-uid)

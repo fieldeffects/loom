@@ -9,6 +9,8 @@
 (define tb-title-uid   #x202)
 (define tb-hint-uid    #x203)
 (define tb-fps-uid     #x204)
+(define tb-splat-uid   #x205)
+(define tb-splat-label-uid #x206)
 (define toolbar-width   560)
 (define toolbar-height  56)
 (define toolbar-anchors ANCHOR_NONE)
@@ -58,6 +60,33 @@
       Height:   20
       Type:     ST_TEXTBOX
       Label:    "FPS --"
+      CoreType: F_CT_STATIC
+      Flags:    TRANSPARENT
+    )
+    ;; Render-option checkbox: render the voxel world as a cloud of soft 3-D
+    ;; Gaussians instead of hard voxel faces (editor/splat.h). The host polls
+    ;; value[CP_COARSE] of this entity (published as editor-splat-uid).
+    (sector
+      ID:           tb-splat-uid
+      NodeID:       toolbar-id
+      Left:         330
+      Top:          6
+      Width:        20
+      Height:       20
+      Type:         ST_CHECKBOX
+      DefaultValue: 0
+      CoreType:     F_CT_CONTROL
+      Flags:        0
+    )
+    (sector
+      ID:       tb-splat-label-uid
+      NodeID:   toolbar-id
+      Left:     354
+      Top:      10
+      Width:    190
+      Height:   20
+      Type:     ST_TEXTBOX
+      Label:    "gaussian splats"
       CoreType: F_CT_STATIC
       Flags:    TRANSPARENT
     )
