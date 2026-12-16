@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)
 
 # Default to Clang unless the user explicitly overrides the compiler.
 if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
@@ -8,17 +8,15 @@ if(NOT DEFINED CMAKE_C_COMPILER AND NOT DEFINED ENV{CC})
     endif()
 endif()
 
-set(CMAKE_C_STANDARD 23)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_C_EXTENSIONS ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Debug CACHE STRING "Choose the type of build." FORCE)
 endif()
 
-project(LOOM LANGUAGES C)
-
+# CXX is required by the glslang submodule (shader compiler, built as a
+# standalone tool). Engine code is C23 only — see AGENTS.md §2.
+project(LOOM LANGUAGES C CXX)
 
 # Repo root on the include path so both the library ("field/…") and the app
 # ("editor/…") resolve uniformly from any directory.
@@ -26,8 +24,6 @@ include_directories(${CMAKE_SOURCE_DIR})
 
 # The standalone field GUI library: header-only, backend-free (no Vulkan /
 # OpenGL / GLFW), used by the editor for its whole UI (viewport + toolbar).
-# Host programs attach it by linking this INTERFACE target and including
-# field/field.h.
 add_library(field INTERFACE)
 target_include_directories(field INTERFACE ${CMAKE_SOURCE_DIR})
 
@@ -36,14 +32,29 @@ target_include_directories(field INTERFACE ${CMAKE_SOURCE_DIR})
 set(LOOM_RENDERER "vulkan" CACHE STRING "Rendering backend: vulkan or opengl")
 set_property(CACHE LOOM_RENDERER PROPERTY STRINGS vulkan opengl)
 
-# Platform layer: SDL3 (AGENTS.md §2). The field renderer backends are
-# platform-agnostic (field/backend/renderer_window.h) — FIELD_PLATFORM_SDL3
-# selects the SDL3 path (SDL_Vulkan_CreateSurface / SDL_GL_*).
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+# --- Third-party dependencies (git submodules under third_party/) -----------
+# All deps are built from source — no system SDK required.
+# Initialize with: git submodule update --init --recursive
 
-# s7 Scheme interpreter (INTERFACE target compiling s7/s7.c into the host) —
-# drives the editor layout (editor/init.scm) via field/field_s7.h.
+function(loom_require_submodule path)
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${path}/CMakeLists.txt")
+        message(FATAL_ERROR
+            "Submodule '${path}' is not initialized. Run: git submodule update --init --recursive")
+    endif()
+endfunction()
+
+# SDL3 — windowing, input, GPU device abstraction (AGENTS.md §2).
+loom_require_submodule("third_party/SDL3")
+set(SDL_SHARED OFF CACHE BOOL "Build SDL3 as shared library" FORCE)
+set(SDL_STATIC ON  CACHE BOOL "Build SDL3 as static library" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS      OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES   OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL    OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/SDL3)
+# Provides: SDL3::SDL3 (alias for SDL3-static)
+
+# s7 Scheme interpreter (drives the editor layout via field/field_s7.h).
 add_subdirectory(s7 build/s7)
 find_package(Threads REQUIRED)
 
@@ -52,18 +63,45 @@ if(LOOM_RENDERER STREQUAL "opengl")
     include_directories(${OPENGL_INCLUDE_DIRS})
     set(RENDERER_LIBS ${OPENGL_LIBRARIES})
     set(RENDERER_DEFS LOOM_RENDERER_OPENGL)
-    set(RENDERER_SOURCES "")
     message(STATUS "Renderer: OpenGL 3.3 Core")
-elseif(LOOM_RENDERER STREQUAL "vulkan")
-    # Vulkan backend — headers vendored in third_party/vulkan, loader from system
-    set(Vulkan_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/vulkan)
-    find_package(Vulkan REQUIRED)
-    include_directories(${Vulkan_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/vulkan)
-    set(RENDERER_LIBS ${Vulkan_LIBRARIES})
-    set(RENDERER_DEFS LOOM_RENDERER_VULKAN)
 
-    # Compile GLSL shaders to SPIR-V at build time; the backend #embeds the
-    # .spv files next to the sources (field/backend/vulkan_backend.h).
+elseif(LOOM_RENDERER STREQUAL "vulkan")
+    # Vulkan-Headers — header-only, provides Vulkan::Headers target.
+    loom_require_submodule("third_party/Vulkan-Headers")
+    add_subdirectory(third_party/Vulkan-Headers)
+
+    # Vulkan-Loader — provides the `vulkan` library (Vulkan::Loader alias).
+    # Disable tests and unneeded WSI surfaces (we use SDL3 for windowing,
+    # not the loader's WSI).
+    loom_require_submodule("third_party/Vulkan-Loader")
+    set(BUILD_TESTS                 OFF CACHE BOOL "" FORCE)
+    set(LOADER_CODEGEN              OFF CACHE BOOL "" FORCE)
+    set(VULKAN_HEADERS_INSTALL_DIR  "" CACHE PATH "" FORCE)
+    set(BUILD_WSI_XCB_SUPPORT       OFF CACHE BOOL "" FORCE)
+    set(BUILD_WSI_XLIB_SUPPORT      OFF CACHE BOOL "" FORCE)
+    set(BUILD_WSI_XLIB_XRANDR_SUPPORT OFF CACHE BOOL "" FORCE)
+    set(BUILD_WSI_WAYLAND_SUPPORT    OFF CACHE BOOL "" FORCE)
+    set(BUILD_WSI_DIRECTFB_SUPPORT   OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/Vulkan-Loader)
+
+    # glslang — provides the glslang-standalone executable (glslangValidator)
+    # used at build time to compile GLSL → SPIR-V.
+    loom_require_submodule("third_party/glslang")
+    set(ENABLE_GLSLANG_BINARIES ON  CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_TESTS   OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING           OFF CACHE BOOL "" FORCE)
+    set(BUILD_EXTERNAL          OFF CACHE BOOL "" FORCE)
+    set(ENABLE_HLSL             OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OPT              OFF CACHE BOOL "" FORCE)
+    set(ENABLE_PCH              OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/glslang)
+
+    set(RENDERER_LIBS Vulkan::Loader Vulkan::Headers)
+    set(RENDERER_DEFS LOOM_RENDERER_VULKAN)
+    include_directories(${CMAKE_SOURCE_DIR}/third_party/Vulkan-Headers/include)
+
+    # Compile GLSL shaders to SPIR-V at build time using the glslang binary
+    # built from the submodule. The backend #embeds the .spv files.
     set(SHADER_DIR ${CMAKE_SOURCE_DIR}/shaders)
     set(SHADER_SOURCES
         ${SHADER_DIR}/layer.vert
@@ -80,15 +118,16 @@ elseif(LOOM_RENDERER STREQUAL "vulkan")
         set(SPV_OUTPUT ${SHADER_DIR}/${SHADER_NAME}.spv)
         add_custom_command(
             OUTPUT ${SPV_OUTPUT}
-            COMMAND glslangValidator -V ${SHADER} -o ${SPV_OUTPUT}
-            DEPENDS ${SHADER}
+            COMMAND $<TARGET_FILE:glslang-standalone> -V ${SHADER} -o ${SPV_OUTPUT}
+            DEPENDS ${SHADER} glslang-standalone
             VERBATIM
             COMMENT "Compiling shader ${SHADER_NAME} to SPIR-V"
         )
         list(APPEND SHADER_OUTPUTS ${SPV_OUTPUT})
     endforeach()
     add_custom_target(shaders ALL DEPENDS ${SHADER_OUTPUTS})
-    message(STATUS "Renderer: Vulkan")
+    message(STATUS "Renderer: Vulkan (shaders via glslang submodule)")
+
 else()
     message(FATAL_ERROR "Unknown LOOM_RENDERER: '${LOOM_RENDERER}'. Use 'vulkan' or 'opengl'.")
 endif()
@@ -97,17 +136,46 @@ endif()
 # header-only style like the field library itself.
 add_executable(loom main.c)
 
+# C23 for our code only — third-party submodules set their own C standard.
+set_target_properties(loom PROPERTIES
+    C_STANDARD 23
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS ON
+)
+
 if(LOOM_RENDERER STREQUAL "vulkan")
     add_dependencies(loom shaders)
 endif()
 
 target_compile_definitions(loom PRIVATE ${RENDERER_DEFS} FIELD_PLATFORM_SDL3)
-target_link_libraries(loom field s7 ${RENDERER_LIBS} PkgConfig::SDL3 m dl Threads::Threads)
 
-target_compile_options(loom PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-    $<$<CONFIG:Debug>:-O0 -g>
-    $<$<CONFIG:Release>:-O3>
-)
+# MSVC deprecates strncpy/sprintf etc.; the code uses them intentionally
+# (bounded copies). Silence the CRT security warnings on Windows.
+if(WIN32)
+    target_compile_definitions(loom PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# Platform system libraries: m (math) and dl (dynamic loading) are Unix-only;
+# on Windows both are part of the CRT / kernel32.
+if(WIN32)
+    target_link_libraries(loom field s7 ${RENDERER_LIBS} SDL3::SDL3 Threads::Threads)
+else()
+    target_link_libraries(loom field s7 ${RENDERER_LIBS} SDL3::SDL3 m dl Threads::Threads)
+endif()
+
+# Warning flags are GCC/Clang-specific; MSVC uses /W4 etc.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(loom PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        $<$<CONFIG:Debug>:-O0 -g>
+        $<$<CONFIG:Release>:-O3>
+    )
+elseif(MSVC)
+    target_compile_options(loom PRIVATE
+        /W4
+        $<$<CONFIG:Debug>:/Od /Zi>
+        $<$<CONFIG:Release>:/O2>
+    )
+endif()

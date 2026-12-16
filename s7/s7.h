@@ -12,7 +12,11 @@ typedef int64_t s7_int;
 typedef double s7_double;
 
 #ifndef __cplusplus
-#ifndef _MSC_VER
+#if !defined(_MSC_VER) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L)
+  /* C23: bool/true/false are keywords; stdbool.h is a no-op but harmless.
+   * With _MSC_VER + C23 (clang --target=...-windows-msvc defines _MSC_VER),
+   * we must NOT redefine bool as unsigned char — C23 forbids implicit
+   * pointer-to-integer conversion except to _Bool. */
   #include <stdbool.h>
 #else
 #ifndef true

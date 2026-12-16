@@ -247,7 +247,7 @@
 #define With_Immutable_Unquote WITH_IMMUTABLE_UNQUOTE
 
 #ifndef WITH_C_LOADER
-  #if (WITH_GCC && (!__MINGW32__) && (!__CYGWIN__)) || defined(__TINYC__)
+  #if (WITH_GCC && (!__MINGW32__) && (!__CYGWIN__) && (!_MSC_VER)) || defined(__TINYC__)
     #define WITH_C_LOADER 1
   /* (load file.so [e]) looks for ([e] 'init_func) and if found, calls it as the shared object init function.
    * If With_System_Extras is 0, the caller needs to supply system and delete-file so that cload.scm works.
