@@ -132,9 +132,38 @@ else()
     message(FATAL_ERROR "Unknown LOOM_RENDERER: '${LOOM_RENDERER}'. Use 'vulkan' or 'opengl'.")
 endif()
 
+# Tracy profiler client (AGENTS.md §2 — "introduce when there is measurable
+# work"; the editor's per-frame hot paths are now measurable). The root
+# CMakeLists of the submodule builds only the TracyClient library; zones in
+# editor/ compile to no-ops unless LOOM_TRACY is ON.
+set(LOOM_TRACY ON CACHE BOOL "Build with TracyC profiler zones")
+if(LOOM_TRACY)
+    loom_require_submodule("third_party/tracy")
+    set(TRACY_ENABLE   ON  CACHE BOOL "" FORCE)
+    set(TRACY_ON_DEMAND OFF CACHE BOOL "" FORCE)
+    # system tracing pulls in <atomic> copy-init that some toolchains reject; we
+    # only need zones/plots/frame marks
+    set(TRACY_NO_SYSTEM_TRACING ON CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/tracy)
+endif()
+
 # The loom editor: single translation unit (main.c includes editor/*.h),
 # header-only style like the field library itself.
 add_executable(loom main.c)
+
+if(LOOM_TRACY)
+    target_compile_definitions(loom PRIVATE LOOM_TRACY)
+    target_link_libraries(loom Tracy::TracyClient)
+endif()
+
+if(LOOM_RENDERER STREQUAL "vulkan")
+    # The loader target is SHARED: loom.exe imports vulkan-1.dll at load time.
+    # Copy it next to the exe so the script-built binary also runs on machines
+    # without a system-wide Vulkan runtime (System32 vulkan-1.dll).
+    add_custom_command(TARGET loom POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:vulkan> $<TARGET_FILE_DIR:loom>
+        COMMENT "Copying vulkan-1.dll next to loom.exe")
+endif()
 
 # C23 for our code only — third-party submodules set their own C standard.
 set_target_properties(loom PROPERTIES

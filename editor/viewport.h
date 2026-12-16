@@ -27,6 +27,7 @@
 #include "../field/field.h"
 #include "voxel.h"
 #include "splat.h"
+#include "prof.h"
 
 #include <math.h>
 #include <string.h>
@@ -67,8 +68,12 @@ typedef struct Viewport {
     uint8_t*  pick_face;   ///< Per-pixel face id.
     uint32_t  pick_cap;    ///< Allocated pick buffer pixels.
 
-    VoxelCoord* cell;      ///< Draw list: visible occupied cells, sorted far-to-near.
-    double*     key;       ///< Draw list: depth sort key per cell.
+    VoxelCoord* cell;      ///< Draw list: occupied cells inside the edit bounds.
+    uint8_t*    cell_mat;  ///< Parallel to cell: material id.
+    uint8_t*    cell_mask; ///< Parallel to cell: exposed-face bitmask
+                           ///< (bit0 +Z, bit1 +X, bit2 +Y, bit3 -X, bit4 -Y).
+    double*     key;       ///< Scratch: view-space depth per cell.
+    uint64_t*   keyf;      ///< Packed radix keys: quantized depth << 32 | cell index.
     uint32_t    cell_count;
     uint32_t    cell_cap;
 
@@ -97,6 +102,16 @@ typedef struct Viewport {
     uint32_t    splat_rev;  ///< splat cache revision already stamped into pick
     uint32_t    hover_px_l, hover_px_t, hover_px_r, hover_px_b;  ///< last hover stamp in FG
     bool        hover_px_valid;
+
+    /* Scene signature of the last FULL NG draw. When a repaint finds view,
+     * world revision, size and render mode unchanged, the scene pixels are
+     * already on the texture: skip the rebuild and only update the FG hover
+     * rect (plain mouse movement must not cost a fullscreen redraw+upload). */
+    bool     sig_valid;
+    uint32_t sig_w, sig_h;
+    float    sig_rot, sig_zoom, sig_pan_x, sig_pan_y;
+    uint64_t sig_world_rev;
+    bool     sig_splat, sig_splat_gpu;
 } Viewport;
 
 /** @brief The world bound to viewport entities (set once before creation). */
@@ -137,6 +152,35 @@ static inline void field_viewport_set_splat(Entity* restrict entity, SplatCache*
     return splat_shade(c, f);
 }
 
+/** @brief Cached view transform: cosf/sinf(rot) and the projection origin,
+ *         computed ONCE per draw (or per pick) instead of per projected point —
+ *         the old path called cosf/sinf 12+ times per voxel cell per frame. */
+typedef struct {
+    float c, s;       ///< cos/sin of ext->rot
+    float zoom;      ///< ext->zoom
+    float ox, oy;     ///< projection origin: viewport centre + pan
+} ViewTrig;
+
+static inline void field_viewport_trig(const Entity* restrict e, ViewTrig* restrict t) {
+    const auto ext = (const Viewport*)e->extension;
+    t->c    = cosf(ext->rot);
+    t->s    = sinf(ext->rot);
+    t->zoom = ext->zoom;
+    t->ox   = (float)e->bounds.l + (float)e->width * 0.5f + ext->pan_x;
+    t->oy   = (float)e->bounds.t + (float)e->height * 0.55f + ext->pan_y;
+}
+
+/** @brief Project with a cached ViewTrig (hot path). */
+static inline void field_viewport_project_t(const ViewTrig* restrict t,
+                                            float wx, float wy, float wz,
+                                            float* restrict sx, float* restrict sy) {
+    const float rx = (wx * t->c - wy * t->s) * t->zoom;
+    const float ry = (wx * t->s + wy * t->c) * t->zoom;
+    const float rz = wz * t->zoom;
+    *sx = (rx - ry) * VP_HS + t->ox;
+    *sy = (rx + ry) * VP_VS - rz * VP_ES + t->oy;
+}
+
 /** @brief Project a world point to viewport float pixels, applying the view
  *         transform (yaw around the world origin, uniform zoom, then pan):
  *             rotate (wx, wy) by ext->rot, scale all axes by ext->zoom,
@@ -144,15 +188,9 @@ static inline void field_viewport_set_splat(Entity* restrict entity, SplatCache*
 static inline void field_viewport_project(const Entity* restrict e,
                                                        float wx, float wy, float wz,
                                                        float* restrict sx, float* restrict sy) {
-    const auto ext = (const Viewport*)e->extension;
-    const float ox = (float)e->bounds.l + (float)e->width * 0.5f + ext->pan_x;
-    const float oy = (float)e->bounds.t + (float)e->height * 0.55f + ext->pan_y;
-    const float c = cosf(ext->rot), s = sinf(ext->rot);
-    const float rx = (wx * c - wy * s) * ext->zoom;
-    const float ry = (wx * s + wy * c) * ext->zoom;
-    const float rz = wz * ext->zoom;
-    *sx = (rx - ry) * VP_HS + ox;
-    *sy = (rx + ry) * VP_VS - rz * VP_ES + oy;
+    ViewTrig t;
+    field_viewport_trig(e, &t);
+    field_viewport_project_t(&t, wx, wy, wz, sx, sy);
 }
 
 /* --- sector handlers ------------------------------------------------------- */
@@ -182,7 +220,10 @@ static void field_viewport_free(Entity* restrict entity) {
     free(ext->pick);
     free(ext->pick_face);
     free(ext->cell);
+    free(ext->cell_mat);
+    free(ext->cell_mask);
     free(ext->key);
+    free(ext->keyf);
     if (field_viewport_entity == entity) field_viewport_entity = nullptr;
 }
 
@@ -205,9 +246,12 @@ static inline void field_viewport_set_size(Entity* restrict entity, uint32_t w, 
 
 static void field_viewport_init(Entity* restrict entity) {
     auto ext = (Viewport*)entity->extension;
-    ext->cell_cap = 1024;
-    ext->cell     = malloc((size_t)ext->cell_cap * sizeof(VoxelCoord));
-    ext->key      = malloc((size_t)ext->cell_cap * sizeof(double));
+    ext->cell_cap  = 1024;
+    ext->cell      = malloc((size_t)ext->cell_cap * sizeof(VoxelCoord));
+    ext->cell_mat  = malloc((size_t)ext->cell_cap * sizeof(uint8_t));
+    ext->cell_mask = malloc((size_t)ext->cell_cap * sizeof(uint8_t));
+    ext->key       = malloc((size_t)ext->cell_cap * sizeof(double));
+    ext->keyf      = malloc((size_t)ext->cell_cap * sizeof(uint64_t));
     field_viewport_set_size(entity, entity->width, entity->height);
 }
 
@@ -310,41 +354,51 @@ static void field_viewport_draw_line(Frame* restrict frame, const ltrb32u* restr
     field_frame_mark(frame, l, t, r, bb);
 }
 
-/** @brief Compute the 4 screen-space corners of a voxel face. */
-static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c, int face,
-                                     float p[4][2]) {
+/** @brief Compute the 4 screen-space corners of a voxel face, using a cached
+ *         ViewTrig (hot path — the draw loop projects 12 corners per cell). */
+static void field_viewport_face_quad_t(const ViewTrig* restrict t, VoxelCoord c, int face,
+                                       float p[4][2]) {
     switch (face) {
         case VP_FACE_TOP:
-            field_viewport_project(entity, c.x,     c.y,     c.z + 1, &p[0][0], &p[0][1]);
-            field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[1][0], &p[1][1]);
-            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-            field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
+            field_viewport_project_t(t, c.x,     c.y,     c.z + 1, &p[0][0], &p[0][1]);
+            field_viewport_project_t(t, c.x + 1, c.y,     c.z + 1, &p[1][0], &p[1][1]);
+            field_viewport_project_t(t, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project_t(t, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
             break;
         case VP_FACE_PX:
-            field_viewport_project(entity, c.x + 1, c.y,     c.z,     &p[0][0], &p[0][1]);
-            field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-            field_viewport_project(entity, c.x + 1, c.y,     c.z + 1, &p[3][0], &p[3][1]);
+            field_viewport_project_t(t, c.x + 1, c.y,     c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project_t(t, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project_t(t, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project_t(t, c.x + 1, c.y,     c.z + 1, &p[3][0], &p[3][1]);
             break;
         case VP_FACE_NX:
-            field_viewport_project(entity, c.x, c.y,     c.z,     &p[0][0], &p[0][1]);
-            field_viewport_project(entity, c.x, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-            field_viewport_project(entity, c.x, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-            field_viewport_project(entity, c.x, c.y,     c.z + 1, &p[3][0], &p[3][1]);
+            field_viewport_project_t(t, c.x, c.y,     c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project_t(t, c.x, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project_t(t, c.x, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project_t(t, c.x, c.y,     c.z + 1, &p[3][0], &p[3][1]);
             break;
         case VP_FACE_PY:
-            field_viewport_project(entity, c.x,     c.y + 1, c.z,     &p[0][0], &p[0][1]);
-            field_viewport_project(entity, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
-            field_viewport_project(entity, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
-            field_viewport_project(entity, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
+            field_viewport_project_t(t, c.x,     c.y + 1, c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project_t(t, c.x + 1, c.y + 1, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project_t(t, c.x + 1, c.y + 1, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project_t(t, c.x,     c.y + 1, c.z + 1, &p[3][0], &p[3][1]);
             break;
         case VP_FACE_NY:
-            field_viewport_project(entity, c.x,     c.y, c.z,     &p[0][0], &p[0][1]);
-            field_viewport_project(entity, c.x + 1, c.y, c.z,     &p[1][0], &p[1][1]);
-            field_viewport_project(entity, c.x + 1, c.y, c.z + 1, &p[2][0], &p[2][1]);
-            field_viewport_project(entity, c.x,     c.y, c.z + 1, &p[3][0], &p[3][1]);
+            field_viewport_project_t(t, c.x,     c.y, c.z,     &p[0][0], &p[0][1]);
+            field_viewport_project_t(t, c.x + 1, c.y, c.z,     &p[1][0], &p[1][1]);
+            field_viewport_project_t(t, c.x + 1, c.y, c.z + 1, &p[2][0], &p[2][1]);
+            field_viewport_project_t(t, c.x,     c.y, c.z + 1, &p[3][0], &p[3][1]);
             break;
     }
+}
+
+/** @brief Compute the 4 screen-space corners of a voxel face (cold path:
+ *         builds the ViewTrig itself). */
+static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c, int face,
+                                     float p[4][2]) {
+    ViewTrig t;
+    field_viewport_trig(entity, &t);
+    field_viewport_face_quad_t(&t, c, face, p);
 }
 
 /** @brief Per-face shade (top brightest; negative sides darker). */
@@ -359,169 +413,233 @@ static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c
     }
 }
 
-/* qsort_r is not portable; sort an index permutation with a static key ptr. */
-static const double* field_viewport_sort_keys;
-static int field_viewport_idx_cmp(const void* a, const void* b) {
-    const uint32_t ia = *(const uint32_t*)a, ib = *(const uint32_t*)b;
-    const double ka = field_viewport_sort_keys[ia], kb = field_viewport_sort_keys[ib];
-    return ka < kb ? -1 : ka > kb ? 1 : (ia < ib ? -1 : ia > ib ? 1 : 0);
-}
-
 /** @brief Sector draw: paint background, ground grid, sorted voxel faces into
  *         the NG layer, filling the pick buffer; then re-flag every other
- *         entity so panels drawn after this node stay on top in NG. */
+ *         entity so panels drawn after this node stay on top in NG.
+ *
+ *         A repaint whose scene signature (view transform, world revision,
+ *         size, render mode) matches the last full draw skips the whole NG
+ *         rebuild — the pixels are already on the texture — and only
+ *         updates the FG hover rect. That is what makes plain mouse movement
+ *         cheap: no fullscreen redraw, no fullscreen NG upload. */
 static void field_viewport_draw(Entity* restrict entity) {
     auto field = entity->parent->parent;
     auto ext = (Viewport*)entity->extension;
     Frame* restrict layer = field->layer[NG];
     const ltrb32u* restrict b = &entity->bounds;
+    VoxelWorld* w = field_viewport_world;
 
-    /* Opaque viewport background over the BG grid (fast direct fill). */
-    field_viewport_fill_rect(layer, b, VP_BACKGROUND);
+    /* view transform cached once per draw (was: cosf/sinf per projected point) */
+    ViewTrig vt;
+    field_viewport_trig(entity, &vt);
 
-    /* Clear pick buffer. In GPU-splat mode the pick stamp below clears it
-     * itself — and only when the splat cache was rebuilt, so hover-only
-     * repaints don't wipe picking. */
-    const bool splat_gpu_mode = ext->splat_mode && ext->splats && ext->splat_gpu;
-    if (ext->pick && !splat_gpu_mode)
-        memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
+    const bool splat_branch   = ext->splat_mode && ext->splats;
+    const bool splat_gpu_mode = splat_branch && ext->splat_gpu;
+    const bool full = !ext->sig_valid ||
+                      ext->sig_w != entity->width || ext->sig_h != entity->height ||
+                      ext->sig_rot != ext->rot || ext->sig_zoom != ext->zoom ||
+                      ext->sig_pan_x != ext->pan_x || ext->sig_pan_y != ext->pan_y ||
+                      ext->sig_splat != splat_branch || ext->sig_splat_gpu != splat_gpu_mode ||
+                      (w && ext->sig_world_rev != w->revision);
 
-    /* Ground grid on the z = 0 plane (no picking) — fast 1px lines; the
-     * field_draw_segment_aa bbox walk is far too slow for fullscreen diagonals. */
-    if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
-        for (int32_t gx = ext->bx0; gx <= ext->bx1; ++gx) {
-            float x0, y0, x1, y1;
-            field_viewport_project(entity, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
-            field_viewport_project(entity, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
-            field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
+    if (full) {
+        ext->sig_valid     = true;
+        ext->sig_w         = entity->width;
+        ext->sig_h         = entity->height;
+        ext->sig_rot       = ext->rot;
+        ext->sig_zoom      = ext->zoom;
+        ext->sig_pan_x     = ext->pan_x;
+        ext->sig_pan_y     = ext->pan_y;
+        ext->sig_splat     = splat_branch;
+        ext->sig_splat_gpu = splat_gpu_mode;
+        ext->sig_world_rev = w ? w->revision : 0;
+
+        { LOOM_ZONE("vp:bg_grid");
+        /* Opaque viewport background over the BG grid (fast direct fill). */
+        field_viewport_fill_rect(layer, b, VP_BACKGROUND);
+
+        /* Clear pick buffer. In GPU-splat mode the pick stamp below clears it
+         * itself — and only when the splat cache was rebuilt, so hover-only
+         * repaints don't wipe picking. */
+        if (ext->pick && !splat_gpu_mode)
+            memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
+
+        /* Ground grid on the z = 0 plane (no picking) — fast 1px lines; the
+         * field_draw_segment_aa bbox walk is far too slow for fullscreen diagonals. */
+        if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
+            for (int32_t gx = ext->bx0; gx <= ext->bx1; ++gx) {
+                float x0, y0, x1, y1;
+                field_viewport_project_t(&vt, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
+                field_viewport_project_t(&vt, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
+            }
+            for (int32_t gy = ext->by0; gy <= ext->by1; ++gy) {
+                float x0, y0, x1, y1;
+                field_viewport_project_t(&vt, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
+                field_viewport_project_t(&vt, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
+            }
         }
-        for (int32_t gy = ext->by0; gy <= ext->by1; ++gy) {
-            float x0, y0, x1, y1;
-            field_viewport_project(entity, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
-            field_viewport_project(entity, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
-            field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
-        }
-    }
+        LOOM_ZONE_END(); }
 
-    if (ext->splat_mode && ext->splats) {
-        /* Gaussian-splat render path (editor/splat.h): the splat cache is
-         * regenerated per dirty chunk, projected with the same affine iso
-         * transform, sorted front-to-back on the single view-depth axis and
-         * bucketed into 16×16 tiles. With no GPU splat path the CPU raster
-         * composites the soft Gaussians straight into NG; with one, the host
-         * dispatches them on the compute path and this draw only pick-stamps. */
-        SplatView v = {
-            .rot = ext->rot, .zoom = ext->zoom,
-            .pan_x = ext->pan_x, .pan_y = ext->pan_y,
-            .ox = (float)b->l + (float)entity->width * 0.5f + ext->pan_x,
-            .oy = (float)b->t + (float)entity->height * 0.55f + ext->pan_y,
-        };
-        splat_render_build(ext->splats, &v, field->width, field->height);
-        if (ext->splat_gpu) {
-            /* GPU path: the compute shader does the visible raster; here we
-             * only re-stamp the pick buffer when the splat cache actually
-             * changed (edit or view change). Hover-only repaints keep the
-             * previous pick — re-stamping costs ~6 ms at horde scale. */
-            if (ext->splats->revision != ext->splat_rev) {
-                ext->splat_rev = ext->splats->revision;
-                if (ext->pick)
-                    memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
-                splat_pick_stamp(ext->splats, b, ext->pick, ext->pick_face, ext->pick_cap);
+        if (splat_branch) {
+            /* Gaussian-splat render path (editor/splat.h): the splat cache is
+             * regenerated per dirty chunk, projected with the same affine iso
+             * transform, sorted front-to-back on the single view-depth axis and
+             * bucketed into 16×16 tiles. With no GPU splat path the CPU raster
+             * composites the soft Gaussians straight into NG; with one, the host
+             * dispatches them on the compute path and this draw only pick-stamps. */
+            SplatView v = {
+                .rot = ext->rot, .zoom = ext->zoom,
+                .pan_x = ext->pan_x, .pan_y = ext->pan_y,
+                .ox = vt.ox, .oy = vt.oy,
+            };
+            { LOOM_ZONE("vp:splat_build");
+            splat_render_build(ext->splats, &v, field->width, field->height);
+            LOOM_ZONE_END(); }
+            if (splat_gpu_mode) {
+                /* GPU path: the compute shader does the visible raster; here we
+                 * only re-stamp the pick buffer when the splat cache actually
+                 * changed (edit or view change). Hover-only repaints keep the
+                 * previous pick — re-stamping costs ~6 ms at horde scale. */
+                if (ext->splats->revision != ext->splat_rev) {
+                    ext->splat_rev = ext->splats->revision;
+                    if (ext->pick)
+                        memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
+                    { LOOM_ZONE("vp:splat_pick");
+                    splat_pick_stamp(ext->splats, b, ext->pick, ext->pick_face, ext->pick_cap);
+                    LOOM_ZONE_END(); }
+                }
+            } else {
+                /* CPU raster path: NG was cleared above, so re-composite every draw. */
+                { LOOM_ZONE("vp:splat_raster");
+                splat_raster_cpu(ext->splats, layer, b, ext->pick, ext->pick_face, ext->pick_cap);
+                LOOM_ZONE_END(); }
             }
         } else {
-            /* CPU raster path: NG was cleared above, so re-composite every draw. */
-            splat_raster_cpu(ext->splats, layer, b, ext->pick, ext->pick_face, ext->pick_cap);
-        }
-    } else {
-    /* Collect occupied cells inside the edit bounds. Iterate only the world's
-     * allocated chunks overlapping the bounds (direct array reads) instead of
-     * probing the chunk hash for every cell in the bounds volume. */
-    VoxelWorld* w = field_viewport_world;
-    ext->cell_count = 0;
-    if (w) {
-        for (uint32_t ci = 0; ci < w->chunk_count; ++ci) {
-            const VoxelCoord cc = w->chunk_coords[ci];
-            const int32_t cx0 = cc.x * VOXEL_CHUNK_SIZE;
-            const int32_t cy0 = cc.y * VOXEL_CHUNK_SIZE;
-            const int32_t cz0 = cc.z * VOXEL_CHUNK_SIZE;
-            const int32_t ox0 = cx0 > ext->bx0 ? cx0 : ext->bx0;
-            const int32_t oy0 = cy0 > ext->by0 ? cy0 : ext->by0;
-            const int32_t oz0 = cz0 > ext->bz0 ? cz0 : ext->bz0;
-            const int32_t ox1 = cx0 + VOXEL_CHUNK_SIZE < ext->bx1 ? cx0 + VOXEL_CHUNK_SIZE : ext->bx1;
-            const int32_t oy1 = cy0 + VOXEL_CHUNK_SIZE < ext->by1 ? cy0 + VOXEL_CHUNK_SIZE : ext->by1;
-            const int32_t oz1 = cz0 + VOXEL_CHUNK_SIZE < ext->bz1 ? cz0 + VOXEL_CHUNK_SIZE : ext->bz1;
-            if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) continue;
-            const uint8_t* mat = w->chunks[ci].material;
-            for (int32_t z = oz0; z < oz1; ++z)
-                for (int32_t y = oy0; y < oy1; ++y)
-                    for (int32_t x = ox0; x < ox1; ++x) {
-                        const uint32_t li = voxel_chunk_index(x - cx0, y - cy0, z - cz0);
-                        if (!mat[li]) continue;
-                        if (ext->cell_count == ext->cell_cap) {
-                            ext->cell_cap *= 2;
-                            ext->cell = realloc(ext->cell, (size_t)ext->cell_cap * sizeof(VoxelCoord));
-                            ext->key  = realloc(ext->key, (size_t)ext->cell_cap * sizeof(double));
+        /* Collect occupied cells inside the edit bounds. Iterate only the world's
+         * allocated chunks overlapping the bounds (direct array reads) instead of
+         * probing the chunk hash for every cell in the bounds volume. Per cell we
+         * also capture the material and the exposed-face bitmask — same-chunk
+         * neighbours are direct array reads, so the face loop below does zero
+         * hash lookups (was: up to 5 voxel_occupied probes per cell). */
+        { LOOM_ZONE("vp:collect");
+        ext->cell_count = 0;
+        if (w) {
+            for (uint32_t ci = 0; ci < w->chunk_count; ++ci) {
+                const VoxelCoord cc = w->chunk_coords[ci];
+                const int32_t cx0 = cc.x * VOXEL_CHUNK_SIZE;
+                const int32_t cy0 = cc.y * VOXEL_CHUNK_SIZE;
+                const int32_t cz0 = cc.z * VOXEL_CHUNK_SIZE;
+                const int32_t ox0 = cx0 > ext->bx0 ? cx0 : ext->bx0;
+                const int32_t oy0 = cy0 > ext->by0 ? cy0 : ext->by0;
+                const int32_t oz0 = cz0 > ext->bz0 ? cz0 : ext->bz0;
+                const int32_t ox1 = cx0 + VOXEL_CHUNK_SIZE < ext->bx1 ? cx0 + VOXEL_CHUNK_SIZE : ext->bx1;
+                const int32_t oy1 = cy0 + VOXEL_CHUNK_SIZE < ext->by1 ? cy0 + VOXEL_CHUNK_SIZE : ext->by1;
+                const int32_t oz1 = cz0 + VOXEL_CHUNK_SIZE < ext->bz1 ? cz0 + VOXEL_CHUNK_SIZE : ext->bz1;
+                if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) continue;
+                const uint8_t* mat = w->chunks[ci].material;
+                for (int32_t z = oz0; z < oz1; ++z)
+                    for (int32_t y = oy0; y < oy1; ++y)
+                        for (int32_t x = ox0; x < ox1; ++x) {
+                            const int32_t lx = x - cx0, ly = y - cy0, lz = z - cz0;
+                            const uint32_t li = voxel_chunk_index(lx, ly, lz);
+                            const uint8_t m = mat[li];
+                            if (!m) continue;
+                            if (ext->cell_count == ext->cell_cap) {
+                                ext->cell_cap *= 2;
+                                ext->cell      = realloc(ext->cell,      (size_t)ext->cell_cap * sizeof(VoxelCoord));
+                                ext->cell_mat  = realloc(ext->cell_mat,  (size_t)ext->cell_cap * sizeof(uint8_t));
+                                ext->cell_mask = realloc(ext->cell_mask, (size_t)ext->cell_cap * sizeof(uint8_t));
+                                ext->key       = realloc(ext->key,       (size_t)ext->cell_cap * sizeof(double));
+                                ext->keyf      = realloc(ext->keyf,      (size_t)ext->cell_cap * sizeof(uint64_t));
+                            }
+                            const uint32_t i = ext->cell_count++;
+                            ext->cell[i]     = (VoxelCoord){ x, y, z };
+                            ext->cell_mat[i] = m;
+                            /* exposed-face bitmask (index strides: +x = 1, +z = 16, +y = 256);
+                             * chunk-boundary neighbours go through the hash */
+                            const bool ez_p = lz + 1 < VOXEL_CHUNK_SIZE ? mat[li + 16] == 0  : voxel_get(w, x, y, z + 1) == 0;
+                            const bool ex_p = lx + 1 < VOXEL_CHUNK_SIZE ? mat[li + 1] == 0   : voxel_get(w, x + 1, y, z) == 0;
+                            const bool ey_p = ly + 1 < VOXEL_CHUNK_SIZE ? mat[li + 256] == 0 : voxel_get(w, x, y + 1, z) == 0;
+                            const bool ex_n = lx > 0                   ? mat[li - 1] == 0   : voxel_get(w, x - 1, y, z) == 0;
+                            const bool ey_n = ly > 0                   ? mat[li - 256] == 0 : voxel_get(w, x, y - 1, z) == 0;
+                            ext->cell_mask[i] = (uint8_t)((ez_p ? 0x01 : 0) | (ex_p ? 0x02 : 0) |
+                                                           (ey_p ? 0x04 : 0) | (ex_n ? 0x08 : 0) |
+                                                           (ey_n ? 0x10 : 0));
                         }
-                        const uint32_t i = ext->cell_count++;
-                        ext->cell[i] = (VoxelCoord){ x, y, z };
-                    }
-        }
-    }
-
-    /* Painter's algorithm: far cells first. Depth key is computed in VIEW
-     * space (rotated x/y), so it stays correct at any yaw: larger = nearer.
-     * The camera direction in world space is R^-1(1,1,1) = (c+s, c-s, 1) —
-     * its x/y signs select which side faces (+X/-X, +Y/-Y) are visible. */
-    if (ext->cell_count > 0) {
-        const float c = cosf(ext->rot), sn = sinf(ext->rot);
-        const float vx = c + sn;    /* world-space view dir, x component */
-        const float vy = c - sn;    /* world-space view dir, y component */
-        for (uint32_t i = 0; i < ext->cell_count; ++i) {
-            const VoxelCoord cc = ext->cell[i];
-            ext->key[i] = (double)((cc.x * c - cc.y * sn) + (cc.x * sn + cc.y * c) + cc.z);
-        }
-        uint32_t* order = malloc((size_t)ext->cell_count * sizeof(uint32_t));
-        for (uint32_t i = 0; i < ext->cell_count; ++i) order[i] = i;
-        field_viewport_sort_keys = ext->key;
-        qsort(order, ext->cell_count, sizeof(uint32_t), field_viewport_idx_cmp);
-
-        for (uint32_t oi = 0; oi < ext->cell_count; ++oi) {
-            const uint32_t i = order[oi];
-            const VoxelCoord c = ext->cell[i];
-            const uint8_t mat = voxel_get(w, c.x, c.y, c.z);
-            const uint32_t base = field_viewport_palette(mat);
-
-            /* Visible faces: top always (camera is above); the X/Y side
-             * facing the camera, and only when the neighbour cell is empty. */
-            for (int face = 0; face < VP_FACE_LIMIT; ++face) {
-                bool visible = false;
-                switch (face) {
-                    case VP_FACE_TOP: visible = !voxel_occupied(w, c.x, c.y, c.z + 1); break;
-                    case VP_FACE_PX:  visible = vx > 0.0f && !voxel_occupied(w, c.x + 1, c.y, c.z); break;
-                    case VP_FACE_NX:  visible = vx < 0.0f && !voxel_occupied(w, c.x - 1, c.y, c.z); break;
-                    case VP_FACE_PY:  visible = vy > 0.0f && !voxel_occupied(w, c.x, c.y + 1, c.z); break;
-                    case VP_FACE_NY:  visible = vy < 0.0f && !voxel_occupied(w, c.x, c.y - 1, c.z); break;
-                }
-                if (!visible) continue;
-
-                float p[4][2];
-                field_viewport_face_quad(entity, c, face, p);
-                field_viewport_fill_quad(layer, ext, b, p, field_viewport_shade(base, field_viewport_face_shade(face)), i, face);
             }
         }
-        free(order);
-    }
-    } /* splat_mode ? splats : face quads */
+        LOOM_ZONE_END(); }
+
+        /* Painter's algorithm: far cells first. Depth key is computed in VIEW
+         * space (rotated x/y), so it stays correct at any yaw: larger = nearer.
+         * The camera direction in world space is R^-1(1,1,1) = (c+s, c-s, 1) —
+         * its x/y signs select which side faces (+X/-X, +Y/-Y) are visible.
+         * Sort = radix on packed (quantized depth << 32 | index) keys — no
+         * qsort, no static-global comparator. */
+        if (ext->cell_count > 0) {
+            const float vx = vt.c + vt.s;    /* world-space view dir, x component */
+            const float vy = vt.c - vt.s;    /* world-space view dir, y component */
+            { LOOM_ZONE("vp:sort");
+            double kmin = 1e300, kmax = -1e300;
+            for (uint32_t i = 0; i < ext->cell_count; ++i) {
+                const VoxelCoord cc = ext->cell[i];
+                const double k = (double)((cc.x * vt.c - cc.y * vt.s) + (cc.x * vt.s + cc.y * vt.c) + cc.z);
+                ext->key[i] = k;
+                if (k < kmin) kmin = k;
+                if (k > kmax) kmax = k;
+            }
+            const double krange = kmax - kmin;
+            const double kscale = krange > 0.0 ? (double)UINT32_MAX / krange : 0.0;
+            for (uint32_t i = 0; i < ext->cell_count; ++i)
+                ext->keyf[i] = ((uint64_t)(uint32_t)((ext->key[i] - kmin) * kscale) << 32) | i;
+            uint64_t* tmp = malloc((size_t)ext->cell_count * sizeof(uint64_t));
+            splat_radix_sort_u64(ext->keyf, ext->cell_count, tmp);
+            free(tmp);
+            LOOM_ZONE_END(); }
+
+            { LOOM_ZONE("vp:faces");
+            for (uint32_t oi = 0; oi < ext->cell_count; ++oi) {
+                const uint32_t i = (uint32_t)ext->keyf[oi];
+                const VoxelCoord c = ext->cell[i];
+                const uint32_t base = field_viewport_palette(ext->cell_mat[i]);
+                const uint8_t mask = ext->cell_mask[i];
+
+                /* Visible faces: top always (camera is above); the X/Y side
+                 * facing the camera, and only when the neighbour cell is empty
+                 * (precomputed bitmask — no hash lookups here). */
+                for (int face = 0; face < VP_FACE_LIMIT; ++face) {
+                    bool visible;
+                    switch (face) {
+                        case VP_FACE_TOP: visible = (mask & 0x01) != 0; break;
+                        case VP_FACE_PX:  visible = vx > 0.0f && (mask & 0x02) != 0; break;
+                        case VP_FACE_NX:  visible = vx < 0.0f && (mask & 0x08) != 0; break;
+                        case VP_FACE_PY:  visible = vy > 0.0f && (mask & 0x04) != 0; break;
+                        case VP_FACE_NY:  visible = vy < 0.0f && (mask & 0x10) != 0; break;
+                        default:          visible = false; break;
+                    }
+                    if (!visible) continue;
+
+                    float p[4][2];
+                    field_viewport_face_quad_t(&vt, c, face, p);
+                    field_viewport_fill_quad(layer, ext, b, p, field_viewport_shade(base, field_viewport_face_shade(face)), i, face);
+                }
+            }
+            LOOM_ZONE_END(); }
+        }
+        } /* splat_branch ? splats : face quads */
+    } /* full */
 
     /* Hover highlight (selection cursor): a picked voxel gets its
      * camera-facing faces outlined (cube cursor); otherwise the cell on the
      * hover plane (ground z = 0, or the locked paint plane during a drag)
-     * gets a flat square at that height (grid cursor). In splat mode the
-     * highlight goes to FG so the GPU splat overlay (composited between NG
-     * and FG by the host) stays underneath it; the previous FG stamp is
-     * cleared first. */
-    Frame* hlayer = layer;
-    if (ext->splat_mode && ext->splats) hlayer = field->layer[FG];
+     * gets a flat square at that height (grid cursor). Always drawn into FG
+     * with a tracked dirty rect — in BOTH modes — so a hover-only repaint
+     * uploads a small FG rect, never the fullscreen NG layer. The previous FG
+     * stamp is cleared first. */
+    { LOOM_ZONE("vp:hover");
+    Frame* hlayer = field->layer[FG];
     if (ext->hover_px_valid) {
         const ltrb32u old = { ext->hover_px_l, ext->hover_px_t, ext->hover_px_r, ext->hover_px_b };
         field_draw_ltrb_f(field->layer[FG], &old, 0);
@@ -532,25 +650,25 @@ static void field_viewport_draw(Entity* restrict entity) {
         float quads[3][4][2];
         int nq = 0;
         if (ext->hover_face < 0) {
-            field_viewport_project(entity, (float)c.x,     (float)c.y,     (float)c.z, &quads[0][0][0], &quads[0][0][1]);
-            field_viewport_project(entity, (float)c.x + 1, (float)c.y,     (float)c.z, &quads[0][1][0], &quads[0][1][1]);
-            field_viewport_project(entity, (float)c.x + 1, (float)c.y + 1, (float)c.z, &quads[0][2][0], &quads[0][2][1]);
-            field_viewport_project(entity, (float)c.x,     (float)c.y + 1, (float)c.z, &quads[0][3][0], &quads[0][3][1]);
+            field_viewport_project_t(&vt, (float)c.x,     (float)c.y,     (float)c.z, &quads[0][0][0], &quads[0][0][1]);
+            field_viewport_project_t(&vt, (float)c.x + 1, (float)c.y,     (float)c.z, &quads[0][1][0], &quads[0][1][1]);
+            field_viewport_project_t(&vt, (float)c.x + 1, (float)c.y + 1, (float)c.z, &quads[0][2][0], &quads[0][2][1]);
+            field_viewport_project_t(&vt, (float)c.x,     (float)c.y + 1, (float)c.z, &quads[0][3][0], &quads[0][3][1]);
             nq = 1;
         } else {
-            const float c0 = cosf(ext->rot), s0 = sinf(ext->rot);
-            const float vx = c0 + s0, vy = c0 - s0;
+            const float vx = vt.c + vt.s, vy = vt.c - vt.s;
             for (int face = 0; face < VP_FACE_LIMIT && nq < 3; ++face) {
-                bool visible = false;
+                bool visible;
                 switch (face) {
                     case VP_FACE_TOP: visible = true; break;   /* camera is always above */
                     case VP_FACE_PX:  visible = vx > 0.0f; break;
                     case VP_FACE_NX:  visible = vx < 0.0f; break;
                     case VP_FACE_PY:  visible = vy > 0.0f; break;
                     case VP_FACE_NY:  visible = vy < 0.0f; break;
+                    default:          visible = false; break;
                 }
                 if (!visible) continue;
-                field_viewport_face_quad(entity, c, face, quads[nq]);
+                field_viewport_face_quad_t(&vt, c, face, quads[nq]);
                 ++nq;
             }
         }
@@ -565,7 +683,7 @@ static void field_viewport_draw(Entity* restrict entity) {
                 if (quads[q][e][0] > maxx) maxx = quads[q][e][0];
                 if (quads[q][e][1] > maxy) maxy = quads[q][e][1];
             }
-        if (ext->splat_mode && ext->splats && nq > 0) {
+        if (nq > 0) {
             int hl = (int)floorf(minx) - 1, ht = (int)floorf(miny) - 1;
             int hr = (int)ceilf(maxx) + 1, hb = (int)ceilf(maxy) + 1;
             if (hl < 0) hl = 0;
@@ -579,21 +697,26 @@ static void field_viewport_draw(Entity* restrict entity) {
             ext->hover_px_valid = true;
         }
     }
+    LOOM_ZONE_END(); }
 
     /* This entity fills all of NG opaquely, so anything drawn BEFORE it in
      * field_draw_scene (lower node indices — the root canvas and this node's
      * own ST_NODE frame) is covered anyway; do not re-flag them (that would
      * repaint a fullscreen grey panel + the whole BG grid under the viewport
      * on every scene). Re-flag only nodes drawn AFTER this one so panels and
-     * widgets on top repaint in the same pass. The frame still repaints
-     * together with the viewport whenever it is flagged externally (resize
-     * flags all entities) — this entity sits later in the same node, so it
-     * always draws on top in that pass and the screen cannot go grey. */
-    const uint32_t self_n = (uint32_t)(entity->parent - field->node);
-    for (uint32_t n = self_n + 1; n < field->nodes; ++n) {
-        if (!field->node[n].visible) continue;
-        for (uint32_t i = 0; i < field->node[n].entities; ++i)
-            field->node[n].at[i].repaint = true;
+     * widgets on top repaint in the same pass — and only when NG was actually
+     * rebuilt (a hover-only repaint leaves NG untouched, so nothing on top
+     * needs to redraw either). The frame still repaints together with the
+     * viewport whenever it is flagged externally (resize flags all entities)
+     * — this entity sits later in the same node, so it always draws on top in
+     * that pass and the screen cannot go grey. */
+    if (full) {
+        const uint32_t self_n = (uint32_t)(entity->parent - field->node);
+        for (uint32_t n = self_n + 1; n < field->nodes; ++n) {
+            if (!field->node[n].visible) continue;
+            for (uint32_t i = 0; i < field->node[n].entities; ++i)
+                field->node[n].at[i].repaint = true;
+        }
     }
     entity->repaint = false;
 }

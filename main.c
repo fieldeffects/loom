@@ -5,6 +5,8 @@
  *   loom                interactive editor (SDL3 window + field GUI + GPU backend)
  *   loom --headless     self-test: voxel world + pick/add/delete + software
  *                       render to editor_headless.ppm (no window needed)
+ *   loom --bench        headless frame-pipeline benchmark (rotate/hover/paint
+ *                       drags, face + splat mode; see editor/editor.h)
  */
 #include <stdlib.h>
 #include <string.h>
@@ -17,5 +19,7 @@ int main(int argc, char** argv) {
     if (sz) sscanf(sz, "%u,%u", &w, &h);
     if (argc > 1 && strcmp(argv[1], "--headless") == 0)
         return editor_headless(w, h);
+    if (argc > 1 && strcmp(argv[1], "--bench") == 0)
+        return editor_bench(w, h);
     return editor_run(w, h);
 }

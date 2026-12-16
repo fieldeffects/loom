@@ -45,6 +45,7 @@
 
 #include "voxel.h"
 #include "../field/field.h"
+#include "prof.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -237,6 +238,7 @@ static const int32_t SPLAT_FACE_DIR[SPLAT_FACE_LIMIT][3] = {
  *          exact. Splats are emitted per exposed face of the chunk's own cells.
  */
 static void splat_chunk_rebuild(SplatCache* c, uint32_t ci) {
+    { LOOM_ZONE("splat:chunk_rebuild");
     VoxelWorld* w = c->world;
     const VoxelCoord cc = w->chunk_coords[ci];
     SplatChunk* sc = &c->chunks[ci];
@@ -353,6 +355,7 @@ static void splat_chunk_rebuild(SplatCache* c, uint32_t ci) {
                     s->face = f;
                 }
             }
+    LOOM_ZONE_END(); }
 }
 
 /** @brief Rebuild every dirty world chunk. @return true if any was rebuilt. */
@@ -400,10 +403,31 @@ static void splat_gather(SplatCache* c) {
 
 /* --- projection + sort + tile bucketing ------------------------------------------ */
 
-static int splat_proj_cmp(const void* a, const void* b) {
-    const float da = ((const SplatProj*)a)->a[3];
-    const float db = ((const SplatProj*)b)->a[3];
-    return da < db ? 1 : da > db ? -1 : 0;   /* descending: front-to-back */
+/**
+ * @brief LSD radix sort of packed 64-bit keys (8 passes × 8 bits, 256-bucket
+ *        histogram on the stack). Stable, allocation-free besides @p tmp,
+ *        and re-entrant — replaces the qsort + static-global-key hack.
+ *        Sorts ascending by the full 64-bit value (quantized key << 32 | index),
+ *        so ties fall back to ascending index.
+ */
+static void splat_radix_sort_u64(uint64_t* restrict keys, uint32_t n, uint64_t* restrict tmp) {
+    if (n < 2) return;
+    uint32_t count[256];
+    for (int pass = 0; pass < 8; ++pass) {
+        const unsigned shift = (unsigned)pass * 8u;
+        memset(count, 0, sizeof(count));
+        for (uint32_t i = 0; i < n; ++i)
+            ++count[(keys[i] >> shift) & 0xFFu];
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t c = count[b];
+            count[b] = sum;
+            sum += c;
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            tmp[count[(keys[i] >> shift) & 0xFFu]++] = keys[i];
+        memcpy(keys, tmp, (size_t)n * sizeof(uint64_t));
+    }
 }
 
 /**
@@ -412,7 +436,9 @@ static int splat_proj_cmp(const void* a, const void* b) {
  *        Fills c->proj / c->tiles / c->tile_idx; sets c->built.
  */
 static void splat_render_build(SplatCache* c, const SplatView* v, uint32_t fw, uint32_t fh) {
+    { LOOM_ZONE("splat:sync");
     splat_cache_sync(c);
+    LOOM_ZONE_END(); }
     const bool structure_changed = c->structure_dirty;
     if (structure_changed) splat_gather(c);
     /* Re-project only when the splats or the view actually changed; hover-
@@ -440,6 +466,7 @@ static void splat_render_build(SplatCache* c, const SplatView* v, uint32_t fw, u
     };
 
     uint32_t n = 0;
+    { LOOM_ZONE("splat:project");
     for (uint32_t i = 0; i < c->all_count; ++i) {
         const Splat* s = &c->all[i];
         /* back-face cull in view space: the camera looks along (1,1,1) */
@@ -506,12 +533,41 @@ static void splat_render_build(SplatCache* c, const SplatView* v, uint32_t fw, u
         p->pad[0] = p->pad[1] = p->pad[2] = 0;
     }
     c->proj_count = n;
+    LOOM_ZONE_END(); }
 
-    /* single-axis depth sort, front-to-back (larger view depth = nearer) */
-    if (n > 1)
-        qsort(c->proj, n, sizeof(SplatProj), splat_proj_cmp);
+    /* single-axis depth sort, front-to-back (larger view depth = nearer).
+     * Radix sort on the quantized 32-bit depth packed with the source index
+     * (descending key → front-to-back); the proj array itself is reordered
+     * because the GPU path uploads it in this order. */
+    { LOOM_ZONE("splat:sort");
+    if (n > 1) {
+        float kmin = c->proj[0].a[3], kmax = kmin;
+        for (uint32_t i = 1; i < n; ++i) {
+            const float d = c->proj[i].a[3];
+            if (d < kmin) kmin = d;
+            if (d > kmax) kmax = d;
+        }
+        const float krange = kmax - kmin;
+        const float kscale = krange > 0.0f ? (float)UINT32_MAX / krange : 0.0f;
+        uint64_t* packed = malloc((size_t)n * sizeof(uint64_t));
+        uint64_t* tmp    = malloc((size_t)n * sizeof(uint64_t));
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t q = (uint32_t)((c->proj[i].a[3] - kmin) * kscale);
+            packed[i] = ((uint64_t)(UINT32_MAX - q) << 32) | i;   /* descending */
+        }
+        splat_radix_sort_u64(packed, n, tmp);
+        SplatProj* sorted = malloc((size_t)n * sizeof(SplatProj));
+        for (uint32_t k = 0; k < n; ++k)
+            sorted[k] = c->proj[packed[k] & 0xFFFFFFFFu];
+        memcpy(c->proj, sorted, (size_t)n * sizeof(SplatProj));
+        free(sorted);
+        free(packed);
+        free(tmp);
+    }
+    LOOM_ZONE_END(); }
 
     /* 16×16 tile bucketing (counting sort over the sorted splats) */
+    { LOOM_ZONE("splat:bucket");
     c->tiles_x = (fw + SPLAT_TILE - 1) / SPLAT_TILE;
     c->tiles_y = (fh + SPLAT_TILE - 1) / SPLAT_TILE;
     const uint32_t ntiles = c->tiles_x * c->tiles_y;
@@ -581,6 +637,7 @@ static void splat_render_build(SplatCache* c, const SplatView* v, uint32_t fw, u
     c->last_fh = fh;
     c->view_valid = true;
     ++c->revision;
+    LOOM_ZONE_END(); }
     }
 }
 

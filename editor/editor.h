@@ -48,6 +48,7 @@
 #include "voxel.h"
 #include "viewport.h"
 #include "splat_gpu.h"   /* no-op unless LOOM_RENDERER_VULKAN */
+#include "prof.h"        /* TracyC zones (no-op unless LOOM_TRACY) */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,10 +259,12 @@ static void editor_delete_at(Editor* restrict ed, int x, int y) {
 /** @brief Apply the current paint button at a screen position during a drag.
  *         The target is the inverse projection onto the z plane locked at
  *         button press, so the drag edits cells at a constant z. */
-static void editor_apply_paint(Editor* restrict ed, int x, int y) {
-    const VoxelCoord target = field_viewport_pick_plane(ed->viewport, x, y, ed->paint_z);
+/** @brief Apply the current paint button at a locked-plane target cell. */
+static void editor_apply_paint_at(Editor* restrict ed, VoxelCoord target) {
+    LOOM_ZONE("drag:paint");
     if (ed->paint_button == RMB)      editor_delete_cell(ed, target);
     else if (ed->paint_button == LMB) editor_add_cell(ed, target);
+    LOOM_ZONE_END();
 }
 
 /** @brief Poll the toolbar "gaussian splats" checkbox and apply a mode change:
@@ -313,20 +316,28 @@ static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
     const int dx = fx - ed->last_fx;
     const int dy = fy - ed->last_fy;
     switch (ed->drag_mode) {
-        case DRAG_ROTATE:
+        case DRAG_ROTATE: {
+            LOOM_ZONE("drag:rotate");
             ext->rot += (float)dx * 0.01f;
+            LOOM_ZONE_END();
             break;
+        }
         case DRAG_SCALE: {
+            LOOM_ZONE("drag:scale");
             float z = ext->zoom * expf((float)-dy * 0.004f);
             if (z < 0.2f) z = 0.2f;
             if (z > 16.0f) z = 16.0f;
             ext->zoom = z;
+            LOOM_ZONE_END();
             break;
         }
-        case DRAG_PAN:
+        case DRAG_PAN: {
+            LOOM_ZONE("drag:pan");
             ext->pan_x += (float)dx;
             ext->pan_y += (float)dy;
+            LOOM_ZONE_END();
             break;
+        }
         default:
             break;
     }
@@ -337,6 +348,7 @@ static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
 /** @brief Cursor logic in field coords (shared by the SDL event handler and
  *         the LOOM_TEST_WIGGLE debug hook). */
 static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
+    LOOM_ZONE("cursor_at");
     Field* f = ed->field;
     ed->input_dirty = true;
     if (f->drag)
@@ -345,9 +357,11 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
         field_hit_test(f, fx, fy);
     if (editor_over_viewport(ed, fx, fy)) {
         if (ed->drag_mode == DRAG_PAINT) {
-            editor_apply_paint(ed, fx, fy);              /* drag-paint */
-            /* cursor shows where the next edit lands: the locked plane */
-            field_viewport_hover_plane(ed->viewport, fx, fy, ed->paint_z);
+            /* one inverse projection per event — the same target drives both
+             * the edit and the cursor (was: two pick_plane calls per event) */
+            const VoxelCoord target = field_viewport_pick_plane(ed->viewport, fx, fy, ed->paint_z);
+            editor_apply_paint_at(ed, target);                       /* drag-paint */
+            field_viewport_set_hover(ed->viewport, true, target, -1); /* cursor at the target */
         } else if (ed->drag_mode != DRAG_NONE) {
             editor_apply_view_drag(ed, fx, fy);          /* rotate/scale/pan */
             /* the pick buffer is stale until the redraw this drag triggers,
@@ -360,6 +374,7 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     }
     ed->last_fx = fx;
     ed->last_fy = fy;
+    LOOM_ZONE_END();
 }
 
 static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Keymod mods) {
@@ -640,6 +655,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     fprintf(stderr, "[render] frame pacing: %d Hz (interval %.2f ms)\n", refresh, frame_interval * 1000.0);
 
     while (!ed.quit) {
+        LOOM_FRAME_MARK();
         const double iter_t0 = editor_now();
         /* Idle throttle: the Vulkan backend prefers MAILBOX present mode
          * (field/backend/vulkan_backend.h), so vkAcquireNextImageKHR never
@@ -740,6 +756,38 @@ static int editor_run(uint32_t w, uint32_t h) {
             SDL_PushEvent(&ue);
         }
 
+        /* Debug hook: LOOM_TEST_ROTATE=1 — simulate an ALT+LMB rotate drag:
+         * press at frame 3, wiggle the cursor horizontally frames 4..299
+         * (each move changes ext->rot), release at 299. Exercises the pure
+         * view-change path (full redraw + fullscreen upload per frame). */
+        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_ROTATE")) {
+            const int cx = (int)ed.field->width / 2;
+            const int cy = (int)ed.field->height / 2;
+            if (frame_no == 3) editor_press(&ed, cx, cy, LMB, SDL_KMOD_ALT);
+            else if (ed.drag_mode == DRAG_ROTATE)
+                editor_cursor_at(&ed, cx + (frame_no % 37), cy);
+            if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
+            SDL_Event ue = { .type = SDL_EVENT_USER };
+            SDL_PushEvent(&ue);
+        }
+
+        /* Debug hook: LOOM_TEST_HOVER=1 — plain cursor movement over the
+         * viewport (no button): hover-only repaints frames 3..300. */
+        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_HOVER")) {
+            const int cx = (int)ed.field->width / 2 + (int)(60.0 * cos(frame_no * 0.21));
+            const int cy = (int)ed.field->height / 2 + (int)(40.0 * sin(frame_no * 0.21));
+            editor_cursor_at(&ed, cx, cy);
+            SDL_Event ue = { .type = SDL_EVENT_USER };
+            SDL_PushEvent(&ue);
+        }
+
+        /* Debug hook: LOOM_TEST_QUIT_AT=<frame> — clean quit (full shutdown
+         * path: splat GPU destroy, renderer destroy, SDL_Quit) at that frame. */
+        {
+            const char* qa = getenv("LOOM_TEST_QUIT_AT");
+            if (qa && frame_no == atoi(qa)) ed.quit = true;
+        }
+
         /* Idle: no input and nothing to repaint — skip draw/upload/present. */
         const bool active = ed.input_dirty || ed.field->repaint;
         ed.input_dirty = false;
@@ -757,15 +805,19 @@ static int editor_run(uint32_t w, uint32_t h) {
         const bool prof = getenv("LOOM_PROFILE") != nullptr;
         if (scene) {
             const double t0 = editor_now();
+            LOOM_ZONE("field_draw_scene");
             field_draw_scene(ed.field);
             t_draw = editor_now() - t0;
+            LOOM_ZONE_END();
         }
 
         uint32_t image_index;
         double t_begin = 0;
         {
             const double t0 = prof ? editor_now() : 0.0;
+            LOOM_ZONE("renderer_begin_frame");
             const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
+            LOOM_ZONE_END();
             if (prof) t_begin = editor_now() - t0;
             if (!ok) {
                 /* Swapchain out of date (window resized underneath us):
@@ -784,8 +836,10 @@ static int editor_run(uint32_t w, uint32_t h) {
          * it). Same order as the field_glfw host. */
         if (scene) {
             const double t0 = editor_now();
+            LOOM_ZONE("editor_upload_dirty");
             editor_upload_dirty(&ed);
             t_up = editor_now() - t0;
+            LOOM_ZONE_END();
         }
 #if defined(LOOM_RENDERER_VULKAN)
         /* Splat compute dispatch (outside the render pass): the viewport draw
@@ -795,29 +849,37 @@ static int editor_run(uint32_t w, uint32_t h) {
          * repaints skip the full-screen dispatch entirely. */
         if (scene && ed.splat_mode && ed.splat_gpu_ok &&
             (ed.splats.revision != ed.splat_dispatched_rev || !ed.splat_gpu.image_ready)) {
+            LOOM_ZONE("splat_gpu_frame");
             splat_gpu_frame(&ed.splat_gpu, &ed.renderer, &ed.splats,
                             &ed.viewport->bounds,
                             (uint32_t)(ed.viewport_node - ed.field->node),
                             ed.renderer.width, ed.renderer.height);
             ed.splat_dispatched_rev = ed.splats.revision;
+            LOOM_ZONE_END();
         }
 #endif
-        renderer_begin_render(&ed.renderer, image_index);
-        renderer_draw_layer(&ed.renderer, R_LAYER_BG);
-        renderer_draw_layer(&ed.renderer, R_LAYER_NG);
-#if defined(LOOM_RENDERER_VULKAN)
-        /* Gaussian-splat overlay between NG and FG (hover highlight in FG stays on top). */
-        if (ed.splat_mode && ed.splat_gpu_ok)
-            splat_gpu_draw(&ed.splat_gpu, &ed.renderer);
-#endif
-        renderer_draw_layer(&ed.renderer, R_LAYER_FG);
-        renderer_draw_layer(&ed.renderer, R_LAYER_TL);
-        if (ed.field->staging)
-            renderer_draw_layer(&ed.renderer, R_LAYER_ST);
         {
+            LOOM_ZONE("render_pass");
+            renderer_begin_render(&ed.renderer, image_index);
+            renderer_draw_layer(&ed.renderer, R_LAYER_BG);
+            renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+#if defined(LOOM_RENDERER_VULKAN)
+            /* Gaussian-splat overlay between NG and FG (hover highlight in FG stays on top). */
+            if (ed.splat_mode && ed.splat_gpu_ok)
+                splat_gpu_draw(&ed.splat_gpu, &ed.renderer);
+#endif
+            renderer_draw_layer(&ed.renderer, R_LAYER_FG);
+            renderer_draw_layer(&ed.renderer, R_LAYER_TL);
+            if (ed.field->staging)
+                renderer_draw_layer(&ed.renderer, R_LAYER_ST);
+            LOOM_ZONE_END();
+        }
+        {
+            LOOM_ZONE("present");
             const double t0 = editor_now();
             renderer_end_frame(&ed.renderer, image_index);
             t_present = editor_now() - t0;
+            LOOM_ZONE_END();
         }
         next_frame = editor_now() + frame_interval;
         if (prof) {
@@ -875,6 +937,174 @@ static int editor_run(uint32_t w, uint32_t h) {
     voxel_world_free(&ed.world);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
+    return 0;
+}
+
+/* --- benchmark harness (loom --bench) -------------------------------------------
+ * Headless load test for the frame pipeline: seeds a voxel blob, then times
+ * field_draw_scene per scenario (rotate drag / hover / paint drag) in face and
+ * splat mode, plus the NG/FG dirty-rect areas the host would upload per frame.
+ * The windowed path can't run everywhere, so this exercises the same CPU code
+ * (viewport draw, splat build/raster) without a GPU.
+ *
+ *   loom --bench                          LOOM_WIN=WxH, LOOM_BENCH_BLOB=WxHxD
+ */
+#if defined(_WIN32)
+    #include <windows.h>
+#else
+    #include <time.h>
+#endif
+
+static double bench_now(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+/** @brief One measured frame: force a scene repaint, time field_draw_scene,
+ *         then "upload" = read the NG/FG dirty rects and reset all layers
+ *         (what editor_upload_dirty does per frame). */
+static double bench_frame(Editor* restrict ed, uint64_t* ng_area, uint64_t* fg_area) {
+    Frame* ng = ed->field->layer[NG];
+    Frame* fg = ed->field->layer[FG];
+    ed->viewport->repaint = true;
+    ed->field->repaint = true;
+    const double t0 = bench_now();
+    field_draw_scene(ed->field);
+    const double dt = bench_now() - t0;
+    *ng_area = ng->is_dirty
+             ? (uint64_t)(ng->dirty.r - ng->dirty.l + 1) * (uint64_t)(ng->dirty.b - ng->dirty.t + 1) : 0;
+    *fg_area = fg->is_dirty
+             ? (uint64_t)(fg->dirty.r - fg->dirty.l + 1) * (uint64_t)(fg->dirty.b - fg->dirty.t + 1) : 0;
+    for (uint32_t i = 0; i < CC; ++i)
+        if (ed->field->layer[i]) field_frame_dirty_reset(ed->field->layer[i]);
+    return dt;
+}
+
+/** @brief Run the rotate/hover/paint scenarios once, printing per-frame draw
+ *         time and average dirty-rect (upload) areas, tagged with @p label. */
+static void bench_scenarios(Editor* restrict ed, const char* label, int N, int bw, int bh, int bd) {
+    Entity* vp = ed->viewport;
+    auto ext = (Viewport*)vp->extension;
+    uint64_t nga, fga;
+
+    /* R — rotate/pan drag: the view transform changes every frame. */
+    {
+        double ms = 0;
+        uint64_t a = 0;
+        for (int i = 0; i < N; ++i) {
+            ext->rot += 0.07f;
+            ext->pan_x += 0.4f;
+            ms += bench_frame(ed, &nga, &fga);
+            a += nga;
+        }
+        printf("[bench] %-6s rotate-drag : %8.3f ms/frame   NG upload avg %9llu px\n",
+               label, ms / N * 1e3, (unsigned long long)(a / (uint64_t)N));
+    }
+    /* H — plain hover: cursor circles over the blob, view fixed. */
+    {
+        float cx, cy;
+        field_viewport_project(vp, 4.0f + bw * 0.5f, 4.0f + bh * 0.5f, bd * 0.5f, &cx, &cy);
+        double ms = 0;
+        uint64_t a = 0, fa = 0;
+        for (int i = 0; i < N; ++i) {
+            const float t = (float)i / (float)N * 6.2831853f;
+            const int x = (int)(cx + 140.0f * cosf(t));
+            const int y = (int)(cy + 90.0f * sinf(t));
+            field_viewport_hover(vp, x, y);
+            ms += bench_frame(ed, &nga, &fga);
+            a += nga;
+            fa += fga;
+        }
+        printf("[bench] %-6s hover       : %8.3f ms/frame   NG upload avg %9llu px   FG upload avg %9llu px\n",
+               label, ms / N * 1e3, (unsigned long long)(a / (uint64_t)N), (unsigned long long)(fa / (uint64_t)N));
+    }
+    /* P — paint drag: one voxel_set (edit) + full redraw per frame. */
+    {
+        ed->drag_mode = DRAG_PAINT;
+        ed->paint_button = LMB;
+        ed->paint_z = bd + 2;
+        float cx, cy;
+        field_viewport_project(vp, 4.0f + bw * 0.5f, 4.0f + bh * 0.5f, (float)ed->paint_z, &cx, &cy);
+        double ms = 0;
+        uint64_t a = 0;
+        for (int i = 0; i < N; ++i) {
+            const float t = (float)i / (float)N * 6.2831853f;
+            const int x = (int)(cx + 140.0f * cosf(t));
+            const int y = (int)(cy + 90.0f * sinf(t));
+            const VoxelCoord tc = field_viewport_pick_plane(vp, x, y, ed->paint_z);
+            editor_add_cell(ed, tc);
+            ms += bench_frame(ed, &nga, &fga);
+            a += nga;
+        }
+        ed->drag_mode = DRAG_NONE;
+        printf("[bench] %-6s paint-drag  : %8.3f ms/frame   NG upload avg %9llu px   (occupied=%llu)\n",
+               label, ms / N * 1e3, (unsigned long long)(a / (uint64_t)N),
+               (unsigned long long)voxel_occupied_count(&ed->world));
+    }
+}
+
+static int editor_bench(uint32_t w, uint32_t h) {
+    Editor ed;
+    memset(&ed, 0, sizeof(ed));
+    voxel_world_init(&ed.world);
+    editor_build_ui(&ed, w, h);
+
+    int bw = 20, bh = 20, bd = 10;
+    const char* blob = getenv("LOOM_BENCH_BLOB");
+    if (blob) sscanf(blob, "%d,%d,%d", &bw, &bh, &bd);
+    for (int z = 0; z < bd; ++z)
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x)
+                voxel_set(&ed.world, 4 + x, 4 + y, z, 1);
+
+    Entity* vp = ed.viewport;
+    auto ext = (Viewport*)vp->extension;
+    const int N = 60;
+    uint64_t nga, fga;
+    printf("[bench] %ux%u  blob %dx%dx%d at (4,4,0)  occupied=%llu  iters=%d\n",
+           w, h, bw, bh, bd, (unsigned long long)voxel_occupied_count(&ed.world), N);
+
+    bench_frame(&ed, &nga, &fga);   /* warmup: build pick buffer, splat cache */
+
+    bench_scenarios(&ed, "face", N, bw, bh, bd);
+
+    /* Splat render mode, CPU raster (headless has no GPU compute path). */
+    field_viewport_set_splat(vp, &ed.splats, true, false);
+    bench_frame(&ed, &nga, &fga);
+    bench_scenarios(&ed, "splat", N, bw, bh, bd);
+
+    /* splat_render_build alone on a view change (project + sort + bucket) */
+    {
+        SplatView v = {
+            .rot = ext->rot, .zoom = ext->zoom,
+            .pan_x = ext->pan_x, .pan_y = ext->pan_y,
+            .ox = (float)vp->bounds.l + (float)vp->width * 0.5f + ext->pan_x,
+            .oy = (float)vp->bounds.t + (float)vp->height * 0.55f + ext->pan_y,
+        };
+        double ms = 0;
+        for (int i = 0; i < N; ++i) {
+            v.rot += 0.07f;
+            const double t0 = bench_now();
+            splat_render_build(&ed.splats, &v, w, h);
+            ms += bench_now() - t0;
+        }
+        printf("[bench] splat  splat_render_build on view change: %8.3f ms  (%u splats projected, %u cached)\n",
+               ms / N * 1e3, ed.splats.proj_count, ed.splats.all_count);
+    }
+
+    splat_cache_free(&ed.splats);
+    fieldDestroyField(ed.field);
+    s7_free(ed.s7);
+    voxel_world_free(&ed.world);
+    printf("[bench] done\n");
     return 0;
 }
 

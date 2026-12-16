@@ -63,6 +63,9 @@ typedef struct {
     uint8_t*    slot_used;     ///< Slot occupancy.
     uint32_t    slot_cap;      ///< Power-of-two slot count.
     uint32_t    slot_count;    ///< Occupied slots.
+
+    uint64_t    revision;      ///< Bumped on every voxel_set — lets derived
+                               ///< views detect "the world changed" cheaply.
 } VoxelWorld;
 
 /** @brief Floor division (correct for negative dividends). */
@@ -172,6 +175,7 @@ static inline void voxel_mark_dirty(VoxelWorld* w, VoxelCoord c) {
  * chunk when the edit is on a chunk boundary face — dirty.
  */
 static inline void voxel_set(VoxelWorld* w, int32_t x, int32_t y, int32_t z, uint8_t material) {
+    ++w->revision;
     VoxelCoord cc = voxel_chunk_coord(x, y, z);
     int32_t ci = voxel_find_chunk(w, cc);
     if (ci < 0) {

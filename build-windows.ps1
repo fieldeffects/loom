@@ -33,6 +33,9 @@ param(
     [ValidateSet('vulkan', 'opengl')]
     [string]$Renderer = 'vulkan',
 
+    # Pass -DLOOM_TRACY=OFF to cmake (Tracy zones compile to no-ops).
+    [switch]$NoTracy,
+
     # Relative paths are resolved against the repository, not the caller's directory.
     [string]$BuildDirectory = '',
 
@@ -165,6 +168,7 @@ try {
         "-DLOOM_RENDERER=$Renderer"
     )
     if ($python) { $cmakeArgs += "-DPython3_EXECUTABLE=$python" }
+    if ($NoTracy) { $cmakeArgs += "-DLOOM_TRACY=OFF" }
     & $cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed (exit $LASTEXITCODE)." }
 
