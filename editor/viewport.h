@@ -124,6 +124,16 @@ static Entity* field_viewport_entity = nullptr;
 /** @brief Bind the world all viewport entities display. */
 static inline void field_viewport_bind_world(VoxelWorld* w) { field_viewport_world = w; }
 
+/** @brief Force the next draw to be a FULL scene rebuild (view/world/size
+ *         signature is invalidated). Used when a render parameter that is not
+ *         part of the view transform changes — e.g. the splat blur slider. */
+static inline void field_viewport_invalidate(Entity* restrict entity) {
+    auto ext = (Viewport*)entity->extension;
+    ext->sig_valid = false;
+    entity->repaint = true;
+    entity->parent->parent->repaint = true;
+}
+
 /** @brief The registered viewport entity, or nullptr. */
 [[nodiscard]] static inline Entity* field_viewport_get(void) { return field_viewport_entity; }
 
@@ -493,6 +503,7 @@ static void field_viewport_draw(Entity* restrict entity) {
                 .rot = ext->rot, .zoom = ext->zoom,
                 .pan_x = ext->pan_x, .pan_y = ext->pan_y,
                 .ox = vt.ox, .oy = vt.oy,
+                .blur = ext->splats->blur,
             };
             { LOOM_ZONE("vp:splat_build");
             splat_render_build(ext->splats, &v, field->width, field->height);

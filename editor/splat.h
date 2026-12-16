@@ -128,16 +128,21 @@ typedef struct {
 #define SPLAT_REG (VOXEL_CHUNK_SIZE + 2)
 #define SPLAT_REG_VOLUME (SPLAT_REG * SPLAT_REG * SPLAT_REG)
 
-/** @brief View parameters for the affine projection (filled by the viewport). */
+/** @brief View parameters for the affine projection (filled by the viewport).
+ *         @c blur is part of the view: changing it (toolbar slider) makes the
+ *         memcmp against SplatCache.last_view detect the change, so splats
+ *         re-project without any chunk rebuild. */
 typedef struct {
     float rot, zoom, pan_x, pan_y;
     float ox, oy;   ///< screen-space projection origin (viewport centre + pan)
+    float blur;     ///< multiplier on the splat semi-axes (1 = authored size)
 } SplatView;
 
 /** @brief The render-only splat cache over a VoxelWorld. */
 typedef struct {
     VoxelWorld* world;
     uint32_t (*palette)(uint8_t);   ///< palette lookup (set by the host)
+    float       blur;              ///< splat semi-axis multiplier (host slider, default 1)
 
     SplatChunk* chunks;             ///< parallel to world->chunks
     uint32_t    chunk_cap;
@@ -193,6 +198,7 @@ typedef struct {
 static inline void splat_cache_init(SplatCache* c, VoxelWorld* w) {
     memset(c, 0, sizeof(*c));
     c->world = w;
+    c->blur  = 1.0f;
     c->dist  = malloc(SPLAT_REG_VOLUME * sizeof(float));
     c->occ   = malloc(SPLAT_REG_VOLUME);
     c->queue = malloc(SPLAT_REG_VOLUME * sizeof(int32_t));
@@ -480,11 +486,14 @@ static void splat_render_build(SplatCache* c, const SplatView* v, uint32_t fw, u
         const float cx = (rx - ry) * SPLAT_ISO_HS + v->ox;
         const float cy = (rx + ry) * SPLAT_ISO_VS - rz * SPLAT_ISO_ES + v->oy;
 
-        /* world covariance Σ = s_maj²(t1t1ᵀ + t2t2ᵀ) + s_min² nnᵀ, then Σ' = JΣJᵀ */
+        /* world covariance Σ = s_maj²(t1t1ᵀ + t2t2ᵀ) + s_min² nnᵀ, then Σ' = JΣJᵀ.
+         * The semi-axes are scaled by the view's blur factor (toolbar slider). */
         const float t1[3] = { s->t1x, s->t1y, s->t1z };
         const float t2[3] = { s->t2x, s->t2y, s->t2z };
         const float nn[3] = { s->nx, s->ny, s->nz };
-        const float sm = s->s_major * s->s_major, sn = s->s_minor * s->s_minor;
+        const float bl = v->blur > 0.0f ? v->blur : 1.0f;   /* defensive: blur 0 would zero the covariance */
+        const float bmaj = s->s_major * bl, bmin = s->s_minor * bl;
+        const float sm = bmaj * bmaj, sn = bmin * bmin;
         float A = 0.0f, B = 0.0f, C = 0.0f;
         for (int k = 0; k < 3; ++k) {
             for (int m = 0; m < 3; ++m) {

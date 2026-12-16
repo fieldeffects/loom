@@ -99,6 +99,8 @@ typedef struct {
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
     Entity*     fps_box;          ///< Toolbar FPS readout (uid: editor-fps-uid).
     Entity*     splat_box;       ///< Toolbar "gaussian splats" checkbox (uid: editor-splat-uid).
+    Entity*     blur_box;        ///< Toolbar "BLUR" slider (uid: editor-blur-uid).
+    float       splat_blur;      ///< Last blur value applied to the splat cache.
     uint32_t    viewport_type;
 
     SplatCache  splats;            ///< Render-only Gaussian-splat cache over `world`.
@@ -180,16 +182,19 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
     ed->splat_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-splat-uid"));
-    if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->splat_box)
+    ed->blur_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-blur-uid"));
+    if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->splat_box || !ed->blur_box)
         fprintf(stderr, "[editor] init.scm did not publish the expected handles "
-                        "(node=%p viewport=%p fps=%p splat=%p)\n",
+                        "(node=%p viewport=%p fps=%p splat=%p blur=%p)\n",
                 (void*)ed->viewport_node, (void*)ed->viewport, (void*)ed->fps_box,
-                (void*)ed->splat_box);
+                (void*)ed->splat_box, (void*)ed->blur_box);
 
     /* Render-only Gaussian-splat cache over the authoritative voxel world
      * (regenerated per dirty chunk; physics/mutations never see it). */
     splat_cache_init(&ed->splats, &ed->world);
     ed->splats.palette = field_viewport_palette;
+    ed->splats.blur   = 1.0f;
+    ed->splat_blur    = 1.0f;
     if (ed->viewport)
         field_viewport_set_splat(ed->viewport, &ed->splats, false, false);
 
@@ -281,6 +286,21 @@ static void editor_poll_splat(Editor* restrict ed) {
             want ? "GAUSSIAN SPLATS (soft cloud)" : "voxel faces");
 }
 
+/** @brief Poll the toolbar "BLUR" slider and apply it as the splat semi-axis
+ *         multiplier. Blur is applied at projection time (SplatView.blur),
+ *         so changing it only re-projects the splats — no chunk rebuild. */
+static void editor_poll_blur(Editor* restrict ed) {
+    if (!ed->blur_box) return;
+    const float v = ed->blur_box->value[CP_COARSE] + ed->blur_box->value[CP_FINE];
+    if (v == ed->splat_blur) return;
+    ed->splat_blur   = v;
+    ed->splats.blur  = v;
+    /* blur only matters for the splat render path; force a full draw there
+     * so the view/blur memcmp in splat_render_build re-fires */
+    if (ed->splat_mode && ed->viewport)
+        field_viewport_invalidate(ed->viewport);
+}
+
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
 [[nodiscard]] static inline bool editor_over_viewport(const Editor* restrict ed, int x, int y) {
     const Field* f = ed->field;
@@ -351,7 +371,11 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     LOOM_ZONE("cursor_at");
     Field* f = ed->field;
     ed->input_dirty = true;
-    if (f->drag)
+    /* f->drag is only set for MOVEABLE entities; controls (sliders, …) keep
+     * f->pressed set instead — route held-button motion to the drag handler
+     * whenever anything is pressed, so slider drags reach field_set_slider
+     * (drag_entity[ST_SLIDER]); plugin types default to field_drag_none. */
+    if (f->drag || f->pressed)
         field_hit_test_drag(f, fx, fy);
     else
         field_hit_test(f, fx, fy);
@@ -673,6 +697,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
         editor_apply_pending_resize(&ed);
         editor_poll_splat(&ed);
+        editor_poll_blur(&ed);
         field_new_frame(ed.field);
 
         /* Debug hook: LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after
@@ -1088,6 +1113,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
             .pan_x = ext->pan_x, .pan_y = ext->pan_y,
             .ox = (float)vp->bounds.l + (float)vp->width * 0.5f + ext->pan_x,
             .oy = (float)vp->bounds.t + (float)vp->height * 0.55f + ext->pan_y,
+            .blur = ed.splats.blur,
         };
         double ms = 0;
         for (int i = 0; i < N; ++i) {
@@ -1305,6 +1331,47 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.splats.all_count == exposed,
               "one splat per iso-zero surface face (%llu == %llu)",
               (unsigned long long)ed.splats.all_count, (unsigned long long)exposed);
+    }
+    /* Blur slider: init.scm publishes the entity, the host poll applies its
+     * value to the cache, and a larger blur widens the projected splat bboxes
+     * (blur scales the semi-axes at projection time — no chunk rebuild). */
+    {
+        Entity* bbox = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "editor-blur-uid"));
+        CHECK(bbox != nullptr, "init.scm published editor-blur-uid (blur slider)");
+        if (bbox) {
+            bbox->value[CP_COARSE] = 2.0f;
+            bbox->value[CP_FINE]   = 0.0f;
+            editor_poll_blur(&ed);
+            CHECK(ed.splats.blur == 2.0f, "host poll applies slider value to splat cache blur");
+            float r1 = 0.0f;
+            for (uint32_t i = 0; i < ed.splats.proj_count; ++i)
+                if (ed.splats.proj[i].b[3] > r1) r1 = ed.splats.proj[i].b[3];
+            field_viewport_invalidate(vp);
+            REDRAW();
+            float r2 = 0.0f;
+            for (uint32_t i = 0; i < ed.splats.proj_count; ++i)
+                if (ed.splats.proj[i].b[3] > r2) r2 = ed.splats.proj[i].b[3];
+            CHECK(r2 > r1 * 1.5f, "blur=2 widens projected splat radius (%.2f -> %.2f)", r1, r2);
+            bbox->value[CP_COARSE] = 1.0f;
+            editor_poll_blur(&ed);
+            field_viewport_invalidate(vp);
+            REDRAW();
+            /* the slider is draggable end-to-end: press on it, drag right,
+             * release — the value (and the polled cache blur) must increase */
+            const int sx = (int)(bbox->bounds.l + bbox->bounds.r) / 2;
+            const int sy = (int)(bbox->bounds.t + bbox->bounds.b) / 2;
+            const float before = bbox->value[CP_COARSE] + bbox->value[CP_FINE];
+            editor_press(&ed, sx, sy, LMB, 0);
+            editor_cursor_at(&ed, sx + 60, sy);
+            editor_release(&ed, sx + 60, sy, LMB);
+            const float after = bbox->value[CP_COARSE] + bbox->value[CP_FINE];
+            CHECK(after > before, "slider drag changes value (%.2f -> %.2f)", before, after);
+            editor_poll_blur(&ed);
+            CHECK(ed.splats.blur == after, "blur poll picks up the dragged value");
+            bbox->value[CP_COARSE] = 1.0f;
+            bbox->value[CP_FINE]   = 0.0f;
+            editor_poll_blur(&ed);
+        }
     }
     /* isolated voxel -> exactly 6 face splats; its TOP splat normal is +Z (SDF gradient) */
     editor_add_cell(&ed, (VoxelCoord){ 15, -15, 2 });

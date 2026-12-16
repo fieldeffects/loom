@@ -22,3 +22,4 @@
 (define editor-viewport-uid viewport-uid)
 (define editor-fps-uid      tb-fps-uid)
 (define editor-splat-uid    tb-splat-uid)
+(define editor-blur-uid      tb-blur-uid)

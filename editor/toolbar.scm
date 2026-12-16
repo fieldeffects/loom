@@ -11,8 +11,10 @@
 (define tb-fps-uid     #x204)
 (define tb-splat-uid   #x205)
 (define tb-splat-label-uid #x206)
+(define tb-blur-uid        #x207)
+(define tb-blur-label-uid   #x208)
 (define toolbar-width   560)
-(define toolbar-height  56)
+(define toolbar-height  80)
 (define toolbar-anchors ANCHOR_NONE)
 
 (define (toolbar-descriptor)
@@ -45,7 +47,7 @@
       Width:    540
       Height:   20
       Type:     ST_TEXTBOX
-      Label:    "LMB add / RMB delete / ALT+LMB rotate / SHIFT+LMB zoom / MMB pan"
+      Label:    "LMB ADD / RMB DELETE / ALT+LMB ROTATE / SHIFT+LMB ZOOM / MMB PAN"
       CoreType: F_CT_STATIC
       Flags:    TRANSPARENT
     )
@@ -86,8 +88,40 @@
       Width:    190
       Height:   20
       Type:     ST_TEXTBOX
-      Label:    "gaussian splats"
+      Label:    "GAUSSIAN SPLATS"
       CoreType: F_CT_STATIC
       Flags:    TRANSPARENT
+    )
+    ;; Splat blur slider — multiplier on the splat semi-axes (editor/splat.h
+    ;; applies it at projection time, so no chunk rebuild is needed). The host
+    ;; polls value[CP_COARSE] of this entity (published as editor-blur-uid).
+    (sector
+      ID:       tb-blur-label-uid
+      NodeID:   toolbar-id
+      Left:     10
+      Top:      58
+      Width:    44
+      Height:   20
+      Type:     ST_TEXTBOX
+      Label:    "BLUR"
+      CoreType: F_CT_STATIC
+      Flags:    TRANSPARENT
+    )
+    (sector
+      ID:           tb-blur-uid
+      NodeID:       toolbar-id
+      Left:         56
+      Top:          56
+      Width:        180
+      Height:       20
+      Type:         ST_SLIDER
+      SubType:      SS_A
+      DefaultValue: 1.0
+      RangeMin:     0.25
+      RangeMax:     4.0
+      StepCoarse:   0.05
+      StepFine:     0.01
+      CoreType:     F_CT_CONTROL
+      Flags:        0
     )
   ))
