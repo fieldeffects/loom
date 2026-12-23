@@ -165,11 +165,12 @@ typedef struct {
     bool        painting;      ///< LMB held down on the viewport (brush mode).
     uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
     SFCoord     paint_cell;    ///< Last brush centre (cell), for drag spacing.
+    float       paint_z;       ///< Z plane locked at button press; drags paint on it.
 
     /** @brief Drag modes — what a held mouse button does on the viewport. */
     enum {
         DRAG_NONE = 0,
-        DRAG_PAINT,            ///< LMB/RMB — brush strokes
+        DRAG_PAINT,            ///< LMB/RMB — brush strokes (z locked at press)
         DRAG_ROTATE,           ///< ALT + LMB — rotate the scene
         DRAG_SCALE,            ///< SHIFT + LMB — scale the scene
         DRAG_PAN,              ///< MMB — move around
@@ -462,16 +463,21 @@ static void editor_brush_press(Editor* restrict ed, int x, int y) {
         float nl = sqrtf(hit.nx * hit.nx + hit.ny * hit.ny + hit.nz * hit.nz);
         if (nl < 1e-6f) { hit.nx = 0; hit.ny = 0; hit.nz = 1; nl = 1; }
         const float push = ed->brush_op == SFIELD_UNION ? 0.25f : -0.25f;
-        editor_apply_brush_at(ed,
-                              hit.px + hit.nx / nl * push,
-                              hit.py + hit.ny / nl * push,
-                              hit.pz + hit.nz / nl * push);
+        const float bx = hit.px + hit.nx / nl * push;
+        const float by = hit.py + hit.ny / nl * push;
+        const float bz = hit.pz + hit.nz / nl * push;
+        editor_apply_brush_at(ed, bx, by, bz);
+        /* lock the drag plane at the stamped height (z-locked paint drags) */
+        ed->paint_z = bz;
+        ed->paint_cell = (SFCoord){ (int32_t)floorf(bx), (int32_t)floorf(by), (int32_t)floorf(bz) };
         field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
     } else {
         /* no mesh hit: stamp on the ground plane (old editor UX) */
         float wx, wy;
         field_viewport_pick_plane(ed->viewport, x, y, 0, &wx, &wy);
         editor_apply_brush_at(ed, wx, wy, 0.0f);
+        ed->paint_z = 0.0f;
+        ed->paint_cell = (SFCoord){ (int32_t)floorf(wx), (int32_t)floorf(wy), 0 };
         field_viewport_set_hover(ed->viewport, true, wx, wy, 0.0f);
     }
 }
@@ -677,20 +683,21 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
         field_hit_test(ed->field, fx, fy);
     if (editor_over_viewport(ed, fx, fy)) {
         if (ed->drag_mode == DRAG_PAINT) {
-            /* brush stroke: stamp at the picked surface, throttled to one
-             * brush per few pixels of travel so drags sculpt continuously */
-            SwHit hit;
-            if (editor_pick(ed, fx, fy, &hit)) {
-                const SFCoord c = { (int32_t)floorf(hit.px), (int32_t)floorf(hit.py),
-                                    (int32_t)floorf(hit.pz) };
-                const int32_t dist = abs(c.x - ed->paint_cell.x) + abs(c.y - ed->paint_cell.y) +
-                                     abs(c.z - ed->paint_cell.z);
-                if (dist >= (int32_t)(ed->brush_radius * 0.7f)) {
-                    ed->paint_cell = c;
-                    editor_apply_brush_at(ed, hit.px, hit.py, hit.pz);
-                }
-                field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
+            /* z-locked brush stroke: inverse-project the cursor onto the z
+             * plane captured at the press — dragging never alters z, so
+             * strokes stay flat instead of climbing over stacked geometry */
+            float wx, wy;
+            const int32_t wz = (int32_t)floorf(ed->paint_z + 0.5f);
+            field_viewport_pick_plane(ed->viewport, fx, fy, wz, &wx, &wy);
+            const float bz = ed->paint_z;
+            const SFCoord c = { (int32_t)floorf(wx), (int32_t)floorf(wy), wz };
+            const int32_t dist = abs(c.x - ed->paint_cell.x) + abs(c.y - ed->paint_cell.y) +
+                                 abs(c.z - ed->paint_cell.z);
+            if (dist >= (int32_t)(ed->brush_radius * 0.7f)) {
+                ed->paint_cell = c;
+                editor_apply_brush_at(ed, wx, wy, bz);
             }
+            field_viewport_set_hover(ed->viewport, true, wx, wy, bz);
         } else if (ed->drag_mode != DRAG_NONE) {
             editor_apply_view_drag(ed, fx, fy);          /* rotate/scale/pan */
             field_viewport_hover_clear(ed->viewport);
@@ -1422,6 +1429,30 @@ static int editor_headless(uint32_t w, uint32_t h) {
               (unsigned long long)before, (unsigned long long)ed.tri_count);
         CHECK(sfield_sample(&ed.world, 0.5f, 0.5f, 15.5f) > 0.0f,
               "carve actually removed the hill-top cells at the pick point");
+    }
+
+    /* z-locked paint drags: press locks paint_z; drag motions must stamp on
+     * that same z plane even when the cursor moves over taller geometry */
+    {
+        float sx, sy;
+        field_viewport_project(ed.viewport, 22.5f, 0.5f, 24.5f, &sx, &sy);  /* arch pillar top */
+        ed.brush_op = SFIELD_UNION;
+        ed.brush_radius = 3.0f;
+        editor_brush_press(&ed, (int)sx, (int)sy);
+        const float locked_z = ed.paint_z;
+        CHECK(locked_z > 20.0f, "press locked the brush z at the pillar top (%.2f)", locked_z);
+        /* drag far across the viewport — over lower ground geometry */
+        ed.drag_mode = DRAG_PAINT;
+        ed.painting = true;
+        editor_cursor_at(&ed, (int)sx + 200, (int)sy + 120);
+        CHECK((int32_t)floorf(ed.paint_z + 0.5f) == (int32_t)floorf(locked_z + 0.5f),
+              "drag kept the locked z (%.2f)", ed.paint_z);
+        CHECK(ed.paint_cell.z == (int32_t)floorf(locked_z + 0.5f),
+              "drag stamp stayed on the locked plane (cell z=%d want %d)",
+              ed.paint_cell.z, (int32_t)floorf(locked_z + 0.5f));
+        ed.drag_mode = DRAG_NONE;
+        ed.painting = false;
+        editor_remesh_dirty(&ed);
     }
 
     /* radio modes: SUB checkbox on -> op switches */

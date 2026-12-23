@@ -158,7 +158,7 @@
       Width:    620
       Height:   20
       Type:     ST_TEXTBOX
-      Label:    "LMB BRUSH / ALT+LMB ROTATE / SHIFT+LMB ZOOM / MMB PAN / ESC QUIT"
+      Label:    "LMB BRUSH (Z-LOCKED DRAG) / RMB CARVE / ALT+LMB ROTATE / SHIFT+LMB ZOOM / MMB PAN / ESC QUIT"
       CoreType: F_CT_STATIC
       Flags:    TRANSPARENT
     )

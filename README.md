@@ -159,7 +159,7 @@ cd build\windows-clang-Release
 .\loom.exe --bench                 # extraction / remesh / raster timings
 ```
 
-Controls: **LMB** brush (mode per toolbar), **RMB** carve, **ALT+LMB**
+Controls: **LMB** brush (mode per toolbar; drags are z-locked at press), **RMB** carve, **ALT+LMB**
 rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc** quit. Toolbar: ADD/SUB/PAINT
 radio, BRUSH radius, MAT material, VIEW debug-cycle, SAVE/LOAD as a
 `.manifold` asset (`loom-save.manifold/`), live stats line (remesh ms, dirty
