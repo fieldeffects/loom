@@ -1,0 +1,117 @@
+#version 450
+/* mesh.frag — PBR-lite lighting for the mesh slice, shared by extracted
+ * chunk surfaces and regular meshes (the whole point: one code path).
+ *
+ *   diffuse  = albedo * (ambient + sun * NdotL * shadow)
+ *   specular = Blinn-Phong scaled by (1 - roughness), metal tinted
+ *   + 3x3 PCF shadows from the directional shadow map
+ *   + triplanar procedural micro-detail from world position (no texture
+ *     assets shipped yet: the triplanar coordinates drive a subtle value
+ *     noise break-up, ready to swap for a real atlas later)
+ *
+ * Debug modes (ubo.params.y): 0 lit, 2 normals, 3 material ids, 5 dirty-flash.
+ * Wireframe (mode 1) is a pipeline variant (polygon line mode); the SDF
+ * slice (mode 4) is a software overlay drawn by the viewport plugin. */
+
+layout(set = 0, binding = 0) uniform UBO {
+    mat4  vp;
+    mat4  light_vp;
+    vec4  sun;
+    vec4  view;
+    vec4  params;     /* x ambient, y mode, z time, w unused */
+    vec4  mats[8];
+} ubo;
+
+layout(set = 0, binding = 1) uniform sampler2D shadowTex;
+
+layout(location = 0) in vec3 vWorld;
+layout(location = 1) in vec3 vNormal;
+layout(location = 2) flat in uint vMat;
+layout(location = 3) in vec4 vLightClip;
+
+layout(push_constant) uniform PC {
+    vec4 flash;
+} pc;
+
+layout(location = 0) out vec4 outColor;
+
+float shadow_pcf(vec3 ndc) {
+    vec3 proj = ndc * 0.5 + 0.5;
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0)
+        return 1.0;
+    /* slope-scaled bias keeps smooth SDF silhouettes acne-free */
+    float slope = 1.0 - clamp(dot(normalize(vNormal), normalize(ubo.sun.xyz)), 0.0, 1.0);
+    float bias = clamp(0.0008 + 0.004 * slope, 0.0008, 0.005);
+    float s = 0.0;
+    const vec2 sz = vec2(textureSize(shadowTex, 0));
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            float d = texture(shadowTex, proj.xy + vec2(dx, dy) / sz).r;
+            s += (proj.z - bias <= d) ? 1.0 : 0.0;
+        }
+    return s / 9.0;
+}
+
+float vnoise(vec3 p) {
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    vec3 c = floor(p);
+    const vec3 K = vec3(12.9898, 78.233, 37.719);
+    float n000 = fract(sin(dot(c + vec3(0, 0, 0), K)) * 43758.5453);
+    float n100 = fract(sin(dot(c + vec3(1, 0, 0), K)) * 43758.5453);
+    float n010 = fract(sin(dot(c + vec3(0, 1, 0), K)) * 43758.5453);
+    float n110 = fract(sin(dot(c + vec3(1, 1, 0), K)) * 43758.5453);
+    float n001 = fract(sin(dot(c + vec3(0, 0, 1), K)) * 43758.5453);
+    float n101 = fract(sin(dot(c + vec3(1, 0, 1), K)) * 43758.5453);
+    float n011 = fract(sin(dot(c + vec3(0, 1, 1), K)) * 43758.5453);
+    float n111 = fract(sin(dot(c + vec3(1, 1, 1), K)) * 43758.5453);
+    float x00 = mix(n000, n100, f.x);
+    float x10 = mix(n010, n110, f.x);
+    float x01 = mix(n001, n101, f.x);
+    float x11 = mix(n011, n111, f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
+
+void main() {
+    uint mode = uint(ubo.params.y + 0.5);
+    if (mode == 2u) {   /* normals */
+        outColor = vec4(normalize(vNormal) * 0.5 + 0.5, 1.0);
+        return;
+    }
+    if (mode == 3u) {   /* material ids */
+        float h = fract(float(vMat) * 0.6180339887);
+        outColor = vec4(h, fract(h * 7.13), fract(h * 3.71), 1.0);
+        return;
+    }
+
+    vec4 m = ubo.mats[min(vMat, 7u)];
+    vec3 albedo = m.rgb;
+    float rough = clamp(m.a, 0.0, 1.0);
+    vec3 n = normalize(vNormal);
+    vec3 l = normalize(ubo.sun.xyz);
+    float ndl = max(dot(n, l), 0.0);
+    float shadow = shadow_pcf(vLightClip.xyz / max(vLightClip.w, 1e-6));
+
+    /* triplanar micro-detail (subtle), blended by the normal's dominant axes */
+    vec3 an = pow(abs(n), vec3(4.0));
+    an /= (an.x + an.y + an.z);
+    float detail = vnoise(vWorld.zyx * 0.5) * an.x
+                 + vnoise(vWorld.xzy * 0.5) * an.y
+                 + vnoise(vWorld.xyz * 0.5) * an.z;
+    albedo *= 0.92 + 0.08 * detail;
+
+    float amb = ubo.params.x;
+    vec3 diffuse = albedo * (amb + ndl * ubo.sun.w * shadow);
+
+    /* Blinn-Phong specular: roughness 0 -> sharp, 1 -> diffuse-only */
+    vec3 v = normalize(ubo.view.xyz);
+    vec3 h = normalize(l + v);
+    float spec_pow = mix(64.0, 2.0, rough);
+    float spec = pow(max(dot(n, h), 0.0), spec_pow) * (1.0 - rough) * ndl * shadow;
+
+    vec3 col = diffuse + spec * mix(vec3(0.05), albedo, 0.5);
+    /* dirty-chunk flash (debug mode 5): tint freshly remeshed chunks red */
+    if (mode == 5u)
+        col = mix(col, vec3(0.9, 0.1, 0.1), pc.flash.x * 0.6);
+    outColor = vec4(col, 1.0);
+}

@@ -1,12 +1,12 @@
 /**
  * @file main.c
- * @brief loom — voxel editor entry point.
+ * @brief loom — mesh-slice engine entry point.
  *
- *   loom                interactive editor (SDL3 window + field GUI + GPU backend)
- *   loom --headless     self-test: voxel world + pick/add/delete + software
- *                       render to editor_headless.ppm (no window needed)
- *   loom --bench        headless frame-pipeline benchmark (rotate/hover/paint
- *                       drags; see editor/editor.h)
+ *   loom                interactive editor (SDL3 window + field GUI + mesh render path)
+ *   loom --headless     self-test: volume + extraction + host integration +
+ *                       software mesh render to editor_headless.ppm (no window)
+ *   loom --bench        headless extraction / remesh / raster benchmarks
+ *   loom-tests (CMake target) — data-level volume/meshing tests (tests/test_mesh.c)
  */
 #include <stdlib.h>
 #include <string.h>

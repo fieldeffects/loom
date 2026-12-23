@@ -1,34 +1,36 @@
 /**
  * @file editor/editor.h
- * @brief loom voxel editor — application glue.
+ * @brief loom mesh slice — application glue.
  *
- * The editor is a field-library application: the whole UI (a fullscreen voxel
+ * The editor is a field-library application: the whole UI (a fullscreen
  * viewport node + a toolbar node) is declared in s7 — editor/common.scm
- * (helpers), one .scm per node type (viewport.scm, toolbar.scm), and the
- * entry point editor/init.scm — and built through the field s7 bindings
- * (field/field_s7.h: load-module / place-node), the same convention as old
- * loom's modules/*.scm. See docs/gui.md. The window is
- * a GLFW host with the field GPU backend (field/backend/) that uploads the
- * field layers as textures. Input events are forwarded to the field input
- * API; clicks that land on the viewport entity are additionally picked
- * against the viewport's per-pixel buffer (editor/viewport.h):
+ * (helpers), editor/tuning.scm (engine tuning table: sun, materials, brush
+ * defaults), one .scm per node type (viewport.scm, toolbar.scm) and the
+ * entry point editor/init.scm — built through the field s7 bindings
+ * (field/field_s7.h: load-module / place-node). See docs/gui.md.
  *
- *     LMB — add a voxel on the picked face (or on the z = 0 ground plane)
- *     RMB — delete the picked voxel
- * While a paint button is held (drag), edits stay on the z plane captured at
- * the press, so dragging never changes z.
- *
- * The voxel world itself is editor/voxel.h (chunked, authoritative; edits go
- * straight to it — rendering is a derived view).
- *
- * Single-threaded SDL3 host loop (unlike the old synth's two-thread
- * field_glfw.h): pump SDL events → field_new_frame → field_draw_scene →
- * upload dirty layers → render. Rendering happens only when field->repaint.
+ * WORLD MODEL (the vertical slice):
+ *   - The authoritative world is a sparse chunked SDF volume
+ *     (editor/sfield.h): float SDF + material + flags per cell, 32^3
+ *     chunks, lazily allocated, min/max brush composition, .plane save/load.
+ *   - Editing is brush stamps driven by the toolbar (ADD/SUB/PAINT radio,
+ *     radius + material sliders) applied at the picked surface point.
+ *   - Dirty chunks are re-extracted (CPU Naive Surface Nets,
+ *     editor/snets.h) AT MOST ONCE PER FRAME per chunk; only changed mesh
+ *     buffers are uploaded.
+ *   - Rendering: on Vulkan (editor/mesh_gpu.h) the meshes render through
+ *     the mesh pipeline (MSAA + depth + shadow map + PBR-lite + debug
+ *     views) and composite over the field GUI; the software rasteriser
+ *     (editor/meshsw.h, same camera + light + palette) is the
+ *     --headless capture path and the OpenGL-backend fallback.
+ *   - Picking: orthographic ray vs the extracted triangles (meshsw.h), so
+ *     edits land exactly on the visible surface. Physics (the chrome test
+ *     ball) samples the volume directly via sfield_gradient.
  *
  * Run modes (main.c):
  *     loom                — interactive editor window
- *     loom --headless     — no window: build the UI, run voxel/pick/render
- *                           self-tests, dump a composited frame to PPM
+ *     loom --headless     — no window: self-tests + software render to PPM
+ *     loom --bench        — extraction / remesh benchmarks
  */
 #pragma once
 
@@ -45,22 +47,38 @@
 
 #include "../field/field.h"
 #include "../field/field_s7.h"
-#include "voxel.h"
+#include "sfield.h"
+#include "snets.h"
 #include "viewport.h"
-#include "prof.h"        /* TracyC zones (no-op unless LOOM_TRACY) */
+#include "meshsw.h"
+#if defined(LOOM_RENDERER_VULKAN)
+    #include "mesh_gpu.h"   /* the mesh render path (no-op stub otherwise) */
+#endif
+#include "prof.h"           /* TracyC zones (no-op unless LOOM_TRACY) */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+    #include <direct.h>    /* _mkdir */
+#else
+    #include <sys/stat.h>  /* mkdir  */
+#endif
+
 /* The editor layout, declared in s7 and evaluated by editor_build_ui:
  *   common.scm   — shared helpers (sector macro, …)
+ *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
  *   viewport.scm, toolbar.scm — one file per node type (<prefix>-descriptor)
  *   init.scm     — entry point: load-module + place-node per node
- * Same convention as old loom's modules/*.scm + patches/init.scm.
  * See docs/gui.md. */
 static const char editor_common_scm[] = {
     #embed "common.scm"
+    , 0
+};
+static const char editor_tuning_scm[] = {
+    #embed "tuning.scm"
     , 0
 };
 static const char editor_viewport_scm[] = {
@@ -83,34 +101,72 @@ enum {
     R_LAYER_FG = 2,
     R_LAYER_TL = 3,
     R_LAYER_ST = 4,
+    R_LAYER_SN = 5,   /* node stencil: the GPU mesh overlay clips to the
+                         viewport node by sampling it */
 };
 
 /** @brief Default window size. */
 #define EDITOR_WIDTH  1280
 #define EDITOR_HEIGHT 720
 
+/** @brief Physics ball radius (world units). */
+#define EDITOR_BALL_R 2.0f
+
 /** @brief The editor application state. */
 typedef struct {
     Field*      field;
     s7_scheme*  s7;               ///< Scheme interpreter that built the UI.
-    VoxelWorld  world;
     Node*       viewport_node;     ///< Filled from init.scm's editor-viewport-node.
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
-    Entity*     fps_box;          ///< Toolbar FPS readout (uid: editor-fps-uid).
-    uint32_t    viewport_type;
+
+    /* toolbar controls (uids published by init.scm) */
+    Entity*     fps_box;
+    Entity*     stats_box;
+    Entity*     add_box, *sub_box, *paint_box;
+    Entity*     brush_slider, *mat_slider;
+    Entity*     view_btn, *save_btn, *load_btn;
+    Entity*     mode_box;           ///< current-view label (editor-mode-uid)
+    bool        view_btn_was, save_btn_was, load_btn_was;
+
+    /* the authoritative world + derived render caches */
+    SField      world;
+    SNetsCtx    snctx;             ///< extraction scratch (reused per chunk)
+    SNMesh*     meshes;            ///< per-chunk extracted meshes (index-stable)
+    uint32_t    mesh_cap;
+
+    /* regular (non-extracted) meshes sharing the same pipeline: the chrome
+     * test ball doubles as the physics integration demo */
+    SNMesh      ball_src;          ///< unit icosphere at the origin
+    SNMesh      ball_draw;         ///< ball_src translated to the current position
+    float       ball_x, ball_y, ball_z;
+    float       ball_vx, ball_vy, ball_vz;
+    bool        ball_alive;
+
+    /* tuning (editor/tuning.scm; read back at startup) */
+    EditorLight light;
+    MaterialParams materials[8];
+    float       brush_radius;
+    uint8_t     brush_material;
+    SFieldOp    brush_op;
+
+    /* per-frame metrics (toolbar stats line) */
+    double      remesh_ms;         ///< EMA of dirty-chunk remesh time
+    uint32_t    dirty_last;        ///< chunks remeshed last frame
+    uint64_t    tri_count;
+    uint32_t    uploads_last;
 
     SDL_Window*     window;
     bool            quit;
     RendererContext renderer;
 
-    bool        painting;      ///< LMB/RMB held down on the viewport (paint mode).
+    bool        painting;      ///< LMB held down on the viewport (brush mode).
     uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
-    int32_t     paint_z;       ///< Z plane locked at button press; drags paint on it.
+    SFCoord     paint_cell;    ///< Last brush centre (cell), for drag spacing.
 
     /** @brief Drag modes — what a held mouse button does on the viewport. */
     enum {
         DRAG_NONE = 0,
-        DRAG_PAINT,            ///< LMB/RMB — add/delete voxels
+        DRAG_PAINT,            ///< LMB/RMB — brush strokes
         DRAG_ROTATE,           ///< ALT + LMB — rotate the scene
         DRAG_SCALE,            ///< SHIFT + LMB — scale the scene
         DRAG_PAN,              ///< MMB — move around
@@ -123,38 +179,150 @@ typedef struct {
 
     uint32_t    pending_w;    ///< Pending framebuffer resize (0 = none).
     uint32_t    pending_h;
+
+#if defined(LOOM_RENDERER_VULKAN)
+    MeshGpu     mesh_gpu;     ///< the GPU mesh render path (init'ed in editor_run)
+#endif
 } Editor;
+
+/* forward declarations (defined further down in this file) */
+static void editor_make_icosphere(SNMesh* restrict m, float radius);
+static double editor_now_dbg(void);
+
+/** @brief Software palette derived from the tuning materials (meshsw needs
+ *         0xRRGGBBAA colours; the GPU uses the float table directly). */
+static MaterialParams g_sw_mats[8];
+static uint32_t editor_sw_palette(uint8_t mat) {
+    const MaterialParams* m = &g_sw_mats[mat < 8 ? mat : 1];
+    const uint32_t r = (uint32_t)(m->r * 255.0f) & 0xFF;
+    const uint32_t g = (uint32_t)(m->g * 255.0f) & 0xFF;
+    const uint32_t b = (uint32_t)(m->b * 255.0f) & 0xFF;
+    return 0xFFu | (b << 8) | (g << 16) | (r << 24);
+}
+
+/** @brief The editor instance the software overlay hook renders (the windowed
+ *         and headless paths both set it after their Editor is built). */
+static Editor* g_sw_ed = nullptr;
+static float*  g_sw_zbuf = nullptr;
+
+/**
+ * @brief The software mesh overlay: the viewport plugin calls this at the end
+ *        of its NG rebuild (editor/viewport.h). This is the render path for
+ *        --headless and the OpenGL backend; the Vulkan backend renders the
+ *        same meshes on the GPU instead (editor/mesh_gpu.h).
+ */
+static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bounds,
+                              const ViewTrig* restrict vt) {
+    Editor* ed = g_sw_ed;
+    if (!ed) return;
+    EditorCam cam;
+    editor_cam_from_trig(&cam, vt, layer->width, layer->height);
+    if (!g_sw_zbuf)
+        g_sw_zbuf = malloc((size_t)layer->width * layer->height * sizeof(float));
+    const SNMesh* extras[1];
+    extras[0] = &ed->ball_draw;
+    meshsw_raster(&cam, &ed->light, editor_sw_palette,
+                  ed->meshes, ed->world.chunk_count,
+                  ed->ball_alive ? extras : nullptr, ed->ball_alive ? 1u : 0u,
+                  layer, bounds, g_sw_zbuf);
+}
 
 /* --- UI construction --------------------------------------------------------- */
 
-/** @brief Read an integer variable published by init.scm. */
+/** @brief Read an integer variable published by the s7 scripts. */
 [[nodiscard]] static uint32_t editor_s7_uid(const Editor* restrict ed, const char* name) {
     s7_pointer v = s7_name_to_value(ed->s7, name);
     return s7_is_integer(v) ? (uint32_t)s7_integer(v) : 0;
 }
 
-/** @brief Create the field, then build the whole editor UI from s7:
- *         editor/common.scm + one script per node type + editor/init.scm
- *         (which calls load-module/place-node for the viewport and toolbar).
- *         Afterwards the host grabs the node and entity handles it needs
- *         from the variables init.scm publishes. */
+/** @brief Read a float variable published by the s7 scripts (0 when absent). */
+[[nodiscard]] static float editor_s7_float(s7_scheme* s7, const char* name, float def) {
+    s7_pointer v = s7_name_to_value(s7, name);
+    return s7_is_real(v) ? (float)s7_real(v) : def;
+}
+
+/** @brief Read a 3-element list variable (e.g. loom-sun). */
+static bool editor_s7_vec3(s7_scheme* s7, const char* name, float out[3]) {
+    s7_pointer v = s7_name_to_value(s7, name);
+    if (!s7_is_list(s7, v) || s7_list_length(s7, v) < 3) return false;
+    for (int i = 0; i < 3; ++i) {
+        s7_pointer e = s7_list_ref(s7, v, i);
+        if (!s7_is_real(e)) return false;
+        out[i] = (float)s7_real(e);
+    }
+    return true;
+}
+
+/**
+ * @brief Read the tuning table: light, brush defaults, and the material
+ *        parameters (id r g b roughness metallic) that drive BOTH the GPU
+ *        material uniform and the software palette.
+ */
+static void editor_read_tuning(Editor* restrict ed) {
+    editor_materials_default(ed->materials);
+    float sun[3];
+    if (editor_s7_vec3(ed->s7, "loom-sun", sun)) {
+        float l = sqrtf(sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]);
+        if (l < 1e-6f) l = 1.0f;
+        ed->light.dx = sun[0] / l;
+        ed->light.dy = sun[1] / l;
+        ed->light.dz = sun[2] / l;
+    } else {
+        ed->light.dx = 0.45f; ed->light.dy = -0.30f; ed->light.dz = 0.84f;
+    }
+    ed->light.ambient = editor_s7_float(ed->s7, "loom-ambient", 0.30f);
+    ed->light.intensity = editor_s7_float(ed->s7, "loom-sun-intensity", 1.0f);
+    ed->brush_radius = editor_s7_float(ed->s7, "loom-brush-radius", 2.5f);
+    ed->brush_material = (uint8_t)editor_s7_float(ed->s7, "loom-brush-material", 1.0f);
+    ed->brush_op = SFIELD_UNION;
+
+    s7_pointer mats = s7_name_to_value(ed->s7, "loom-materials");
+    if (s7_is_list(ed->s7, mats)) {
+        const s7_int n = s7_list_length(ed->s7, mats);
+        for (s7_int i = 0; i < n; ++i) {
+            s7_pointer row = s7_list_ref(ed->s7, mats, i);
+            if (!s7_is_list(ed->s7, row) || s7_list_length(ed->s7, row) < 6) continue;
+            s7_pointer idv = s7_list_ref(ed->s7, row, 0);
+            if (!s7_is_integer(idv)) continue;
+            const int id = (int)s7_integer(idv);
+            if (id < 1 || id > 7) continue;
+            for (int k = 0; k < 5; ++k) {
+                s7_pointer e = s7_list_ref(ed->s7, row, k + 1);
+                if (!s7_is_real(e)) break;
+                const float f = (float)s7_real(e);
+                switch (k) {
+                    case 0: ed->materials[id].r = f; break;
+                    case 1: ed->materials[id].g = f; break;
+                    case 2: ed->materials[id].b = f; break;
+                    case 3: ed->materials[id].rough = f; break;
+                    case 4: ed->materials[id].metal = f; break;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * @brief Create the field, then build the whole editor UI from s7 and grab
+ *        the handles the host drives directly.
+ */
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
     ed->field = f;
-    ed->viewport_type = field_viewport_register(f);
-    field_viewport_bind_world(&ed->world);
+    const uint32_t vp_type = field_viewport_register(f);
+    field_viewport_bind_volume(&ed->world);
 
     s7_scheme* s7 = s7_init();
     ed->s7 = s7;
     field_s7_bind(s7, f);   /* *field*, constants, create-node / place-node / load-module / … */
-    /* The viewport plugin sector type + the window size, for init.scm. */
-    s7_define_variable(s7, "ST_VIEWPORT",     s7_make_integer(s7, (s7_int)ed->viewport_type));
+    s7_define_variable(s7, "ST_VIEWPORT",     s7_make_integer(s7, (s7_int)vp_type));
     s7_define_variable(s7, "*editor-width*",  s7_make_integer(s7, (s7_int)w));
     s7_define_variable(s7, "*editor-height*", s7_make_integer(s7, (s7_int)h));
 
-    /* Load the layout scripts in dependency order: helpers, node types, entry. */
+    /* Load the scripts in dependency order: helpers, tuning, node types, entry. */
     static const struct { const char* name; const char* src; s7_int bytes; } scm_files[] = {
         { "editor/common.scm",   editor_common_scm,   (s7_int)(sizeof(editor_common_scm) - 1)   },
+        { "editor/tuning.scm",   editor_tuning_scm,   (s7_int)(sizeof(editor_tuning_scm) - 1)   },
         { "editor/viewport.scm", editor_viewport_scm, (s7_int)(sizeof(editor_viewport_scm) - 1) },
         { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
         { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
@@ -163,89 +331,209 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         printf("[editor] loading %s (%lld bytes)\n", scm_files[i].name, (long long)scm_files[i].bytes);
         s7_load_c_string(s7, scm_files[i].src, scm_files[i].bytes);
     }
+    editor_read_tuning(ed);
+    memcpy(g_sw_mats, ed->materials, sizeof g_sw_mats);
 
     /* Fetch the handles the host drives directly. */
     s7_pointer vn = s7_name_to_value(s7, "editor-viewport-node");
     ed->viewport_node = s7_is_c_pointer(vn) ? (Node*)s7_c_pointer(vn) : nullptr;
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
-    if (!ed->viewport_node || !ed->viewport || !ed->fps_box)
-        fprintf(stderr, "[editor] init.scm did not publish the expected handles "
-                        "(node=%p viewport=%p fps=%p)\n",
-                (void*)ed->viewport_node, (void*)ed->viewport, (void*)ed->fps_box);
+    ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
+    ed->add_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-add-uid"));
+    ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
+    ed->paint_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-paint-uid"));
+    ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
+    ed->mat_slider    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mat-uid"));
+    ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
+    ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
+    ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
+    ed->load_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-load-uid"));
+    if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
+        !ed->add_box || !ed->sub_box || !ed->paint_box || !ed->brush_slider ||
+        !ed->mat_slider || !ed->view_btn || !ed->mode_box ||
+        !ed->save_btn || !ed->load_btn)
+        fprintf(stderr, "[editor] init.scm did not publish the expected handles\n");
 
     /* Normalise the viewport entity's bounds r/b (inclusive) — see viewport.h. */
     if (ed->viewport) field_viewport_set_size(ed->viewport, w, h);
 }
 
-/* --- editing ------------------------------------------------------------------ */
+/* --- world lifecycle ----------------------------------------------------------- */
 
-/** @brief Is a cell inside the viewport's edit bounds? */
-[[nodiscard]] static inline bool editor_in_bounds(const Editor* restrict ed, VoxelCoord c) {
-    auto ext = (const Viewport*)ed->viewport->extension;
-    return c.x >= ext->bx0 && c.x < ext->bx1 &&
-           c.y >= ext->by0 && c.y < ext->by1 &&
-           c.z >= ext->bz0 && c.z < ext->bz1;
-}
-
-/** @brief Add a voxel at a cell (bounds-checked) and request a repaint. */
-static void editor_add_cell(Editor* restrict ed, VoxelCoord t) {
-    if (editor_in_bounds(ed, t) && !voxel_occupied(&ed->world, t.x, t.y, t.z))
-        voxel_set(&ed->world, t.x, t.y, t.z, 1);
-    ed->viewport->repaint = true;
-    ed->field->repaint = true;
-}
-
-/** @brief Delete the voxel at a cell (bounds-checked) and request a repaint. */
-static void editor_delete_cell(Editor* restrict ed, VoxelCoord c) {
-    if (editor_in_bounds(ed, c))
-        voxel_set(&ed->world, c.x, c.y, c.z, 0);
-    ed->viewport->repaint = true;
-    ed->field->repaint = true;
-}
-
-/** @brief LMB press: add a voxel at the picked face, or on the ground plane,
- *         and lock the drag's z plane to the target's z. */
-static void editor_add_at(Editor* restrict ed, int x, int y) {
-    Entity* vp = ed->viewport;
-    VoxelCoord cell;
-    int face = -1;
-    VoxelCoord target;
-    if (field_viewport_pick(vp, x, y, &cell, &face)) {
-        VoxelCoord off = field_viewport_face_offset(face);
-        target = (VoxelCoord){ cell.x + off.x, cell.y + off.y, cell.z + off.z };
-    } else {
-        target = field_viewport_pick_ground(vp, x, y);
+/** @brief Init the volume + extraction scratch + demo scene (deterministic). */
+static void editor_world_init(Editor* restrict ed) {
+    auto ext = (Viewport*)ed->viewport->extension;
+    sfield_init(&ed->world, 32,
+                (SFCoord){ ext->bx0, ext->by0, ext->bz0 },
+                (SFCoord){ ext->bx1, ext->by1, ext->bz1 });
+    if (!snets_ctx_init(&ed->snctx, ed->world.chunk)) {
+        fprintf(stderr, "[editor] extraction scratch alloc failed\n");
+        exit(1);
     }
-    ed->paint_z = target.z;
-    editor_add_cell(ed, target);
+    sfield_scene_demo(&ed->world, 20260101u);
+
+    /* chrome test ball: unit icosphere (subdivision-1), scaled to radius 2 */
+    editor_make_icosphere(&ed->ball_src, EDITOR_BALL_R);
+    memset(&ed->ball_draw, 0, sizeof(SNMesh));
+    ed->ball_x = 0.0f; ed->ball_y = 0.0f; ed->ball_z = 26.0f;
+    ed->ball_vx = 1.5f; ed->ball_vy = 0.0f; ed->ball_vz = 0.0f;
+    ed->ball_alive = true;
+    ed->field->repaint = true;   /* draw the freshly built scene without input */
 }
 
-/** @brief RMB press: delete the picked voxel and lock the drag's z plane to
- *         the picked cell (ground plane when the press hits empty space). */
-static void editor_delete_at(Editor* restrict ed, int x, int y) {
-    Entity* vp = ed->viewport;
-    VoxelCoord cell;
-    int face = -1;
-    if (field_viewport_pick(vp, x, y, &cell, &face)) {
-        ed->paint_z = cell.z;
-        editor_delete_cell(ed, cell);
-    } else {
-        ed->paint_z = field_viewport_pick_ground(vp, x, y).z;
-        vp->repaint = true;
-        ed->field->repaint = true;
+/** @brief Ensure the per-chunk mesh array covers the volume's chunks. */
+static void editor_meshes_sync(Editor* restrict ed) {
+    if (ed->mesh_cap < ed->world.chunk_count) {
+        ed->meshes = realloc(ed->meshes, ed->world.chunk_count * sizeof(SNMesh));
+        memset(ed->meshes + ed->mesh_cap, 0,
+               (ed->world.chunk_count - ed->mesh_cap) * sizeof(SNMesh));
+        ed->mesh_cap = ed->world.chunk_count;
     }
 }
 
-/** @brief Apply the current paint button at a screen position during a drag.
- *         The target is the inverse projection onto the z plane locked at
- *         button press, so the drag edits cells at a constant z. */
-/** @brief Apply the current paint button at a locked-plane target cell. */
-static void editor_apply_paint_at(Editor* restrict ed, VoxelCoord target) {
-    LOOM_ZONE("drag:paint");
-    if (ed->paint_button == RMB)      editor_delete_cell(ed, target);
-    else if (ed->paint_button == LMB) editor_add_cell(ed, target);
+/**
+ * @brief Remesh every dirty chunk ONCE (the per-frame remesh step). Chunks
+ *        are re-extracted at most once per frame by construction: this is
+ *        the only consumer of the dirty flags. Updates the host metrics.
+ */
+static void editor_remesh_dirty(Editor* restrict ed) {
+    editor_meshes_sync(ed);
+    uint32_t dirty = 0;
+    double t0 = editor_now_dbg();
+    for (uint32_t i = 0; i < ed->world.chunk_count; ++i) {
+        if (!ed->world.chunks[i].dirty) continue;
+        ++dirty;
+        snets_extract(&ed->world, i, &ed->snctx, &ed->meshes[i]);
+    }
+    if (dirty) {
+        const double ms = (editor_now_dbg() - t0) * 1e3;
+        ed->remesh_ms = ed->remesh_ms > 0.0 ? ed->remesh_ms * 0.8 + ms * 0.2 : ms;
+    }
+    ed->dirty_last = dirty;
+    uint64_t tris = 0;
+    for (uint32_t i = 0; i < ed->world.chunk_count && i < ed->mesh_cap; ++i)
+        tris += ed->meshes[i].tri_count;
+    ed->tri_count = tris;
+}
+
+/* --- editing --------------------------------------------------------------------- */
+
+/** @brief Apply the current brush at a world point (press or drag step). */
+static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z) {
+    LOOM_ZONE("brush");
+    const SFCoord c = { (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z) };
+    sfield_brush_sphere(&ed->world, c, ed->brush_radius,
+                        ed->brush_material, ed->brush_op);
+    /* keep the SDF slice following the sculpt height for the debug view */
+    auto ext = (Viewport*)ed->viewport->extension;
+    ext->slice_z = z;
+    ed->field->repaint = true;
     LOOM_ZONE_END();
+}
+
+/** @brief Pick the mesh under a screen point (field coords). */
+[[nodiscard]] static bool editor_pick(Editor* restrict ed, int fx, int fy, SwHit* restrict hit) {
+    EditorCam cam;
+    editor_cam_build(&cam, ed->viewport, ed->field->width, ed->field->height);
+    SwRay ray;
+    editor_cam_ray(&cam, (float)fx, (float)fy, &ray);
+    const SNMesh* extras[1];
+    const int32_t extra_ids[1] = { -1 };
+    extras[0] = &ed->ball_draw;
+    editor_meshes_sync(ed);
+    return sw_pick(&ray, ed->meshes, ed->world.chunk_count,
+                   ed->ball_alive ? extras : nullptr,
+                   ed->ball_alive ? extra_ids : nullptr,
+                   ed->ball_alive ? 1u : 0u, hit);
+}
+
+/** @brief LMB press: brush at the picked surface (or the ground plane). */
+static void editor_brush_press(Editor* restrict ed, int x, int y) {
+    SwHit hit;
+    if (editor_pick(ed, x, y, &hit)) {
+        /* nudge the brush centre out of the surface along the normal so ADD
+         * grows outward and SUB carves inward from the visible point */
+        float nl = sqrtf(hit.nx * hit.nx + hit.ny * hit.ny + hit.nz * hit.nz);
+        if (nl < 1e-6f) { hit.nx = 0; hit.ny = 0; hit.nz = 1; nl = 1; }
+        const float push = ed->brush_op == SFIELD_UNION ? 0.25f : -0.25f;
+        editor_apply_brush_at(ed,
+                              hit.px + hit.nx / nl * push,
+                              hit.py + hit.ny / nl * push,
+                              hit.pz + hit.nz / nl * push);
+        field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
+    } else {
+        /* no mesh hit: stamp on the ground plane (old editor UX) */
+        float wx, wy;
+        field_viewport_pick_plane(ed->viewport, x, y, 0, &wx, &wy);
+        editor_apply_brush_at(ed, wx, wy, 0.0f);
+        field_viewport_set_hover(ed->viewport, true, wx, wy, 0.0f);
+    }
+}
+
+/* --- toolbar polling -------------------------------------------------------------- */
+
+/** @brief Debug-view names, indexed by VP_MODE_* (toolbar label + logs). */
+static const char* EDITOR_VIEW_NAMES[VP_MODE_LIMIT] = {
+    "LIT", "WIREFRAME", "NORMALS", "MATERIAL", "SDF", "DIRTY"
+};
+
+/** @brief Set the debug view mode and update the toolbar's view label
+ *         (tb-mode-uid) through the standard set-text binding. */
+static void editor_set_view_mode(Editor* restrict ed, int32_t mode) {
+    auto ext = (Viewport*)ed->viewport->extension;
+    ext->mode = ((mode % VP_MODE_LIMIT) + VP_MODE_LIMIT) % VP_MODE_LIMIT;
+    if (ed->mode_box) field_set_text_data(ed->mode_box, EDITOR_VIEW_NAMES[ext->mode]);
+}
+
+/** @brief Poll the toolbar controls: radio modes, sliders, buttons. */
+static void editor_poll_toolbar(Editor* restrict ed) {
+    if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
+    else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
+    else if (ed->paint_box && ed->paint_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_PAINT;
+    if (ed->brush_slider) {
+        const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
+        if (v > 0.1f) ed->brush_radius = v;
+    }
+    if (ed->mat_slider) {
+        const float v = ed->mat_slider->value[CP_COARSE] + ed->mat_slider->value[CP_FINE];
+        if (v >= 1.0f) ed->brush_material = (uint8_t)(v > 6.0f ? 6.0f : v);
+    }
+    auto ext = (Viewport*)ed->viewport->extension;
+    if (ed->view_btn) {
+        /* the core's momentary toggles on press AND toggles back on release
+         * (field_set_button + field_release_button), so a full click = two
+         * state changes — fire on the RISING EDGE only, once per click */
+        const bool down = ed->view_btn->value[CP_COARSE] > 0.5f;
+        if (down && !ed->view_btn_was) {
+            editor_set_view_mode(ed, ext->mode + 1);
+            fprintf(stderr, "[editor] debug view: %d (%s)\n",
+                    ext->mode, EDITOR_VIEW_NAMES[ext->mode]);
+        }
+        ed->view_btn_was = down;
+    }
+    if (ed->save_btn) {
+        const bool down = ed->save_btn->value[CP_COARSE] > 0.5f;
+        if (down && !ed->save_btn_was) {
+#if defined(_WIN32)
+            _mkdir("loom-save");
+#else
+            mkdir("loom-save", 0755);
+#endif
+            printf("[editor] save: %s\n", sfield_save(&ed->world, "loom-save") ? "ok" : "FAILED");
+        }
+        ed->save_btn_was = down;
+    }
+    if (ed->load_btn) {
+        const bool down = ed->load_btn->value[CP_COARSE] > 0.5f;
+        if (down && !ed->load_btn_was) {
+            if (sfield_load(&ed->world, "loom-save"))
+                printf("[editor] load: ok (%u chunks)\n", ed->world.chunk_count);
+            else
+                printf("[editor] load: FAILED (loom-save/ present?)\n");
+        }
+        ed->load_btn_was = down;
+    }
 }
 
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
@@ -255,12 +543,71 @@ static void editor_apply_paint_at(Editor* restrict ed, VoxelCoord target) {
            field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y) == ed->viewport_node->index;
 }
 
+/* --- physics ball ------------------------------------------------------------------- */
+
+/**
+ * @brief Step the test ball: gravity + field-sampled collision against the
+ *        AUTHORITATIVE volume (never the mesh). Fixed 120 Hz substeps keep
+ *        it deterministic regardless of frame rate. Contact resolution:
+ *        push out along the SDF gradient until sdf(centre) >= r, then kill
+ *        the into-surface velocity component (restitution 0, tangential
+ *        damping 0.99). The ball is a REGULAR mesh sharing the extracted
+ *        surfaces' pipeline (lighting/materials proof).
+ */
+static void editor_ball_step(Editor* restrict ed, double dt) {
+    if (!ed->ball_alive) return;
+    const float sub = 1.0f / 120.0f;
+    int steps = (int)(dt / (double)sub);
+    if (steps > 8) steps = 8;
+    if (steps < 1) steps = 1;
+    for (int s = 0; s < steps; ++s) {
+        ed->ball_vz -= 30.0f * sub;   /* gravity */
+        ed->ball_x += ed->ball_vx * sub;
+        ed->ball_y += ed->ball_vy * sub;
+        ed->ball_z += ed->ball_vz * sub;
+        /* two relaxation passes against the field */
+        for (int it = 0; it < 2; ++it) {
+            const float d = sfield_sample(&ed->world, ed->ball_x, ed->ball_y, ed->ball_z);
+            if (d >= EDITOR_BALL_R) break;
+            float nx, ny, nz;
+            sfield_gradient(&ed->world, ed->ball_x, ed->ball_y, ed->ball_z, &nx, &ny, &nz);
+            const float push = EDITOR_BALL_R - d;
+            ed->ball_x += nx * push;
+            ed->ball_y += ny * push;
+            ed->ball_z += nz * push;
+            const float vn = ed->ball_vx * nx + ed->ball_vy * ny + ed->ball_vz * nz;
+            if (vn < 0.0f) {
+                ed->ball_vx -= vn * nx;
+                ed->ball_vy -= vn * ny;
+                ed->ball_vz -= vn * nz;
+            }
+            ed->ball_vx *= 0.995f;
+            ed->ball_vy *= 0.995f;
+        }
+        /* rest when slow and near the floor */
+        if (ed->ball_z < -4.0f) ed->ball_alive = false;
+    }
+    /* bake the current position into the draw mesh */
+    ed->ball_draw.vert_count = ed->ball_src.vert_count;
+    if (ed->ball_draw.vert_cap < ed->ball_src.vert_count) {
+        ed->ball_draw.vert_cap = ed->ball_src.vert_count;
+        ed->ball_draw.v = realloc(ed->ball_draw.v,
+                                  (size_t)ed->ball_draw.vert_cap * sizeof(SNVertex));
+    }
+    memcpy(ed->ball_draw.v, ed->ball_src.v, (size_t)ed->ball_src.vert_count * sizeof(SNVertex));
+    for (uint32_t i = 0; i < ed->ball_draw.vert_count; ++i) {
+        ed->ball_draw.v[i].px += ed->ball_x;
+        ed->ball_draw.v[i].py += ed->ball_y;
+        ed->ball_draw.v[i].pz += ed->ball_z;
+    }
+    ed->ball_draw.tri_count = ed->ball_src.tri_count;
+    ++ed->ball_draw.revision;
+}
+
 /* --- input --------------------------------------------------------------------- */
 
 /** @brief Map a cursor position from window (logical) coords to field
- *  (framebuffer pixel) coords. The field layers are framebuffer-sized
- *  (SDL_GetWindowSizeInPixels); SDL mouse events are window-relative, so the
- *  ratio scales correctly on HiDPI/scaled displays. */
+ *  (framebuffer pixel) coords. */
 static inline void editor_window_to_field(const Editor* restrict ed, SDL_Window* window,
                                           double x, double y, int* restrict fx, int* restrict fy) {
     int ww = 1, wh = 1;
@@ -276,8 +623,10 @@ static inline double editor_now(void) {
     return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
 }
 
-/** @brief Apply a view-transform drag (rotate / scale / pan) by the cursor
- *         delta since the last event. */
+/** @brief Monotonic time for the headless/bench harness (no SDL needed). */
+static double editor_now_dbg(void);
+
+/** @brief Apply a view-transform drag (rotate / scale / pan). */
 static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
     auto ext = (Viewport*)ed->viewport->extension;
     const int dx = fx - ed->last_fx;
@@ -312,34 +661,43 @@ static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
     ed->field->repaint = true;
 }
 
-/** @brief Cursor logic in field coords (shared by the SDL event handler and
- *         the LOOM_TEST_WIGGLE debug hook). */
+/** @brief Cursor logic in field coords (shared by the SDL handler and the
+ *         LOOM_TEST_WIGGLE debug hook). */
 static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     LOOM_ZONE("cursor_at");
-    Field* f = ed->field;
     ed->input_dirty = true;
-    /* f->drag is only set for MOVEABLE entities; controls (sliders, …) keep
-     * f->pressed set instead — route held-button motion to the drag handler
-     * whenever anything is pressed, so slider drags reach field_set_slider
-     * (drag_entity[ST_SLIDER]); plugin types default to field_drag_none. */
-    if (f->drag || f->pressed)
-        field_hit_test_drag(f, fx, fy);
+    if (ed->field->drag || ed->field->pressed)
+        field_hit_test_drag(ed->field, fx, fy);
     else
-        field_hit_test(f, fx, fy);
+        field_hit_test(ed->field, fx, fy);
     if (editor_over_viewport(ed, fx, fy)) {
         if (ed->drag_mode == DRAG_PAINT) {
-            /* one inverse projection per event — the same target drives both
-             * the edit and the cursor (was: two pick_plane calls per event) */
-            const VoxelCoord target = field_viewport_pick_plane(ed->viewport, fx, fy, ed->paint_z);
-            editor_apply_paint_at(ed, target);                       /* drag-paint */
-            field_viewport_set_hover(ed->viewport, true, target, -1); /* cursor at the target */
+            /* brush stroke: stamp at the picked surface, throttled to one
+             * brush per few pixels of travel so drags sculpt continuously */
+            SwHit hit;
+            if (editor_pick(ed, fx, fy, &hit)) {
+                const SFCoord c = { (int32_t)floorf(hit.px), (int32_t)floorf(hit.py),
+                                    (int32_t)floorf(hit.pz) };
+                const int32_t dist = abs(c.x - ed->paint_cell.x) + abs(c.y - ed->paint_cell.y) +
+                                     abs(c.z - ed->paint_cell.z);
+                if (dist >= (int32_t)(ed->brush_radius * 0.7f)) {
+                    ed->paint_cell = c;
+                    editor_apply_brush_at(ed, hit.px, hit.py, hit.pz);
+                }
+                field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
+            }
         } else if (ed->drag_mode != DRAG_NONE) {
             editor_apply_view_drag(ed, fx, fy);          /* rotate/scale/pan */
-            /* the pick buffer is stale until the redraw this drag triggers,
-             * so don't hover from it — the cursor reappears on the next move */
             field_viewport_hover_clear(ed->viewport);
-        } else
-            field_viewport_hover(ed->viewport, fx, fy);   /* selection cursor */
+        } else {
+            /* plain hover: marker at the picked surface (mesh picking keeps
+             * the cursor exactly on the visible geometry) */
+            SwHit hit;
+            if (editor_pick(ed, fx, fy, &hit))
+                field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
+            else
+                field_viewport_hover_clear(ed->viewport);
+        }
     } else {
         field_viewport_hover_clear(ed->viewport);         /* off the viewport: no cursor */
     }
@@ -350,8 +708,6 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
 
 static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Keymod mods) {
     Field* f = ed->field;
-    const uint32_t sc = field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y);
-    const uint32_t sn = field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y);
     field_hit_test_down(f, x, y, bm);
     if (f->pressed == ed->viewport) {
         ed->last_fx = x;
@@ -364,15 +720,13 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Key
             ed->drag_mode = DRAG_PAINT;
             ed->painting = true;
             ed->paint_button = bm;
-            if (bm == RMB) editor_delete_at(ed, x, y);   /* press edit + lock paint_z */
-            else           editor_add_at(ed, x, y);
-            field_viewport_hover_plane(ed->viewport, x, y, ed->paint_z);  /* cursor at press */
+            /* RMB always carves (quick subtract), LMB uses the toolbar mode */
+            const SFieldOp saved = ed->brush_op;
+            if (bm == RMB) ed->brush_op = SFIELD_SUBTRACT;
+            editor_brush_press(ed, x, y);
+            ed->brush_op = saved;
         }
     }
-    fprintf(stderr, "[input] press bm=%u at %d,%d SC=%u SN=%u pressed_vp=%d mode=%d occupied=%llu field=%ux%u vp=%ux%u\n",
-            bm, x, y, sc, sn, f->pressed == ed->viewport, ed->drag_mode,
-            (unsigned long long)voxel_occupied_count(&ed->world),
-            f->width, f->height, ed->viewport->width, ed->viewport->height);
 }
 
 static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
@@ -393,8 +747,6 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED: {
-            /* Recorded here, applied on the main loop (the only thread touching
-             * the renderer) — same split as the old field_glfw host. */
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(ed->window, &w, &h);
             if (w > 0 && h > 0) { ed->pending_w = (uint32_t)w; ed->pending_h = (uint32_t)h; }
@@ -436,8 +788,7 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
     }
 }
 
-/** @brief Drain pending SDL events; when wait_ms > 0, block up to wait_ms for
- *         the first event first (idle path — wakes on input, resize, quit). */
+/** @brief Drain pending SDL events; when wait_ms > 0, block up to wait_ms. */
 static void editor_pump_events(Editor* restrict ed, int wait_ms) {
     SDL_Event e;
     if (wait_ms > 0) {
@@ -448,9 +799,9 @@ static void editor_pump_events(Editor* restrict ed, int wait_ms) {
         editor_handle_event(ed, &e);
 }
 
-/* --- presentation -------------------------------------------------------------- */
+/* --- presentation ------------------------------------------------------------------ */
 
-/** @brief Upload all field layers to the backend textures (init / after resize). */
+/** @brief Upload all field layers to the backend textures (init / resize). */
 static void editor_upload_all(Editor* restrict ed) {
     renderer_upload_layer(&ed->renderer, R_LAYER_BG, ed->field->layer[BG]->data,
                           ed->field->layer[BG]->width, ed->field->layer[BG]->height);
@@ -462,13 +813,15 @@ static void editor_upload_all(Editor* restrict ed) {
                           ed->field->layer[TL]->width, ed->field->layer[TL]->height);
     renderer_upload_layer(&ed->renderer, R_LAYER_ST, ed->field->layer[ST]->data,
                           ed->field->layer[ST]->width, ed->field->layer[ST]->height);
+    renderer_upload_layer(&ed->renderer, R_LAYER_SN, ed->field->layer[SN]->data,
+                          ed->field->layer[SN]->width, ed->field->layer[SN]->height);
 }
 
 /** @brief Upload only the dirty rect of each layer (per-frame path). */
 static void editor_upload_dirty(Editor* restrict ed) {
     static const int map[][2] = {
         { R_LAYER_BG, BG }, { R_LAYER_NG, NG }, { R_LAYER_FG, FG },
-        { R_LAYER_TL, TL }, { R_LAYER_ST, ST },
+        { R_LAYER_TL, TL }, { R_LAYER_ST, ST }, { R_LAYER_SN, SN },
     };
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
         Frame* fr = ed->field->layer[map[i][1]];
@@ -481,9 +834,8 @@ static void editor_upload_dirty(Editor* restrict ed) {
     }
 }
 
-/** @brief Apply a pending window resize: resize the field (layers + anchored
- *         nodes + stencils), fix up the viewport entity, resize the renderer,
- *         re-upload all layers. */
+/** @brief Apply a pending window resize: resize the field, fix up the
+ *         viewport entity, resize the renderer + mesh GPU, re-upload. */
 static void editor_apply_pending_resize(Editor* restrict ed) {
     if (!ed->pending_w) return;
     const uint32_t w = ed->pending_w, h = ed->pending_h;
@@ -491,8 +843,6 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
 
     field_resize_field(ed->field, w, h);
 
-    /* The viewport node is anchored (ALL) so field_resize_field re-anchored it;
-     * now resize the viewport entity itself and re-stamp the stencils. */
     Node* vn = ed->viewport_node;
     Entity* frame = &vn->at[0];
     ed->viewport->bounds.l = frame->bounds.l;
@@ -500,9 +850,7 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
     field_viewport_set_size(ed->viewport, vn->width, vn->height);
     const ltrb32u local = { 0, 0, vn->width - 1, vn->height - 1 };
     field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
-    /* Restamp SC for every visible node, not just the viewport: the viewport
-     * node is fullscreen, so copying its buffer alone would clobber the stencil
-     * entries of nodes drawn on top of it (e.g. the toolbar checkbox). */
+    /* Restamp SC for every visible node (the viewport node is fullscreen). */
     for (uint32_t n = 1; n < ed->field->nodes; ++n) {
         Node* nd = &ed->field->node[n];
         if (!nd->visible) continue;
@@ -515,10 +863,13 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
 
     if (renderer_resize(&ed->renderer, RENDERER_WINDOW_SDL3(ed->window), w, h))
         editor_upload_all(ed);
+#if defined(LOOM_RENDERER_VULKAN)
+    mesh_gpu_resize(&ed->mesh_gpu, &ed->renderer, w, h);
+#endif
     ed->field->repaint = true;
 }
 
-/* --- interactive host loop ------------------------------------------------------ */
+/* --- interactive host loop ----------------------------------------------------------- */
 
 static int editor_write_ppm(const Frame* restrict f, const char* path);
 
@@ -533,9 +884,6 @@ static int editor_run(uint32_t w, uint32_t h) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
 #endif
-    /* Same presentation shape as the old GLFW host: resizable, floating
-     * (always-on-top), undecorated. The Vulkan backend needs SDL_WINDOW_VULKAN
-     * so SDL_Vulkan_CreateSurface can make a surface for it. */
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS | SDL_WINDOW_ALWAYS_ON_TOP;
 #if defined(LOOM_RENDERER_OPENGL)
     flags |= SDL_WINDOW_OPENGL;
@@ -545,9 +893,13 @@ static int editor_run(uint32_t w, uint32_t h) {
 
     Editor ed;
     memset(&ed, 0, sizeof(ed));
-    voxel_world_init(&ed.world);
+    ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
+    ed.light.ambient = 0.30f;
+    ed.light.intensity = 1.0f;
+    editor_materials_default(ed.materials);
+    memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
 
-    ed.window = SDL_CreateWindow("loom — voxel editor", (int)w, (int)h, flags);
+    ed.window = SDL_CreateWindow("loom — mesh slice", (int)w, (int)h, flags);
     if (!ed.window) {
         fprintf(stderr, "[editor] SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -563,13 +915,8 @@ static int editor_run(uint32_t w, uint32_t h) {
     }
     SDL_GL_SetSwapInterval(1);
 #endif
-    /* Pump once before sizing so the initial pixel-size event (the compositor
-     * may constrain the window) is never missed. */
-    editor_pump_events(&ed, 0);
+    editor_pump_events(&ed, 0);   /* catch the initial pixel-size event */
 
-    /* Size the field and renderer to the ACTUAL framebuffer (pixel size), not
-     * the requested window size — on Wayland/X11 the two can differ
-     * (compositor constrain, content scale). */
     {
         int fw = 0, fh = 0;
         SDL_GetWindowSizeInPixels(ed.window, &fw, &fh);
@@ -577,6 +924,9 @@ static int editor_run(uint32_t w, uint32_t h) {
     }
 
     editor_build_ui(&ed, w, h);
+    editor_world_init(&ed);
+    printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d)\n",
+           ed.world.chunk_count, ed.world.chunk, ed.world.bmin.x, ed.world.bmax.x);
 
     if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
         fprintf(stderr, "[editor] failed to initialize %s backend\n", EDITOR_RENDERER_NAME);
@@ -584,166 +934,116 @@ static int editor_run(uint32_t w, uint32_t h) {
         SDL_Quit();
         return 1;
     }
-    printf("[editor] renderer: %s (%ux%u) — LMB add voxel, RMB delete, Esc quit\n",
+    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB carve, Esc quit\n",
            EDITOR_RENDERER_NAME, w, h);
     editor_upload_all(&ed);
 
-    /* FPS counter state: presented frames over a rolling 0.5 s window. */
+#if defined(LOOM_RENDERER_VULKAN)
+    /* The GPU mesh path: shadow + offscreen MSAA pass + in-pass overlay.
+     * If it cannot come up (device/pipeline limits), wire the software
+     * raster hook so the editor still renders meshes instead of nothing.
+     * LOOM_MESH_SW=1 forces the software path (diagnostics: separates
+     * extraction problems from GPU-path problems). */
+    const bool force_sw = getenv("LOOM_MESH_SW") != nullptr;
+    if (force_sw)
+        fprintf(stderr, "[editor] LOOM_MESH_SW set — forcing the software mesh path\n");
+    else if (!mesh_gpu_init(&ed.mesh_gpu, &ed.renderer, w, h))
+        fprintf(stderr, "[editor] mesh GPU path unavailable — falling back to software\n");
+    if (force_sw || !ed.mesh_gpu.ok) {
+        g_sw_ed = &ed;
+        field_viewport_mesh_sw = editor_sw_overlay;
+    }
+#else
+    /* software path: the viewport plugin calls the raster hook per NG rebuild */
+    g_sw_ed = &ed;
+    field_viewport_mesh_sw = editor_sw_overlay;
+#endif
+
+    /* FPS + stats state. */
     double fps_t0 = editor_now();
     int    fps_frames = 0;
 
-    /* Frame pacing: the Vulkan backend prefers MAILBOX (never blocks), so cap
-     * the active loop at the monitor refresh rate (fallback 60 Hz) — otherwise
-     * continuous editing spins at 100% CPU. Idle frames are throttled separately
-     * below via SDL_WaitEventTimeout. */
+    /* Frame pacing (same reasoning as the old editor). */
     int refresh = 60;
     {
         SDL_DisplayID disp = SDL_GetDisplayForWindow(ed.window);
         const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(disp);
-        if (dm && dm->refresh_rate > 0.0f) refresh = (int)(dm->refresh_rate + 0.5f);
+        if (dm && dm->refresh_rate > 0.0f) refresh = (int)dm->refresh_rate + 0.5f;
     }
     const double frame_interval = 1.0 / (double)refresh;
     double next_frame = editor_now() + frame_interval;
-    fprintf(stderr, "[render] frame pacing: %d Hz (interval %.2f ms)\n", refresh, frame_interval * 1000.0);
 
     while (!ed.quit) {
         LOOM_FRAME_MARK();
         const double iter_t0 = editor_now();
-        /* Idle throttle: the Vulkan backend prefers MAILBOX present mode
-         * (field/backend/vulkan_backend.h), so vkAcquireNextImageKHR never
-         * blocks and an unconditional present loop spins at 100% CPU even when
-         * nothing changes. When there is no work (no input, no repaint request,
-         * no pending resize) block on events instead of presenting. */
         const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0;
         if (had_work) {
-            /* pace active frames to the refresh rate; events are still
-             * processed while waiting, so input latency stays <= 1 frame */
             const double wait = next_frame - editor_now();
-            if (wait > 0.0) editor_pump_events(&ed, (int)(wait * 1000.0) + 1); else editor_pump_events(&ed, 0);
+            if (wait > 0.0) editor_pump_events(&ed, (int)(wait * 1000.0) + 1);
+            else editor_pump_events(&ed, 0);
         } else {
             editor_pump_events(&ed, 100);
         }
         editor_apply_pending_resize(&ed);
+        editor_poll_toolbar(&ed);
+        editor_remesh_dirty(&ed);
+        editor_ball_step(&ed, frame_interval);
         field_new_frame(ed.field);
 
-        /* Debug hook: LOOM_TEST_CLICK=x,y,LMB|RMB — inject one click after
-         * iteration 2 (runs even when idle so tests stay deterministic). */
+        /* Debug hooks (window-size independent). */
         static int frame_no = 0;
         ++frame_no;
+
+        /* LOOM_TEST_EDIT=x,y — one brush stamp at a screen point, frame 2. */
         if (frame_no == 2) {
-            const char* click = getenv("LOOM_TEST_CLICK");
-            if (click) {
+            const char* ev = getenv("LOOM_TEST_EDIT");
+            if (ev) {
                 int cx = 0, cy = 0;
-                char btn[8] = {0};
-                if (sscanf(click, "%d,%d,%7s", &cx, &cy, btn) == 3) {
-                    const uint32_t bm = strcmp(btn, "RMB") == 0 ? RMB : LMB;
-                    editor_press(&ed, cx, cy, bm, 0);
-                    editor_release(&ed, cx, cy, bm);
-                    ed.field->repaint = true;   /* repaint so the next frame shows the edit */
-                    printf("[editor] injected click %d,%d %s (occupied=%llu)\n", cx, cy, btn,
-                           (unsigned long long)voxel_occupied_count(&ed.world));
-                }
+                if (sscanf(ev, "%d,%d", &cx, &cy) == 2)
+                    editor_brush_press(&ed, cx, cy);
             }
         }
-
-        /* Debug hook: LOOM_TEST_BLOB=WxHxD — paint a WxHxD voxel box at (8,8,0). */
+        /* LOOM_TEST_VIEW=mode — force a debug view, frame 2. */
         if (frame_no == 2) {
-            const char* blob = getenv("LOOM_TEST_BLOB");
-            if (blob) {
-                int bw = 0, bh = 0, bd = 0;
-                if (sscanf(blob, "%d,%d,%d", &bw, &bh, &bd) == 3) {
-                    for (int z = 0; z < bd; ++z)
-                        for (int y = 0; y < bh; ++y)
-                            for (int x = 0; x < bw; ++x)
-                                voxel_set(&ed.world, 8 + x, 8 + y, z, 1);
-                    ed.field->repaint = true;
-                    printf("[editor] injected blob %dx%dx%d (occupied=%llu)\n", bw, bh, bd,
-                           (unsigned long long)voxel_occupied_count(&ed.world));
-                }
-            }
+            const char* v = getenv("LOOM_TEST_VIEW2");
+            if (v) editor_set_view_mode(&ed, (int32_t)atoi(v));
         }
-
-        /* Debug hook: LOOM_TEST_VIEW=rot,zoom,panx,pany — set the viewport view
-         * transform after iteration 2 (smoke-test rotate/scale/pan rendering). */
-        if (frame_no == 2) {
-            const char* v = getenv("LOOM_TEST_VIEW");
-            if (v) {
-                float rot = 0, zoom = 1, px = 0, py = 0;
-                if (sscanf(v, "%f,%f,%f,%f", &rot, &zoom, &px, &py) == 4) {
-                    auto ext = (Viewport*)ed.viewport->extension;
-                    ext->rot = rot;
-                    ext->zoom = zoom;
-                    ext->pan_x = px;
-                    ext->pan_y = py;
-                    ed.viewport->repaint = true;
-                    ed.field->repaint = true;
-                    printf("[editor] injected view rot=%f zoom=%f pan=%f,%f\n", rot, zoom, px, py);
-                }
-            }
-        }
-
-        /* Debug hook: LOOM_TEST_WIGGLE=1 — simulate continuous drag-painting:
-         * press LMB at frame 3, move the cursor in a small circle every frame
-         * until frame 300, then release. Exercises the full
-         * edit → repaint → upload → present path under load. */
-        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_WIGGLE")) {
-            const int cx = (int)ed.field->width / 2 + (int)(20.0 * cos(frame_no * 0.3));
-            const int cy = (int)ed.field->height / 2 + (int)(15.0 * sin(frame_no * 0.3));
-            if (frame_no == 3) editor_press(&ed, cx, cy, LMB, 0);
-            else                editor_cursor_at(&ed, cx, cy);
-            if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
-            /* synthetic input bypasses SDL — wake the idle wait so the test
-             * behaves like real mouse movement */
-            SDL_Event ue = { .type = SDL_EVENT_USER };
-            SDL_PushEvent(&ue);
-        }
-
-        /* Debug hook: LOOM_TEST_ROTATE=1 — simulate an ALT+LMB rotate drag:
-         * press at frame 3, wiggle the cursor horizontally frames 4..299
-         * (each move changes ext->rot), release at 299. Exercises the pure
-         * view-change path (full redraw + fullscreen upload per frame). */
-        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_ROTATE")) {
-            const int cx = (int)ed.field->width / 2;
-            const int cy = (int)ed.field->height / 2;
-            if (frame_no == 3) editor_press(&ed, cx, cy, LMB, SDL_KMOD_ALT);
-            else if (ed.drag_mode == DRAG_ROTATE)
-                editor_cursor_at(&ed, cx + (frame_no % 37), cy);
-            if (frame_no == 299) editor_release(&ed, cx, cy, LMB);
-            SDL_Event ue = { .type = SDL_EVENT_USER };
-            SDL_PushEvent(&ue);
-        }
-
-        /* Debug hook: LOOM_TEST_HOVER=1 — plain cursor movement over the
-         * viewport (no button): hover-only repaints frames 3..300. */
-        if (frame_no >= 3 && frame_no < 300 && getenv("LOOM_TEST_HOVER")) {
-            const int cx = (int)ed.field->width / 2 + (int)(60.0 * cos(frame_no * 0.21));
-            const int cy = (int)ed.field->height / 2 + (int)(40.0 * sin(frame_no * 0.21));
-            editor_cursor_at(&ed, cx, cy);
-            SDL_Event ue = { .type = SDL_EVENT_USER };
-            SDL_PushEvent(&ue);
-        }
-
-        /* Debug hook: LOOM_TEST_QUIT_AT=<frame> — clean quit (full shutdown
-         * path: renderer destroy, SDL_Quit) at that frame. */
+        /* LOOM_TEST_QUIT_AT=<frame> — clean shutdown at that frame. */
         {
             const char* qa = getenv("LOOM_TEST_QUIT_AT");
             if (qa && frame_no == atoi(qa)) ed.quit = true;
         }
+        /* One-shot pipeline probe: SN stencil + extraction state, so a
+         * blank viewport can be attributed without a debugger. */
+        if (frame_no == 2) {
+            const uint32_t px = ((uint32_t)ed.viewport->bounds.l +
+                                 (uint32_t)ed.viewport->bounds.r) / 2;
+            const uint32_t py = ((uint32_t)ed.viewport->bounds.t +
+                                 (uint32_t)ed.viewport->bounds.b) / 2;
+#if defined(LOOM_RENDERER_VULKAN)
+            const int gpu_ok = (int)ed.mesh_gpu.ok;
+#else
+            const int gpu_ok = 0;   /* software path build */
+#endif
+            printf("[mesh] probe: SN@vp-center=%u node=%u tris=%llu chunks=%u "
+                   "dirty=%u gpu=%d\n",
+                   field_frame_get(ed.field->layer[SN], px, py),
+                   (uint32_t)(ed.viewport_node - ed.field->node),
+                   (unsigned long long)ed.tri_count, ed.world.chunk_count,
+                   ed.dirty_last, gpu_ok);
+        }
 
-        /* Idle: no input and nothing to repaint — skip draw/upload/present. */
         const bool active = ed.input_dirty || ed.field->repaint;
         ed.input_dirty = false;
         if (!active) {
-            /* keep the FPS window honest across idle gaps */
             fps_frames = 0;
             fps_t0 = editor_now();
             continue;
         }
 
-        /* CPU-side redraw only when something changed. */
         const bool scene = ed.field->repaint;
-        double t_draw = 0, t_up = 0, t_present = 0;
         const bool prof = getenv("LOOM_PROFILE") != nullptr;
+        double t_draw = 0;
         if (scene) {
             const double t0 = editor_now();
             LOOM_ZONE("field_draw_scene");
@@ -753,40 +1053,55 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
 
         uint32_t image_index;
-        double t_begin = 0;
         {
-            const double t0 = prof ? editor_now() : 0.0;
             LOOM_ZONE("renderer_begin_frame");
             const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
             LOOM_ZONE_END();
-            if (prof) t_begin = editor_now() - t0;
             if (!ok) {
-                /* Swapchain out of date (window resized underneath us):
-                 * resync field+renderer to the real framebuffer size. */
-                int fw = 0, fh = 0;
-                SDL_GetWindowSizeInPixels(ed.window, &fw, &fh);
-                if (fw > 0 && fh > 0) { ed.pending_w = (uint32_t)fw; ed.pending_h = (uint32_t)fh; }
-                fprintf(stderr, "[render] begin_frame out-of-date, resync to %dx%d\n", fw, fh);
+                int fw2 = 0, fh2 = 0;
+                SDL_GetWindowSizeInPixels(ed.window, &fw2, &fh2);
+                if (fw2 > 0 && fh2 > 0) { ed.pending_w = (uint32_t)fw2; ed.pending_h = (uint32_t)fh2; }
                 editor_apply_pending_resize(&ed);
                 continue;
             }
         }
-        /* Dirty-rect uploads record into the per-frame command buffer, which
-         * begin_frame has just reset+begun — so they MUST come after
-         * begin_frame and before the render pass (copies are illegal inside
-         * it). Same order as the field_glfw host. */
         if (scene) {
-            const double t0 = editor_now();
             LOOM_ZONE("editor_upload_dirty");
             editor_upload_dirty(&ed);
-            t_up = editor_now() - t0;
             LOOM_ZONE_END();
         }
+#if defined(LOOM_RENDERER_VULKAN)
+        /* Mesh GPU frame: upload changed chunk buffers, shadow pass,
+         * offscreen MSAA mesh pass (records into the current command
+         * buffer, outside the backend's render pass). */
+        if (ed.mesh_gpu.ok) {
+            LOOM_ZONE("mesh_gpu_frame");
+            auto ext = (Viewport*)ed.viewport->extension;
+            EditorCam cam;
+            editor_cam_build(&cam, ed.viewport, ed.field->width, ed.field->height);
+            const SNMesh* extras[1];
+            const int32_t extra_ids[1] = { -1 };
+            extras[0] = &ed.ball_draw;
+            ed.uploads_last = mesh_gpu_frame(&ed.mesh_gpu, &ed.renderer, &cam, &ed.light,
+                                             ed.materials, ed.meshes, ed.world.chunk_count,
+                                             ed.ball_alive ? extras : nullptr, extra_ids,
+                                             ed.ball_alive ? 1u : 0u,
+                                             ext->mode, &ed.world, &ed.viewport->bounds,
+                                             (uint32_t)(ed.viewport_node - ed.field->node));
+            LOOM_ZONE_END();
+        }
+#endif
         {
             LOOM_ZONE("render_pass");
             renderer_begin_render(&ed.renderer, image_index);
             renderer_draw_layer(&ed.renderer, R_LAYER_BG);
             renderer_draw_layer(&ed.renderer, R_LAYER_NG);
+#if defined(LOOM_RENDERER_VULKAN)
+            /* Mesh overlay between NG and FG (hover highlight stays on top). */
+            if (ed.mesh_gpu.ok)
+                mesh_gpu_draw(&ed.mesh_gpu, &ed.renderer,
+                              (uint32_t)(ed.viewport_node - ed.field->node));
+#endif
             renderer_draw_layer(&ed.renderer, R_LAYER_FG);
             renderer_draw_layer(&ed.renderer, R_LAYER_TL);
             if (ed.field->staging)
@@ -795,25 +1110,19 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
         {
             LOOM_ZONE("present");
-            const double t0 = editor_now();
             renderer_end_frame(&ed.renderer, image_index);
-            t_present = editor_now() - t0;
             LOOM_ZONE_END();
         }
         next_frame = editor_now() + frame_interval;
         if (prof) {
             static int prof_n = 0;
             if (++prof_n % 30 == 1)
-                fprintf(stderr, "[prof] iter %.1f ms  begin %.1f ms  draw %.1f ms  upload %.1f ms  present %.1f ms  scene=%d\n",
-                        (editor_now() - iter_t0) * 1e3, t_begin * 1e3, t_draw * 1e3, t_up * 1e3, t_present * 1e3, (int)scene);
+                fprintf(stderr, "[prof] draw %.1f ms  remesh %.2f ms  dirty %u  tris %llu\n",
+                        t_draw * 1e3, ed.remesh_ms, ed.dirty_last,
+                        (unsigned long long)ed.tri_count);
         }
 
-        static int presented = 0;
-        ++presented;
-        if (presented % 60 == 1)
-            fprintf(stderr, "[render] presented #%d at %ux%u\n", presented, ed.renderer.width, ed.renderer.height);
-
-        /* FPS: presented frames over the elapsed window -> toolbar textbox. */
+        /* FPS + stats lines. */
         ++fps_frames;
         {
             const double now = editor_now();
@@ -821,16 +1130,25 @@ static int editor_run(uint32_t w, uint32_t h) {
                 char buf[TEXTBOX_SIZE];
                 const double fps = (double)fps_frames / (now - fps_t0);
                 snprintf(buf, sizeof buf, "FPS %.0f", fps);
-                fprintf(stderr, "[fps] %.0f\n", fps);
                 field_set_text_data(ed.fps_box, buf);
-                ed.field->repaint = true;   /* redraw the label next frame */
+                const double vol_mb = (double)ed.world.chunk_count *
+                                     ((double)SFIELD_CHUNK_VOL * 6.0) / (1024.0 * 1024.0);
+                const double mesh_mb = 0.0;   /* filled by the GPU path below */
+                snprintf(buf, sizeof buf,
+                         "REMESH %.2fms  DIRTY %u  TRIS %llu  UPLOADS %u  VOL %.1fMB  MESH %.1fMB  BALL z=%.1f",
+                         ed.remesh_ms, ed.dirty_last, (unsigned long long)ed.tri_count,
+                         ed.uploads_last, vol_mb, mesh_mb, ed.ball_z);
+                field_set_text_data(ed.stats_box, buf);
+                fprintf(stderr, "[stats] %s\n", buf);
+                ed.field->repaint = true;
                 fps_frames = 0;
                 fps_t0 = now;
             }
         }
 
-        /* Debug hook: LOOM_DUMP_FRAME=<path> — dump composited layers every
-         * presented frame (smoke tests). */
+        /* LOOM_DUMP_FRAME=path — composited layers to PPM (GUI layers only;
+         * the GPU mesh pass lives on the swapchain, so windowed dumps show
+         * the software overlay — use --headless for the mesh capture). */
         {
             const char* p = getenv("LOOM_DUMP_FRAME");
             if (p) {
@@ -845,23 +1163,29 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
     }
 
+#if defined(LOOM_RENDERER_VULKAN)
+    mesh_gpu_destroy(&ed.mesh_gpu, &ed.renderer);
+#endif
     renderer_destroy(&ed.renderer);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
-    voxel_world_free(&ed.world);
+    for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
+    free(ed.meshes);
+    free(ed.ball_src.v);
+    free(ed.ball_draw.v);
+    snets_ctx_free(&ed.snctx);
+    sfield_free(&ed.world);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
     return 0;
 }
 
-/* --- benchmark harness (loom --bench) -------------------------------------------
- * Headless load test for the frame pipeline: seeds a voxel blob, then times
- * field_draw_scene per scenario (rotate drag / hover / paint drag), plus the
- * NG/FG dirty-rect areas the host would upload per frame. The windowed path
- * can't run everywhere, so this exercises the same CPU code (viewport draw)
- * without a GPU.
+/* --- benchmark harness (loom --bench) --------------------------------------------
+ * Headless timings for the mesh slice: cold full-scene extraction, a single
+ * dirty-chunk remesh (the per-frame cost of one brush stamp), continuous
+ * sculpting (stamp + remesh every frame), and the software raster fallback.
  *
- *   loom --bench                          LOOM_WIN=WxH, LOOM_BENCH_BLOB=WxHxD
+ *   loom --bench        LOOM_WIN=WxH, LOOM_BENCH_SEED=N
  */
 #if defined(_WIN32)
     #include <windows.h>
@@ -869,7 +1193,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     #include <time.h>
 #endif
 
-static double bench_now(void) {
+static double editor_now_dbg(void) {
 #if defined(_WIN32)
     LARGE_INTEGER f, c;
     QueryPerformanceFrequency(&f);
@@ -882,120 +1206,83 @@ static double bench_now(void) {
 #endif
 }
 
-/** @brief One measured frame: force a scene repaint, time field_draw_scene,
- *         then "upload" = read the NG/FG dirty rects and reset all layers
- *         (what editor_upload_dirty does per frame). */
-static double bench_frame(Editor* restrict ed, uint64_t* ng_area, uint64_t* fg_area) {
-    Frame* ng = ed->field->layer[NG];
-    Frame* fg = ed->field->layer[FG];
-    ed->viewport->repaint = true;
-    ed->field->repaint = true;
-    const double t0 = bench_now();
-    field_draw_scene(ed->field);
-    const double dt = bench_now() - t0;
-    *ng_area = ng->is_dirty
-             ? (uint64_t)(ng->dirty.r - ng->dirty.l + 1) * (uint64_t)(ng->dirty.b - ng->dirty.t + 1) : 0;
-    *fg_area = fg->is_dirty
-             ? (uint64_t)(fg->dirty.r - fg->dirty.l + 1) * (uint64_t)(fg->dirty.b - fg->dirty.t + 1) : 0;
-    for (uint32_t i = 0; i < CC; ++i)
-        if (ed->field->layer[i]) field_frame_dirty_reset(ed->field->layer[i]);
-    return dt;
-}
-
-/** @brief Run the rotate/hover/paint scenarios once, printing per-frame draw
- *         time and average dirty-rect (upload) areas. */
-static void bench_scenarios(Editor* restrict ed, int N, int bw, int bh, int bd) {
-    Entity* vp = ed->viewport;
-    auto ext = (Viewport*)vp->extension;
-    uint64_t nga, fga;
-
-    /* R — rotate/pan drag: the view transform changes every frame. */
-    {
-        double ms = 0;
-        uint64_t a = 0;
-        for (int i = 0; i < N; ++i) {
-            ext->rot += 0.07f;
-            ext->pan_x += 0.4f;
-            ms += bench_frame(ed, &nga, &fga);
-            a += nga;
-        }
-        printf("[bench] rotate-drag : %8.3f ms/frame   NG upload avg %9llu px\n",
-               ms / N * 1e3, (unsigned long long)(a / (uint64_t)N));
-    }
-    /* H — plain hover: cursor circles over the blob, view fixed. */
-    {
-        float cx, cy;
-        field_viewport_project(vp, 4.0f + bw * 0.5f, 4.0f + bh * 0.5f, bd * 0.5f, &cx, &cy);
-        double ms = 0;
-        uint64_t a = 0, fa = 0;
-        for (int i = 0; i < N; ++i) {
-            const float t = (float)i / (float)N * 6.2831853f;
-            const int x = (int)(cx + 140.0f * cosf(t));
-            const int y = (int)(cy + 90.0f * sinf(t));
-            field_viewport_hover(vp, x, y);
-            ms += bench_frame(ed, &nga, &fga);
-            a += nga;
-            fa += fga;
-        }
-        printf("[bench] hover       : %8.3f ms/frame   NG upload avg %9llu px   FG upload avg %9llu px\n",
-               ms / N * 1e3, (unsigned long long)(a / (uint64_t)N), (unsigned long long)(fa / (uint64_t)N));
-    }
-    /* P — paint drag: one voxel_set (edit) + full redraw per frame. */
-    {
-        ed->drag_mode = DRAG_PAINT;
-        ed->paint_button = LMB;
-        ed->paint_z = bd + 2;
-        float cx, cy;
-        field_viewport_project(vp, 4.0f + bw * 0.5f, 4.0f + bh * 0.5f, (float)ed->paint_z, &cx, &cy);
-        double ms = 0;
-        uint64_t a = 0;
-        for (int i = 0; i < N; ++i) {
-            const float t = (float)i / (float)N * 6.2831853f;
-            const int x = (int)(cx + 140.0f * cosf(t));
-            const int y = (int)(cy + 90.0f * sinf(t));
-            const VoxelCoord tc = field_viewport_pick_plane(vp, x, y, ed->paint_z);
-            editor_add_cell(ed, tc);
-            ms += bench_frame(ed, &nga, &fga);
-            a += nga;
-        }
-        ed->drag_mode = DRAG_NONE;
-        printf("[bench] paint-drag  : %8.3f ms/frame   NG upload avg %9llu px   (occupied=%llu)\n",
-               ms / N * 1e3, (unsigned long long)(a / (uint64_t)N),
-               (unsigned long long)voxel_occupied_count(&ed->world));
-    }
-}
-
 static int editor_bench(uint32_t w, uint32_t h) {
     Editor ed;
     memset(&ed, 0, sizeof(ed));
-    voxel_world_init(&ed.world);
+    editor_materials_default(ed.materials);
+    memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
+    ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
+    ed.light.ambient = 0.30f;
+    ed.light.intensity = 1.0f;
     editor_build_ui(&ed, w, h);
+    editor_world_init(&ed);
+    editor_meshes_sync(&ed);
+    const int N = 30;
 
-    int bw = 20, bh = 20, bd = 10;
-    const char* blob = getenv("LOOM_BENCH_BLOB");
-    if (blob) sscanf(blob, "%d,%d,%d", &bw, &bh, &bd);
-    for (int z = 0; z < bd; ++z)
-        for (int y = 0; y < bh; ++y)
-            for (int x = 0; x < bw; ++x)
-                voxel_set(&ed.world, 4 + x, 4 + y, z, 1);
+    /* cold: full-scene extraction */
+    {
+        double ms = 0;
+        const double t0 = editor_now_dbg();
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        ms = (editor_now_dbg() - t0) * 1e3;
+        printf("[bench] cold extract : %8.2f ms  (%u chunks, %llu tris)\n",
+               ms, ed.world.chunk_count, (unsigned long long)ed.tri_count);
+    }
+    /* dirty: one brush stamp -> remesh (the interactive editing cost) */
+    {
+        double ms = 0;
+        uint32_t dirty = 0;
+        for (int i = 0; i < N; ++i) {
+            sfield_brush_sphere(&ed.world, (SFCoord){ 3 * i, 0, 14 }, 2.5f, 1, SFIELD_SUBTRACT);
+            const double t0 = editor_now_dbg();
+            editor_remesh_dirty(&ed);
+            ms += (editor_now_dbg() - t0) * 1e3;
+            dirty += ed.dirty_last;
+        }
+        printf("[bench] dirty remesh : %8.2f ms/frame avg over %d  (dirty avg %.1f chunks)\n",
+               ms / N, N, (double)dirty / N);
+    }
+    /* software raster fallback (the headless/OpenGL render path) */
+    {
+        EditorCam cam;
+        editor_cam_build(&cam, ed.viewport, w, h);
+        float* zbuf = malloc((size_t)w * h * sizeof(float));
+        Frame* ng = ed.field->layer[NG];
+        const double t0 = editor_now_dbg();
+        meshsw_raster(&cam, &ed.light, editor_sw_palette,
+                      ed.meshes, ed.world.chunk_count, nullptr, 0, ng, nullptr, zbuf);
+        const double ms = (editor_now_dbg() - t0) * 1e3;
+        printf("[bench] software raster: %8.2f ms  (%ux%u, %llu tris)\n",
+               ms, w, h, (unsigned long long)ed.tri_count);
+        free(zbuf);
+    }
+    /* save/load round trip */
+    {
+#if defined(_WIN32)
+        _mkdir("loom-save");
+#else
+        mkdir("loom-save", 0755);
+#endif
+        const double t0 = editor_now_dbg();
+        const bool ok = sfield_save(&ed.world, "loom-save");
+        printf("[bench] plane save   : %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
+               ok ? "ok" : "FAILED");
+    }
 
-    const int N = 60;
-    uint64_t nga, fga;
-    printf("[bench] %ux%u  blob %dx%dx%d at (4,4,0)  occupied=%llu  iters=%d\n",
-           w, h, bw, bh, bd, (unsigned long long)voxel_occupied_count(&ed.world), N);
-
-    bench_frame(&ed, &nga, &fga);   /* warmup: build pick buffer */
-
-    bench_scenarios(&ed, N, bw, bh, bd);
-
+    for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
+    free(ed.meshes);
+    free(ed.ball_src.v);
+    free(ed.ball_draw.v);
+    snets_ctx_free(&ed.snctx);
+    sfield_free(&ed.world);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
-    voxel_world_free(&ed.world);
     printf("[bench] done\n");
     return 0;
 }
 
-/* --- headless self-test ---------------------------------------------------------- */
+/* --- headless self-test --------------------------------------------------------------- */
 
 static int g_fail_count = 0;
 #define CHECK(cond, ...) do { \
@@ -1021,218 +1308,234 @@ static int editor_write_ppm(const Frame* restrict f, const char* path) {
     return 0;
 }
 
+/** @brief The software overlay the viewport hook calls in headless/OpenGL.
+ *         (defined near the top of this file: editor_sw_overlay) */
+
 /**
- * @brief Headless mode: no window/GPU. Builds the field UI, exercises the
- *        voxel world and the pick/add/delete path, renders one frame in
- *        software (field_composite) and writes it to editor_headless.ppm.
+ * @brief Build a unit icosahedron sphere mesh (20 faces, non-indexed soup)
+ *        scaled to @p radius, material 6 (chrome mint). This is the REGULAR
+ *        test mesh: it shares the extracted surfaces' pipeline, lighting and
+ *        material table (the "same code path" proof), and doubles as the
+ *        physics ball.
+ */
+static void editor_make_icosphere(SNMesh* restrict m, float radius) {
+    memset(m, 0, sizeof(*m));
+    static const float t = 1.618033988749895f;
+    static const float verts[12][3] = {
+        { -1,  t,  0 }, {  1,  t,  0 }, { -1, -t,  0 }, {  1, -t,  0 },
+        {  0, -1,  t }, {  0,  1,  t }, {  0, -1, -t }, {  0,  1, -t },
+        {  t,  0, -1 }, {  t,  0,  1 }, { -t,  0, -1 }, { -t,  0,  1 },
+    };
+    static const int faces[20][3] = {
+        { 0, 11,  5 }, { 0,  5,  1 }, { 0,  1,  7 }, { 0,  7, 10 }, { 0, 10, 11 },
+        { 1,  5,  9 }, { 5, 11,  4 }, {11, 10,  2 }, {10,  7,  6 }, { 7,  1,  8 },
+        { 3,  9,  4 }, { 3,  4,  2 }, { 3,  2,  6 }, { 3,  6,  8 }, { 3,  8,  9 },
+        { 4,  9,  5 }, { 2,  4, 11 }, { 6,  2, 10 }, { 8,  6,  7 }, { 9,  8,  1 },
+    };
+    m->vert_cap = 60;
+    m->v = malloc((size_t)m->vert_cap * sizeof(SNVertex));
+    for (int f = 0; f < 20; ++f) {
+        float p[3][3], n[3][3];
+        for (int k = 0; k < 3; ++k) {
+            const float* src = verts[faces[f][k]];
+            const float l = sqrtf(src[0] * src[0] + src[1] * src[1] + src[2] * src[2]);
+            n[k][0] = src[0] / l; n[k][1] = src[1] / l; n[k][2] = src[2] / l;
+            p[k][0] = n[k][0] * radius; p[k][1] = n[k][1] * radius; p[k][2] = n[k][2] * radius;
+        }
+        for (int k = 0; k < 3; ++k) {
+            SNVertex* v = &m->v[m->vert_count++];
+            v->px = p[k][0]; v->py = p[k][1]; v->pz = p[k][2];
+            v->nx = n[k][0]; v->ny = n[k][1]; v->nz = n[k][2];
+            v->mat = 6;
+        }
+    }
+    m->tri_count = 20;
+    ++m->revision;
+}
+
+/**
+ * @brief Headless mode: no window/GPU. Builds the UI through the s7 layout,
+ *        seeds the demo scene, extracts it, runs the host-integration checks
+ *        (brush via screen pick, radio modes, save/load, the physics ball),
+ *        renders the meshes with the SOFTWARE rasteriser through the same
+ *        viewport hook the OpenGL backend uses, and writes the composited
+ *        frame to editor_headless.ppm. Data-level volume/extraction tests
+ *        live in tests/test_mesh.c (the loom-tests target).
  * @return 0 when all checks pass, 1 otherwise.
  */
 static int editor_headless(uint32_t w, uint32_t h) {
     int rc = 0;
-    printf("[headless] voxel world tests\n");
-    {
-        VoxelWorld t;
-        voxel_world_init(&t);
-        CHECK(voxel_floor_div(-1, 16) == -1, "floor_div(-1,16) == -1");
-        CHECK(voxel_floor_div(-16, 16) == -1 && voxel_floor_div(-17, 16) == -2, "floor_div negatives");
-        CHECK(voxel_local_coord(-1, 0, 0).x == 15, "local_coord(-1) wraps to 15");
-        CHECK(voxel_chunk_coord(-1, 0, 0).x == -1, "chunk_coord(-1) == -1");
-        voxel_set(&t, -1, -1, -1, 3);
-        CHECK(voxel_get(&t, -1, -1, -1) == 3, "set/get across negative boundary");
-        CHECK(voxel_get(&t, -17, -1, -1) == 0, "neighbour cell empty");
-        voxel_set(&t, 16, 0, 0, 1);
-        CHECK(voxel_get(&t, 16, 0, 0) == 1 && t.chunk_count == 2, "second chunk allocated (chunk_count=2)");
-        CHECK(t.chunks[voxel_find_chunk(&t, voxel_chunk_coord(16, 0, 0))].dirty, "edited chunk dirty");
-        voxel_set(&t, -1, -1, -1, 0);
-        CHECK(!voxel_occupied(&t, -1, -1, -1) && voxel_occupied_count(&t) == 1, "delete + occupied_count");
-        voxel_world_free(&t);
-    }
-
-    printf("[headless] build UI, edit, render one frame (%ux%u)\n", w, h);
     Editor ed;
     memset(&ed, 0, sizeof(ed));
-    voxel_world_init(&ed.world);
+    editor_materials_default(ed.materials);
+    memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
+    ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
+    ed.light.ambient = 0.30f;
+    ed.light.intensity = 1.0f;
+
+    printf("[headless] build UI (%ux%u)\n", w, h);
     editor_build_ui(&ed, w, h);
+    editor_world_init(&ed);
+    g_sw_ed = &ed;
+    field_viewport_mesh_sw = editor_sw_overlay;   /* the software mesh path */
+    editor_meshes_sync(&ed);
+    CHECK(ed.viewport && ed.add_box && ed.stats_box, "init.scm published all handles");
 
-    /* Seed a small stepped pyramid (like Larvae's make_voxel_pyramid). */
-    for (int32_t z = 0; z < 5; ++z) {
-        const int32_t half = 4 - z;
-        for (int32_t y = -half; y <= half; ++y)
-            for (int32_t x = -half; x <= half; ++x)
-                voxel_set(&ed.world, x, y, z, 1);
-    }
-    CHECK(voxel_occupied_count(&ed.world) == 165, "pyramid has 165 voxels (9^2+7^2+5^2+3^2+1^2, got %llu)",
-          (unsigned long long)voxel_occupied_count(&ed.world));
+    /* tuning table actually drove the host values */
+    CHECK(fabsf(ed.materials[1].r - 0.88f) < 0.01f && ed.light.ambient > 0.2f,
+          "tuning.scm drove materials + light (mat1 r=%.2f amb=%.2f)",
+          ed.materials[1].r, ed.light.ambient);
 
-    /* Render the scene into the layers (this also fills the pick buffer).
-     * The interactive loop redraws every repaint; here we redraw explicitly
-     * between edits so picks always see the current frame. */
-    #define REDRAW() do { ed.field->repaint = true; field_draw_scene(ed.field); } while (0)
-    REDRAW();
+    /* full extract once */
+    for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+    editor_remesh_dirty(&ed);
+    CHECK(ed.tri_count > 2000, "demo scene extracted (%llu tris over %u chunks)",
+          (unsigned long long)ed.tri_count, ed.world.chunk_count);
+    CHECK(ed.dirty_last == ed.world.chunk_count, "remesh consumed the whole dirty set (%u/%u)",
+          ed.dirty_last, ed.world.chunk_count);
 
-    /* Pick the centre of the top face of the pyramid apex (0,0,4). */
-    Entity* vp = ed.viewport;
-    float sx, sy;
-    field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
-    VoxelCoord cell;
-    int face = -1;
-    const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
-    CHECK(hit && cell.x == 0 && cell.y == 0 && cell.z == 4 && face == VP_FACE_TOP,
-          "pick apex top face -> cell (0,0,4) face TOP (got %d,%d,%d face %d)",
-          cell.x, cell.y, cell.z, face);
-
-    /* RMB path: delete the picked voxel. */
-    ed.paint_button = RMB;
-    editor_delete_at(&ed, (int)sx, (int)sy);
-    CHECK(!voxel_occupied(&ed.world, 0, 0, 4), "RMB delete removes apex");
-
-    /* LMB path: add on the picked face -> cell above the remaining top (0,0,3)+Z = (0,0,4). */
-    REDRAW();
-    field_viewport_project(vp, 0.5f, 0.5f, 4.0f, &sx, &sy);
-    ed.paint_button = LMB;
-    editor_add_at(&ed, (int)sx, (int)sy);
-    CHECK(voxel_occupied(&ed.world, 0, 0, 4), "LMB add on top face restores (0,0,4)");
-
-    /* LMB on empty space: ground-plane add at a far corner of the grid. */
-    const int32_t gx = 20, gy = 20;
-    field_viewport_project(vp, (float)gx + 0.5f, (float)gy + 0.5f, 0.0f, &sx, &sy);
-    editor_add_at(&ed, (int)sx, (int)sy);
-    CHECK(voxel_occupied(&ed.world, gx, gy, 0), "LMB on empty ground adds (%d,%d,0)", gx, gy);
-
-    /* RMB on the freshly added voxel deletes it. */
-    REDRAW();
-    editor_delete_at(&ed, (int)sx, (int)sy);
-    CHECK(voxel_occupied(&ed.world, gx, gy, 0) == false, "RMB deletes the ground voxel");
-
-    /* Drag-paint z-lock: press LMB on the apex top face — adds (0,0,5) and
-     * locks the drag to z=5. Dragging over empty ground far away must paint
-     * on the z=5 plane, never drop to the z=0 ground plane. The screen point
-     * of ground cell (15,15) lies over world (20.5,20.5) at z=5 (the iso
-     * projection shifts x+y with z), so the drag must add (20,20,5). */
-    REDRAW();
-    field_viewport_project(vp, 0.5f, 0.5f, 5.0f, &sx, &sy);
-    editor_press(&ed, (int)sx, (int)sy, LMB, 0);
-    CHECK(ed.drag_mode == DRAG_PAINT && ed.paint_z == 5 && voxel_occupied(&ed.world, 0, 0, 5),
-          "press LMB on apex top: mode=PAINT paint_z=5, added (0,0,5) (mode=%d paint_z=%d)",
-          ed.drag_mode, (int)ed.paint_z);
-    float dx, dy;
-    field_viewport_project(vp, 15.5f, 15.5f, 0.0f, &dx, &dy);
-    editor_cursor_at(&ed, (int)dx, (int)dy);
-    CHECK(voxel_occupied(&ed.world, 20, 20, 5) && !voxel_occupied(&ed.world, 20, 20, 0) &&
-          !voxel_occupied(&ed.world, 15, 15, 5),
-          "drag keeps the press z: added (20,20,5); (20,20,0) and (15,15,5) untouched");
+    /* brush through the screen-pick path: click the hill top (project a
+     * world point on the hill to the screen, stamp SUB there) */
     {
-        auto hext = (Viewport*)vp->extension;
-        CHECK(hext->hover_valid && hext->hover_face == -1 &&
-              hext->hover.x == 20 && hext->hover.y == 20 && hext->hover.z == 5,
-              "drag cursor shows the locked-plane target (20,20,5) (got %d,%d,%d face %d)",
-              hext->hover.x, hext->hover.y, hext->hover.z, hext->hover_face);
-    }
-    editor_release(&ed, (int)dx, (int)dy, LMB);
-    CHECK(ed.drag_mode == DRAG_NONE && !ed.painting, "release ends the paint drag");
-    voxel_set(&ed.world, 0, 0, 5, 0);
-    voxel_set(&ed.world, 20, 20, 5, 0);
-
-    /* Selection cursor: hovering a voxel sets the hover cell AND the
-     * field-level repaint (so the highlight redraws on the next frame);
-     * hovering empty ground or hover_clear hides it. */
-    REDRAW();
-    field_viewport_project(vp, 0.5f, 0.5f, 4.5f, &sx, &sy);   /* apex (0,0,4) top face */
-    ed.field->repaint = false;
-    field_viewport_hover(vp, (int)sx, (int)sy);
-    auto vpext = (Viewport*)vp->extension;
-    CHECK(vpext->hover_valid && vpext->hover.x == 0 && vpext->hover.y == 0 && vpext->hover.z == 4 &&
-          ed.field->repaint,
-          "hover on apex: cursor at (0,0,4), field->repaint set (highlight redraws at once)");
-    field_viewport_project(vp, 15.5f, 15.5f, 0.0f, &dx, &dy); /* empty ground */
-    field_viewport_hover(vp, (int)dx, (int)dy);
-    CHECK(vpext->hover_valid && vpext->hover_face == -1 &&
-          vpext->hover.x == 15 && vpext->hover.y == 15 && vpext->hover.z == 0 && ed.field->repaint,
-          "hover on empty ground shows the grid cursor at (15,15,0) (got %d,%d,%d face %d)",
-          vpext->hover.x, vpext->hover.y, vpext->hover.z, vpext->hover_face);
-    field_viewport_hover_clear(vp);
-    CHECK(!vpext->hover_valid, "hover_clear hides the cursor");
-
-    /* leave the viewport flagged for repaint, as the earlier hover_clear did,
-     * so the following direct field_draw_scene tests (rot=pi pick) redraw it */
-    vp->repaint = true;
-    #undef REDRAW
-
-    /* View transform round-trip: rotate + zoom + pan, project a known ground
-     * cell, invert via pick_ground — must land back on the same cell. */
-    {
-        auto ext = (Viewport*)vp->extension;
-        ext->rot = 0.7f;
-        ext->zoom = 1.5f;
-        ext->pan_x = 30.0f;
-        ext->pan_y = -20.0f;
         float sx, sy;
-        field_viewport_project(vp, 5.5f, -2.5f, 0.0f, &sx, &sy);   /* centre of cell (5,-3,0) */
-        VoxelCoord g = field_viewport_pick_ground(vp, (int)sx, (int)sy);
-        CHECK(g.x == 5 && g.y == -3 && g.z == 0,
-              "view transform round-trip: project(5.5,-2.5,0) -> pick_ground = (%d,%d,%d), want (5,-3,0)",
-              g.x, g.y, g.z);
-        ext->rot = 0.0f;
-        ext->zoom = 1.0f;
-        ext->pan_x = 0.0f;
-        ext->pan_y = 0.0f;
+        field_viewport_project(ed.viewport, 0.5f, 0.5f, 15.5f, &sx, &sy);
+        const uint64_t before = ed.tri_count;
+        ed.brush_op = SFIELD_SUBTRACT;
+        ed.brush_radius = 3.0f;
+        editor_brush_press(&ed, (int)sx, (int)sy);
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count != before, "brush via screen pick changed the mesh (%llu -> %llu)",
+              (unsigned long long)before, (unsigned long long)ed.tri_count);
+        CHECK(sfield_sample(&ed.world, 0.5f, 0.5f, 15.5f) > 0.0f,
+              "carve actually removed the hill-top cells at the pick point");
     }
 
-    /* Rotated view: at rot=pi the -X/-Y sides face the camera and must be
-     * rendered (not hollow) and pickable. Use an isolated voxel so nothing
-     * occludes the face. */
+    /* radio modes: SUB checkbox on -> op switches */
     {
-        voxel_set(&ed.world, 10, 10, 0, 1);
-        auto ext = (Viewport*)vp->extension;
-        ext->rot = 3.14159265358979f;
+        ed.add_box->value[CP_COARSE] = 0.0f;
+        ed.sub_box->value[CP_COARSE] = 1.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.brush_op == SFIELD_SUBTRACT, "toolbar radio switches the brush op");
+        ed.add_box->value[CP_COARSE] = 1.0f;
+        ed.sub_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
+    }
+
+    /* VIEW button: one cycle per click (press fires, release must NOT —
+     * the core's momentary toggles on press AND back on release) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ed.view_btn->value[CP_COARSE] = 1.0f;    /* press */
+        editor_poll_toolbar(&ed);
+        CHECK(ext->mode == VP_MODE_WIREFRAME, "VIEW press cycles the mode (%d)", ext->mode);
+        auto mext = (Textbox*)ed.mode_box->extension;
+        CHECK(strcmp(mext->text, EDITOR_VIEW_NAMES[ext->mode]) == 0,
+              "view label follows the mode (%s)", mext->text);
+        ed.view_btn->value[CP_COARSE] = 0.0f;    /* release (core toggled back) */
+        editor_poll_toolbar(&ed);
+        CHECK(ext->mode == VP_MODE_WIREFRAME,
+              "VIEW release does not cycle again (%d)", ext->mode);
+        editor_set_view_mode(&ed, VP_MODE_LIT);  /* restore for the capture */
+        ed.view_btn_was = false;
+    }
+
+    /* physics ball: drop it on the carved hill, step deterministically */
+    {
+        ed.ball_x = 0.0f; ed.ball_y = 0.0f; ed.ball_z = 26.0f;
+        ed.ball_vx = 0.0f; ed.ball_vy = 0.0f; ed.ball_vz = 0.0f;
+        for (int i = 0; i < 600; ++i) editor_ball_step(&ed, 1.0 / 60.0);
+        const float d = sfield_sample(&ed.world, ed.ball_x, ed.ball_y, ed.ball_z);
+        const float speed = sqrtf(ed.ball_vx * ed.ball_vx + ed.ball_vy * ed.ball_vy +
+                                  ed.ball_vz * ed.ball_vz);
+        CHECK(ed.ball_alive && d > EDITOR_BALL_R - 0.6f && speed < 2.0f,
+              "ball rests on the field surface (sdf=%.2f want>=%.2f, speed=%.2f)",
+              d, EDITOR_BALL_R - 0.6f, speed);
+    }
+
+    /* save/load through the host path (round-trip + remesh after load) */
+    {
+#if defined(_WIN32)
+        _mkdir("loom-save");
+#else
+        mkdir("loom-save", 0755);
+#endif
+        CHECK(sfield_save(&ed.world, "loom-save"), "host save wrote loom-save/*.plane");
+        SField check;
+        sfield_init(&check, 32, ed.world.bmin, ed.world.bmax);
+        CHECK(sfield_load(&check, "loom-save"), "host load read it back");
+        bool same = true;
+        for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z && same; ++z)
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && same; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && same; ++x)
+                    if (sfield_get_sdf(&ed.world, x, y, z) != sfield_get_sdf(&check, x, y, z) ||
+                        sfield_get_mat(&ed.world, x, y, z) != sfield_get_mat(&check, x, y, z))
+                        same = false;
+        CHECK(same, "save/load round-trip is cell-exact");
+        sfield_free(&check);
+    }
+
+    /* SDF slice debug mode draws into NG (viewport plugin) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->mode = VP_MODE_SDF;
+        ext->slice_z = 8.0f;
         ed.field->repaint = true;
         field_draw_scene(ed.field);
+        uint64_t warm = 0;
+        Frame* ng = ed.field->layer[NG];
+        for (uint32_t i = 0; i < ng->width * ng->height; ++i)
+            if ((ng->data[i] >> 24 & 0xFF) > 100 && (ng->data[i] >> 16 & 0xFF) < 120) ++warm;
+        CHECK(warm > 500, "SDF-slice overlay rendered (%llu warm px)",
+              (unsigned long long)warm);
+        ext->mode = VP_MODE_LIT;
+        ed.field->repaint = true;
+    }
+
+    /* the visual capture: full scene through the software path -> PPM */
+    {
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame out;
+        field_frame_init(&out, w, h);
+        field_composite(ed.field, &out, 0, 0);
+        /* the meshes must actually be on screen: count non-background pixels */
+        uint64_t mesh_px = 0, panel_px = 0;
+        for (uint32_t i = 0; i < w * h; ++i) {
+            const uint32_t px = out.data[i];
+            if (px != VP_BACKGROUND && px != VP_GRID) ++mesh_px;
+            if (px == SECONDBACKGROUND) ++panel_px;
+        }
+        CHECK(mesh_px > 20000, "mesh pixels rendered in software (%llu px)", (unsigned long long)mesh_px);
+        CHECK(panel_px > 1000, "toolbar panel rendered (%llu px)", (unsigned long long)panel_px);
+        const int wr = editor_write_ppm(&out, "editor_headless.ppm");
+        CHECK(wr == 0, "wrote editor_headless.ppm");
+        field_frame_flush(&out);
+    }
+
+    /* view transform round-trip (project a ground cell, invert it back) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->rot = 0.7f; ext->zoom = 1.5f; ext->pan_x = 30.0f; ext->pan_y = -20.0f;
         float sx, sy;
-        field_viewport_project(vp, 10.0f, 10.5f, 0.5f, &sx, &sy);   /* centre of -X face of (10,10,0) */
-        VoxelCoord cell;
-        int face = -1;
-        const bool hit = field_viewport_pick(vp, (int)sx, (int)sy, &cell, &face);
-        CHECK(hit && cell.x == 10 && cell.y == 10 && cell.z == 0 && face == VP_FACE_NX,
-              "rot=pi: -X face of (10,10,0) pickable (hit=%d cell=%d,%d,%d face=%d)",
-              (int)hit, cell.x, cell.y, cell.z, face);
-        ext->rot = 0.0f;
-        voxel_set(&ed.world, 10, 10, 0, 0);
+        field_viewport_project(ed.viewport, 5.5f, -2.5f, 0.0f, &sx, &sy);
+        float wx, wy;
+        field_viewport_pick_plane(ed.viewport, (int)sx, (int)sy, 0, &wx, &wy);
+        CHECK(fabsf(wx - 5.5f) < 1.0f && fabsf(wy + 2.5f) < 1.0f,
+              "view transform round-trip: (%.1f,%.1f) -> (%.1f,%.1f)", 5.5f, -2.5f, wx, wy);
+        ext->rot = 0; ext->zoom = 1; ext->pan_x = 0; ext->pan_y = 0;
     }
 
-    /* Re-render and composite everything to a frame; write PPM. */
-    ed.field->repaint = true;
-    field_draw_scene(ed.field);
-
-    /* Regression: an unrelated global repaint (the interactive loop's FPS text
-     * tick sets only field->repaint) must NOT erase the viewport — the node
-     * frame repaints grey, the viewport entity must redraw on top in the same
-     * pass. Pre-fix this pass left the NG layer grey. */
-    ed.field->repaint = true;
-    field_draw_scene(ed.field);
-
-    Frame out;
-    field_frame_init(&out, w, h);
-    field_composite(ed.field, &out, 0, 0);
-
-    uint64_t pink = 0, panel = 0, grid = 0;
-    for (uint32_t i = 0; i < w * h; ++i) {
-        const uint32_t px = out.data[i];
-        if (px == 0xE08BD0FF || px == field_viewport_shade(0xE08BD0FF, 0.78f) ||
-            px == field_viewport_shade(0xE08BD0FF, 0.58f)) ++pink;
-        if (px == SECONDBACKGROUND) ++panel;
-        if (px == VP_GRID) ++grid;
-    }
-    CHECK(pink > 500, "voxel pixels rendered (%llu pink-ish px)", (unsigned long long)pink);
-    CHECK(panel > 1000, "toolbar panel rendered (%llu px)", (unsigned long long)panel);
-    CHECK(grid > 100, "ground grid rendered (%llu px)", (unsigned long long)grid);
-
-    const int wr = editor_write_ppm(&out, "editor_headless.ppm");
-    CHECK(wr == 0, "wrote editor_headless.ppm");
-    field_frame_flush(&out);
-
+    for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
+    free(ed.meshes);
+    free(ed.ball_src.v);
+    free(ed.ball_draw.v);
+    free(g_sw_zbuf);
+    g_sw_zbuf = nullptr;
+    snets_ctx_free(&ed.snctx);
+    sfield_free(&ed.world);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
-    voxel_world_free(&ed.world);
 
     printf("[headless] %s (%d failures)\n", g_fail_count ? "FAILED" : "ALL PASS", g_fail_count);
     if (g_fail_count) rc = 1;

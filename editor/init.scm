@@ -2,13 +2,13 @@
  | editor/init.scm — default editor layout (entry point).
  |
  | The host (editor/editor.h) evaluates, in order: common.scm (helpers),
- | one .scm per node type (viewport.scm, toolbar.scm, …), then this file.
- | Each node type is instantiated with (load-module "<prefix>") and placed
- | with (place-node …) — one pair of calls per node, like old loom's
- | patches/init.scm.
+ | tuning.scm (engine tuning table), one .scm per node type (viewport.scm,
+ | toolbar.scm, …), then this file. Each node type is instantiated with
+ | (load-module "<prefix>") and placed with (place-node …) — one pair of
+ | calls per node, like old loom's patches/init.scm.
  |
  | The C host reads back the published variables editor-viewport-node,
- | editor-viewport-uid and editor-fps-uid to grab its node/entity handles.
+ | editor-viewport-uid and the control uids below to grab its handles.
  | See docs/gui.md.
  |#
 
@@ -21,3 +21,13 @@
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
 (define editor-fps-uid      tb-fps-uid)
+(define editor-add-uid      tb-add-uid)
+(define editor-sub-uid      tb-sub-uid)
+(define editor-paint-uid    tb-paint-uid)
+(define editor-brush-uid     tb-brush-uid)
+(define editor-mat-uid       tb-mat-uid)
+(define editor-view-uid      tb-view-uid)
+(define editor-mode-uid      tb-mode-uid)
+(define editor-save-uid      tb-save-uid)
+(define editor-load-uid      tb-load-uid)
+(define editor-stats-uid     tb-stats-uid)

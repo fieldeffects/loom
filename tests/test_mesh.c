@@ -1,0 +1,445 @@
+/**
+ * @file tests/test_mesh.c
+ * @brief Data-level tests for the mesh slice: sparse SDF volume (editor/sfield.h),
+ *        Naive Surface Nets extraction (editor/snets.h), chunk-border
+ *        watertightness, determinism, and PLANE save/load round-trips.
+ *
+ * Deliberately a SMALL translation unit (it does not include editor/editor.h)
+ * so it compiles in seconds — the fast iteration loop for the core. The
+ * visual/software-raster checks live in `loom --headless` instead.
+ *
+ * Every check prints "ok:" / "FAIL:"; the process exit code is the failure count
+ * (capped at 100). Run via the `loom-tests` CMake target.
+ */
+#include "editor/sfield.h"
+#include "editor/snets.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+    #include <direct.h>   /* _mkdir */
+#else
+    #include <sys/stat.h> /* mkdir */
+#endif
+
+static int g_fail = 0;
+#define CHECK(cond, ...) do { \
+    if (cond) { printf("  ok: " __VA_ARGS__); printf("\n"); } \
+    else { ++g_fail; printf("  FAIL: " __VA_ARGS__); printf("\n"); } \
+} while (0)
+
+/* --- helpers ------------------------------------------------------------------ */
+
+/** @brief One mesh per chunk, parallel to f->chunks (indices are stable). */
+typedef struct {
+    SNMesh*   m;
+    uint32_t  cap;
+    SNetsCtx  ctx;
+} MeshStore;
+
+static void mstore_init(MeshStore* s, uint32_t n) {
+    memset(s, 0, sizeof(*s));
+    if (!snets_ctx_init(&s->ctx, n)) { fprintf(stderr, "ctx init failed\n"); exit(2); }
+}
+
+static void mstore_free(MeshStore* s) {
+    for (uint32_t i = 0; i < s->cap; ++i) free(s->m[i].v);
+    free(s->m);
+    snets_ctx_free(&s->ctx);
+}
+
+/** @brief Extract every dirty chunk once (the host's per-frame remesh). */
+static void remesh_dirty(SField* f, MeshStore* s) {
+    if (s->cap < f->chunk_count) {
+        s->m = realloc(s->m, f->chunk_count * sizeof(SNMesh));
+        memset(s->m + s->cap, 0, (f->chunk_count - s->cap) * sizeof(SNMesh));
+        s->cap = f->chunk_count;
+    }
+    for (uint32_t i = 0; i < f->chunk_count; ++i)
+        if (f->chunks[i].dirty)
+            snets_extract(f, i, &s->ctx, &s->m[i]);
+}
+
+/** @brief Extract everything (fresh scene). */
+static void remesh_all(SField* f, MeshStore* s) {
+    for (uint32_t i = 0; i < f->chunk_count; ++i) f->chunks[i].dirty = true;
+    remesh_dirty(f, s);
+}
+
+static uint64_t total_tris(const SField* f, const MeshStore* s) {
+    uint64_t t = 0;
+    for (uint32_t i = 0; i < f->chunk_count && i < s->cap; ++i) t += s->m[i].tri_count;
+    return t;
+}
+
+/* quantized position key for edge/vertex matching across chunk duplicates */
+static int64_t qkey(float v) {
+    return (int64_t)lroundf(v * 8192.0f);   /* 1/8192 cell units */
+}
+
+/* --- tests -------------------------------------------------------------------- */
+
+static void test_volume_basic(void) {
+    printf("[volume] basic storage, lazy alloc, signs, materials\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    CHECK(f.chunk_count == 0, "no chunks before edits");
+    sfield_brush_sphere(&f, (SFCoord){ 3, 3, 10 }, 4.0f, 2, SFIELD_UNION);
+    CHECK(f.chunk_count >= 1, "brush allocated chunks (%u)", f.chunk_count);
+    CHECK(sfield_get_sdf(&f, 3, 3, 10) < 0.0f, "centre is solid (%f)", sfield_get_sdf(&f, 3, 3, 10));
+    CHECK(sfield_get_sdf(&f, 30, 30, 30) == SFIELD_SDF_FAR, "untouched cell reads +FAR");
+    CHECK(sfield_get_mat(&f, 3, 3, 10) == 2, "claimed cells carry the brush material");
+    CHECK(sfield_get_sdf(&f, -12, -12, 10) == SFIELD_SDF_FAR, "negative coords untouched");
+    /* negative-coordinate edit */
+    sfield_brush_sphere(&f, (SFCoord){ -3, -3, 10 }, 2.0f, 1, SFIELD_UNION);
+    CHECK(sfield_get_sdf(&f, -3, -3, 10) < 0.0f, "negative-coordinate edit is solid");
+    CHECK(sfield_find_chunk(&f, (SFCoord){ -1, -1, 0 }) >= 0, "negative chunk allocated");
+    sfield_free(&f);
+}
+
+static void test_sdf_analytic(void) {
+    printf("[volume] SDF matches the analytic sphere near the surface\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    const SFCoord c = { 10, 10, 10 };
+    const float r = 4.0f;
+    sfield_brush_sphere(&f, c, r, 1, SFIELD_UNION);
+    /* analytic |cell centre - brush centre| - r vs stored samples along axes
+     * (the brush centre is at the integer coordinate c, cell samples at +0.5) */
+    float max_err = 0.0f;
+    for (int i = -8; i <= 8; ++i) {
+        const int32_t xs[3] = { c.x + i, c.x, c.x };
+        const int32_t ys[3] = { c.y, c.y + i, c.y };
+        const int32_t zs[3] = { c.z, c.z, c.z + i };
+        for (int a = 0; a < 3; ++a) {
+            const float dx = (float)xs[a] + 0.5f - (float)c.x;
+            const float dy = (float)ys[a] + 0.5f - (float)c.y;
+            const float dz = (float)zs[a] + 0.5f - (float)c.z;
+            const float exact = sqrtf(dx * dx + dy * dy + dz * dz) - r;
+            const float s = sfield_get_sdf(&f, xs[a], ys[a], zs[a]);
+            if (fabsf(exact) < 2.0f) {   /* near-surface exactness is the contract */
+                const float err = fabsf(s - exact);
+                if (err > max_err) {
+                    max_err = err;
+                    if (err > 1.0f)
+                        printf("    dbg: cell (%d,%d,%d) stored=%.3f exact=%.3f\n",
+                               xs[a], ys[a], zs[a], s, exact);
+                }
+            }
+            CHECK((s < 0.0f) == (exact < 0.0f), "sign matches analytic at offset %d axis %d", i, a);
+        }
+    }
+    CHECK(max_err < 0.6f, "near-surface |sdf - analytic| < 0.6 (got %.3f)", max_err);
+    /* gradient points outward at a surface point */
+    float nx, ny, nz;
+    sfield_gradient(&f, (float)c.x + 0.5f + r, (float)c.y + 0.5f, (float)c.z + 0.5f, &nx, &ny, &nz);
+    CHECK(nx > 0.9f && fabsf(ny) < 0.2f && fabsf(nz) < 0.2f, "gradient is radial (+x at +x point: %.2f %.2f %.2f)", nx, ny, nz);
+    /* subtract carves; composition keeps signs exact */
+    sfield_brush_sphere(&f, (SFCoord){ c.x + 3, c.y, c.z }, 2.5f, 0, SFIELD_SUBTRACT);
+    CHECK(sfield_get_sdf(&f, c.x + 3, c.y, c.z) > 0.0f, "carved cell is now empty");
+    CHECK(sfield_get_sdf(&f, c.x - 3, c.y, c.z) < 0.0f, "uncarved side stays solid");
+    sfield_free(&f);
+}
+
+static void test_single_chunk_extraction(void) {
+    printf("[snets] single-chunk sphere: smooth, outward-oriented, materials\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    const SFCoord c = { 10, 10, 10 };
+    const float r = 5.0f;
+    sfield_brush_sphere(&f, c, r, 2, SFIELD_UNION);
+    MeshStore s;
+    mstore_init(&s, f.chunk);
+    remesh_all(&f, &s);
+    const uint64_t tris = total_tris(&f, &s);
+    CHECK(tris > 200, "sphere mesh has triangles (%llu)", (unsigned long long)tris);
+    CHECK(tris < 20000, "and not a degenerate explosion (%llu)", (unsigned long long)tris);
+
+    /* gather the sphere chunk's mesh */
+    const int32_t ci = sfield_find_chunk(&f, (SFCoord){ 0, 0, 0 });
+    CHECK(ci >= 0, "sphere chunk found");
+    const SNMesh* m = &s.m[ci];
+    CHECK(m->vert_count == m->tri_count * 3, "non-indexed soup: verts == 3*tris");
+    bool in_bounds = true, outward = true, mats_ok = true, smooth = true;
+    uint32_t coarse = 0;
+    for (uint32_t i = 0; i < m->vert_count; i += 3) {
+        for (int k = 0; k < 3; ++k) {
+            const SNVertex* v = &m->v[i + k];
+            const float dx = v->px - ((float)c.x + 0.5f);
+            const float dy = v->py - ((float)c.y + 0.5f);
+            const float dz = v->pz - ((float)c.z + 0.5f);
+            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d > r + 1.5f || d < r - 1.5f) in_bounds = false;
+            /* vertex normal vs radial direction (cells are coarse; most
+             * vertices should agree, allow a small minority of outliers) */
+            if (v->nx * dx + v->ny * dy + v->nz * dz < 0.0f) ++coarse;
+            if (v->mat != 2) mats_ok = false;
+        }
+        /* face normal from winding vs centroid direction */
+        const SNVertex* a = &m->v[i];
+        const SNVertex* b = &m->v[i + 1];
+        const SNVertex* cc = &m->v[i + 2];
+        const float ux = b->px - a->px, uy = b->py - a->py, uz = b->pz - a->pz;
+        const float wx = cc->px - a->px, wy = cc->py - a->py, wz = cc->pz - a->pz;
+        const float fx = uy * wz - uz * wy, fy = uz * wx - ux * wz, fz = ux * wy - uy * wx;
+        const float mx = (a->px + b->px + cc->px) / 3.0f - ((float)c.x + 0.5f);
+        const float my = (a->py + b->py + cc->py) / 3.0f - ((float)c.y + 0.5f);
+        const float mz = (a->pz + b->pz + cc->pz) / 3.0f - ((float)c.z + 0.5f);
+        if (fx * mx + fy * my + fz * mz <= 0.0f) outward = false;
+    }
+    CHECK(in_bounds, "all vertices within +-1.5 cells of the analytic radius");
+    CHECK(outward, "winding: every triangle faces away from the centre");
+    CHECK(mats_ok, "all vertices carry the sphere material (2)");
+    CHECK(coarse * 10 < m->vert_count, "gradient normals point outward (outliers %u/%u)", coarse, m->vert_count);
+
+    /* smooth-silhouette metric: raster the mesh's x-y projection at 8x cell
+     * resolution (filled triangles, edge-function test), then measure the
+     * silhouette boundary length against the ideal circle. Stair-stepped
+     * cubes inflate it toward 4/pi ~ 1.27; the smooth extraction must stay
+     * well below. */
+    {
+        enum { R = 64, G = 2 * R };
+        static bool cov[G][G];
+        memset(cov, 0, sizeof cov);
+        const float cx8 = ((float)c.x + 0.5f) * 8.0f, cy8 = ((float)c.y + 0.5f) * 8.0f;
+        for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
+            const float x0 = m->v[i].px * 8.0f - cx8, y0 = m->v[i].py * 8.0f - cy8;
+            const float x1 = m->v[i + 1].px * 8.0f - cx8, y1 = m->v[i + 1].py * 8.0f - cy8;
+            const float x2 = m->v[i + 2].px * 8.0f - cx8, y2 = m->v[i + 2].py * 8.0f - cy8;
+            int minx = (int)floorf(fminf(x0, fminf(x1, x2))) - 1;
+            int maxx = (int)ceilf(fmaxf(x0, fmaxf(x1, x2))) + 1;
+            int miny = (int)floorf(fminf(y0, fminf(y1, y2))) - 1;
+            int maxy = (int)ceilf(fmaxf(y0, fmaxf(y1, y2))) + 1;
+            if (minx < -R) minx = -R;
+            if (miny < -R) miny = -R;
+            if (maxx > R - 1) maxx = R - 1;
+            if (maxy > R - 1) maxy = R - 1;
+            for (int py = miny; py <= maxy; ++py)
+                for (int px = minx; px <= maxx; ++px) {
+                    const float fx = (float)px + 0.5f, fy = (float)py + 0.5f;
+                    /* edge functions; consistent winding -> same sign inside */
+                    const float e0 = (x1 - x0) * (fy - y0) - (y1 - y0) * (fx - x0);
+                    const float e1 = (x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1);
+                    const float e2 = (x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2);
+                    if ((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0))
+                        cov[py + R][px + R] = true;
+                }
+        }
+        /* count covered pixels ~ area; boundary pixels ~ perimeter */
+        uint32_t area = 0, per = 0;
+        for (int y = 0; y < 2 * R; ++y)
+            for (int x = 0; x < 2 * R; ++x) {
+                if (!cov[y][x]) continue;
+                ++area;
+                if (!cov[y][x + 1 < 2 * R ? x + 1 : x] || !cov[y][x ? x - 1 : x] ||
+                    !cov[y + 1 < 2 * R ? y + 1 : y][x] || !cov[y ? y - 1 : y][x]) ++per;
+            }
+        const float rr = sqrtf((float)area / 3.14159265f);
+        const float ideal = 2.0f * 3.14159265f * rr;
+        const float ratio = ideal > 0 ? (float)per / ideal : 99.0f;
+        CHECK(area > 1000, "silhouette coverage visible (%u px at 8x)", area);
+        CHECK(ratio > 0.75f && ratio < 1.06f,
+              "smooth silhouette: perimeter/ideal = %.3f (cube stairs would be ~1.27)", ratio);
+        smooth = ratio < 1.06f;
+    }
+    CHECK(smooth, "perimeter metric recorded");
+    mstore_free(&s);
+    sfield_free(&f);
+}
+
+/* watertight cross-chunk test: hash every triangle edge by quantised
+ * positions; a closed surface has exactly 2 triangles per edge everywhere.
+ * Cracks -> an edge with 1; duplicates -> an edge with > 2. */
+#define EDGE_HASH_BITS 20
+#define EDGE_HASH_SIZE (1u << EDGE_HASH_BITS)
+
+static uint64_t edge_hash(int64_t x0, int64_t y0, int64_t z0, int64_t x1, int64_t y1, int64_t z1) {
+    /* order-independent */
+    if (x0 > x1 || (x0 == x1 && (y0 > y1 || (y0 == y1 && z0 > z1)))) {
+        int64_t t;
+        t = x0; x0 = x1; x1 = t;
+        t = y0; y0 = y1; y1 = t;
+        t = z0; z0 = z1; z1 = t;
+    }
+    uint64_t h = (uint64_t)x0 * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)y0 * 0xC2B2AE3D27D4EB4Full + (uint64_t)z0 * 0x165667B19E3779F9ull;
+    h ^= (uint64_t)x1 * 0x27D4EB2F165667C5ull + (uint64_t)y1 * 0x9E3779B97F4A7C15ull;
+    h ^= (uint64_t)z1 * 0xC2B2AE3D27D4EB4Full;
+    return h;
+}
+
+static void test_multichunk_borders(void) {
+    printf("[snets] multi-chunk sphere at a chunk corner: watertight, no duplicates\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    /* centre the sphere exactly at a chunk corner (32,32,32) so it crosses
+     * all 8 touching chunks */
+    const SFCoord c = { 32, 32, 32 };
+    const float r = 9.0f;
+    sfield_brush_sphere(&f, c, r, 1, SFIELD_UNION);
+    MeshStore s;
+    mstore_init(&s, f.chunk);
+    remesh_all(&f, &s);
+    CHECK(total_tris(&f, &s) > 400, "8-chunk sphere has geometry (%llu tris)",
+          (unsigned long long)total_tris(&f, &s));
+
+    uint32_t* counts = calloc(EDGE_HASH_SIZE, sizeof(uint32_t));
+    uint64_t* keys = malloc((size_t)EDGE_HASH_SIZE * sizeof(uint64_t));
+    uint32_t edges = 0, bad1 = 0, bad3 = 0, stored = 0;
+    for (uint32_t ci = 0; ci < f.chunk_count; ++ci) {
+        const SNMesh* m = &s.m[ci];
+        for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
+            for (int e = 0; e < 3; ++e) {
+                const SNVertex* a = &m->v[i + e];
+                const SNVertex* b = &m->v[i + (e + 1) % 3];
+                const uint64_t h = edge_hash(qkey(a->px), qkey(a->py), qkey(a->pz),
+                                              qkey(b->px), qkey(b->py), qkey(b->pz));
+                const uint32_t slot = (uint32_t)(h & (EDGE_HASH_SIZE - 1));
+                /* linear probe with the key stored for real matching */
+                uint32_t j = slot;
+                for (;;) {
+                    if (counts[j] == 0) { counts[j] = 1; keys[j] = h; ++stored; break; }
+                    if (keys[j] == h) { ++counts[j]; break; }
+                    j = (j + 1) & (EDGE_HASH_SIZE - 1);
+                }
+                ++edges;
+            }
+        }
+    }
+    for (uint32_t j = 0; j < EDGE_HASH_SIZE; ++j) {
+        if (counts[j] == 0) continue;
+        if (counts[j] == 1) ++bad1;      /* crack: open boundary */
+        else if (counts[j] > 2) ++bad3;  /* duplicate geometry */
+    }
+    CHECK(bad1 == 0, "no open edges: watertight across all 8 chunks (%u cracks)", bad1);
+    CHECK(bad3 == 0, "no duplicated triangles across chunk ownership (%u)", bad3);
+    CHECK(stored > 1000, "edge census meaningful (%u unique edges, %u total)", stored, edges);
+    (void)edges;
+    free(counts);
+    free(keys);
+    mstore_free(&s);
+    sfield_free(&f);
+}
+
+static void test_determinism_and_dirty(void) {
+    printf("[volume/snets] determinism + dirty-region remeshing\n");
+    SField a, b;
+    const SFCoord bmin = { -64, -64, 0 }, bmax = { 64, 64, 64 };
+    sfield_init(&a, 32, bmin, bmax);
+    sfield_init(&b, 32, bmin, bmax);
+    sfield_scene_demo(&a, 20260101u);
+    sfield_scene_demo(&b, 20260101u);
+    MeshStore ma, mb;
+    mstore_init(&ma, a.chunk);
+    mstore_init(&mb, b.chunk);
+    remesh_all(&a, &ma);
+    remesh_all(&b, &mb);
+    CHECK(a.chunk_count == b.chunk_count, "same chunk layout (%u)", a.chunk_count);
+    bool identical = a.chunk_count == b.chunk_count;
+    uint64_t tris = 0;
+    for (uint32_t i = 0; identical && i < a.chunk_count; ++i) {
+        if (ma.m[i].vert_count != mb.m[i].vert_count ||
+            memcmp(ma.m[i].v, mb.m[i].v, (size_t)ma.m[i].vert_count * sizeof(SNVertex)) != 0)
+            identical = false;
+        tris += ma.m[i].tri_count;
+    }
+    CHECK(identical, "same seed -> byte-identical meshes (%llu tris)", (unsigned long long)tris);
+    CHECK(tris > 2000, "demo scene has real geometry (%llu tris)", (unsigned long long)tris);
+
+    /* dirty: after the full remesh nothing is dirty */
+    uint32_t dirty = 0;
+    for (uint32_t i = 0; i < a.chunk_count; ++i) dirty += a.chunks[i].dirty;
+    CHECK(dirty == 0, "full remesh clears all dirty flags");
+    /* one small edit well inside a single chunk dirties exactly that chunk
+     * (brush AABB + the 1-cell halo stays within the chunk) */
+    const int32_t target_ci = sfield_find_chunk(&a, sfield_chunk_coord(&a, 20, 20, 14));
+    sfield_brush_sphere(&a, (SFCoord){ 20, 20, 14 }, 1.5f, 1, SFIELD_UNION);
+    dirty = 0;
+    for (uint32_t i = 0; i < a.chunk_count; ++i) dirty += a.chunks[i].dirty;
+    CHECK(dirty == 1 && a.chunks[target_ci].dirty,
+          "edit inside one chunk dirties exactly that chunk (%u)", dirty);
+    const uint64_t before = total_tris(&a, &ma);
+    remesh_dirty(&a, &ma);
+    dirty = 0;
+    for (uint32_t i = 0; i < a.chunk_count; ++i) dirty += a.chunks[i].dirty;
+    CHECK(dirty == 0, "remesh consumes the dirty set (<= 1 extract per chunk)");
+    /* a carve on the hill top must change the geometry */
+    sfield_brush_sphere(&a, (SFCoord){ 0, 0, 17 }, 2.5f, 0, SFIELD_SUBTRACT);
+    remesh_dirty(&a, &ma);
+    CHECK(total_tris(&a, &ma) != before || before == 0, "carve changed the geometry (%llu -> %llu)",
+          (unsigned long long)before, (unsigned long long)total_tris(&a, &ma));
+
+    /* overhang + cavity exist in the demo scene */
+    CHECK(sfield_get_sdf(&a, 22, 11, 24) < 0.0f && sfield_get_sdf(&a, 22, 11, 20) > 0.0f,
+          "arch deck is an overhang (solid at z=24, empty below)");
+    /* the carved cave: empty under a solid hill roof, with the ventilation
+     * shaft punched through (enclosed-but-reachable cavity) */
+    CHECK(sfield_get_sdf(&a, 0, 0, 8) > 0.0f, "cave interior is carved empty");
+    CHECK(sfield_get_sdf(&a, 0, 0, 12) < 0.0f, "solid roof remains above the cave");
+    CHECK(sfield_get_sdf(&a, 12, 0, 12) > 0.0f, "ventilation shaft is carved through the roof");
+    mstore_free(&ma);
+    mstore_free(&mb);
+    sfield_free(&a);
+    sfield_free(&b);
+}
+
+static void test_plane_roundtrip(void) {
+    printf("[plane] save/load round-trip via .plane stacks\n");
+#if defined(_WIN32)
+    _mkdir("test-save");
+#else
+    mkdir("test-save", 0755);
+#endif
+    SField a, b;
+    const SFCoord bmin = { -16, -16, 0 }, bmax = { 16, 16, 32 };
+    sfield_init(&a, 32, bmin, bmax);
+    sfield_init(&b, 32, bmin, bmax);
+    sfield_scene_demo(&a, 7u);
+    CHECK(sfield_save(&a, "test-save"), "save wrote .plane stacks (test-save/)");
+
+    MeshStore ma, mb;
+    mstore_init(&ma, a.chunk);
+    mstore_init(&mb, b.chunk);
+    remesh_all(&a, &ma);
+    CHECK(sfield_load(&b, "test-save"), "load read the stacks back");
+    remesh_all(&b, &mb);
+
+    /* SDF + materials identical over the workspace */
+    bool same = true;
+    for (int32_t z = bmin.z; z < bmax.z; ++z)
+        for (int32_t y = bmin.y; y < bmax.y; ++y)
+            for (int32_t x = bmin.x; x < bmax.x; ++x) {
+                if (sfield_get_sdf(&a, x, y, z) != sfield_get_sdf(&b, x, y, z) ||
+                    sfield_get_mat(&a, x, y, z) != sfield_get_mat(&b, x, y, z)) {
+                    same = false;
+                    goto done;
+                }
+            }
+done:
+    CHECK(same, "loaded volume matches cell-for-cell (sdf + material)");
+    bool meshes_same = a.chunk_count == b.chunk_count;
+    for (uint32_t i = 0; meshes_same && i < a.chunk_count; ++i)
+        if (ma.m[i].vert_count != mb.m[i].vert_count ||
+            memcmp(ma.m[i].v, mb.m[i].v, (size_t)ma.m[i].vert_count * sizeof(SNVertex)) != 0)
+            meshes_same = false;
+    CHECK(meshes_same, "re-extracted meshes are byte-identical after reload");
+    mstore_free(&ma);
+    mstore_free(&mb);
+    sfield_free(&a);
+    sfield_free(&b);
+}
+
+int main(void) {
+    setvbuf(stdout, nullptr, _IONBF, 0);   /* crash bisect: never lose output */
+    test_volume_basic();
+    test_sdf_analytic();
+    test_single_chunk_extraction();
+    test_multichunk_borders();
+    test_determinism_and_dirty();
+    test_plane_roundtrip();
+    printf("[loom-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
+    return g_fail > 100 ? 100 : g_fail;
+}

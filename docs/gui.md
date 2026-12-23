@@ -215,19 +215,29 @@ the backend; layer textures are uploaded with `renderer_upload_layer` /
 
 ## 8. Verifying GUI changes
 
-- `./loom --headless` — no window/GPU: builds the UI **through the s7 layout**,
-  runs the voxel/pick/edit self-tests, composites one frame in software and
-  writes `editor_headless.ppm`. All checks must pass.
+- `loom-tests` (CMake target, tests/test_mesh.c) — fast data-level suite for
+  the volume + meshing core: SDF-vs-analytic, smooth-silhouette perimeter
+  metric, 8-chunk watertightness (no cracks, no duplicated quads),
+  determinism (byte-identical re-extraction), dirty-region remeshing and
+  PLANE save/load round-trips. All checks must pass.
+- `./loom --headless` — no window/GPU: builds the UI **through the s7 layout**
+  (toolbar radio group, sliders, momentary buttons, stats textbox), seeds
+  the demo scene, extracts it, brushes through the real screen-pick path,
+  drops the physics ball, saves/loads `.plane` stacks, exercises the SDF
+  slice view, renders the meshes with the **software rasteriser** through the
+  viewport's overlay hook and writes `editor_headless.ppm`. All checks must
+  pass.
 - Interactive debug hooks (env-gated, in `editor/editor.h`, `main.c`):
-  `LOOM_TEST_CLICK=x,y,LMB|RMB` injects a click after presented frame 2;
-  `LOOM_TEST_BLOB=WxHxD` paints a W×H×D voxel box at (8,8,0) at frame 2
-  (load-test rendering at scale); `LOOM_WIN=WxH` overrides the
-  window size; `LOOM_TEST_WIGGLE=1` drag-paints in a circle for frames 3..300;
-  `LOOM_TEST_VIEW=rot,zoom,panx,pany` sets the viewport transform;
-  `LOOM_PROFILE=1` prints per-phase ms every 30 frames;
-  `LOOM_DUMP_FRAME=path` writes the composited layers to PPM every frame.
-- stderr logs: `[input] press …` per click (includes `pressed_vp`, occupied
-  count), `[render] presented #N` every 60 frames.
+  `LOOM_TEST_EDIT=x,y` stamps one brush at a screen point at frame 2;
+  `LOOM_TEST_VIEW2=<mode>` forces a debug render mode;
+  `LOOM_WIN=WxH` overrides the window size; `LOOM_PROFILE=1` prints
+  per-phase ms every 30 frames; `LOOM_DUMP_FRAME=path` writes the composited
+  GUI layers to PPM (the GPU mesh pass lives on the swapchain — use
+  `--headless` for the mesh capture); `LOOM_TEST_QUIT_AT=<frame>` for clean
+  shutdown in automated runs.
+- stderr logs: `[editor] loading …` per s7 script, `[stats] REMESH … DIRTY …
+  TRIS … UPLOADS …` every 0.5 s (mirrored in the toolbar stats textbox),
+  `[mesh] GPU path ready …` on Vulkan init.
 
 ---
 

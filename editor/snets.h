@@ -1,0 +1,360 @@
+/**
+ * @file editor/snets.h
+ * @brief CPU Naive Surface Nets — iso-zero surface extraction, one mesh per
+ *        chunk, derived RENDER-ONLY data over editor/sfield.h.
+ *
+ * The volume stays authoritative; this header only converts dirty chunks
+ * into triangle soups for the mesh renderer (editor/mesh_gpu.h on Vulkan,
+ * the software rasteriser in the viewport otherwise).
+ *
+ * ALGORITHM (naive surface nets over per-cell SDF samples at cell centres):
+ *
+ *  - SDF samples live at cell centres (cell (x,y,z) -> point (+0.5,+0.5,
+ *    +0.5)). A "dual cell" d is a 2x2x2 block of samples d..d+1 per axis.
+ *    If its 8 samples straddle iso-zero, the block gets ONE dual vertex at
+ *    the average of its edge zero-crossings (linear interpolation along
+ *    each crossing edge — smooth silhouettes, no stair steps).
+ *
+ *  - A "primal edge" is a pair of adjacent samples along one axis. When
+ *    its two samples straddle iso-zero, the surface crosses it and a QUAD
+ *    is emitted joining the 4 dual vertices around that edge. Winding is
+ *    flipped by the sign of the first sample, so front faces point out of
+ *    the solid everywhere (consistent lighting, no chunk seams).
+ *
+ *  - OWNERSHIP (crack-free + duplicate-free): a chunk emits exactly the
+ *    primal edges whose FIRST sample cell it owns. Every edge has exactly
+ *    one owner chunk, and the 4 dual vertices it joins are recomputed
+ *    from the SAME world samples on both sides of a chunk border, by the
+ *    same code — so border vertices (and their gradient normals) are
+ *    bitwise identical in both chunks: no cracks, no normal seams.
+ *
+ *  - HALO: extraction reads a (chunk + 2)-cell halo. One cell feeds
+ *    geometry (dual cells of owned edges reach 1 cell out); the second
+ *    feeds per-vertex normal gradients, so central differences at border
+ *    vertices never clamp against the sample-grid edge on either side of
+ *    a chunk border.
+ *
+ *  - MATERIALS are never interpolated: a quad carries the material of the
+ *    SOLID cell of its bracketing pair (deterministic). Vertices are
+ *    non-indexed (6 per quad) so per-quad materials need no provoking-
+ *    vertex support. Triplanar coordinates are derived in the shader from
+ *    world position (no UV attribute).
+ *
+ *  - Chunks whose halo is uniformly solid or uniformly empty produce no
+ *    geometry at all (skip test in the copy pass).
+ *
+ * Normals come from the SDF gradient (normalised central differences of the
+ * trilinearly interpolated field at the vertex; +grad points out of the
+ * solid), never from triangle faces — smooth on smooth fields, exact at
+ * sharp field discontinuities.
+ *
+ * Header-only, single-translation-unit style like the rest of editor/.
+ */
+#pragma once
+
+#include "sfield.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/** @brief One mesh vertex: position + gradient normal + material id.
+ *         28 bytes; meshes are non-indexed triangle soups. */
+typedef struct {
+    float    px, py, pz;
+    float    nx, ny, nz;
+    uint32_t mat;
+} SNVertex;
+
+/** @brief One chunk's extracted mesh (derived cache, rebuildable). */
+typedef struct {
+    SNVertex* v;
+    uint32_t  vert_count;   ///< 6 per emitted quad
+    uint32_t  vert_cap;
+    uint32_t  tri_count;   ///< 2 per quad
+    uint32_t  revision;    ///< bumped by every extraction (upload check)
+    bool      empty;       ///< last extraction produced nothing
+} SNMesh;
+
+/** @brief Reusable extraction scratch (per thread). */
+typedef struct {
+    uint32_t  n;            ///< chunk edge this scratch was sized for
+    float*    sdf;           ///< (n+4)^3 halo samples
+    uint8_t*  mat;           ///< (n+4)^3 halo materials
+    int32_t*  vmap;          ///< (n+3)^3 dual-cell -> vertex index (-1 = none)
+} SNetsCtx;
+
+static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
+    memset(c, 0, sizeof(*c));
+    c->n = n;
+    const uint32_t g = n + 4;
+    c->sdf  = malloc((size_t)g * g * g * sizeof(float));
+    c->mat  = malloc((size_t)g * g * g);
+    c->vmap = malloc((size_t)(n + 3) * (n + 3) * (n + 3) * sizeof(int32_t));
+    return c->sdf && c->mat && c->vmap;
+}
+
+static inline void snets_ctx_free(SNetsCtx* restrict c) {
+    free(c->sdf);
+    free(c->mat);
+    free(c->vmap);
+    memset(c, 0, sizeof(*c));
+}
+
+/* --- local helpers ------------------------------------------------------------ */
+
+/** @brief Local sample-grid index. Sample li sits at world cell c0 - 2 + li. */
+static inline uint32_t sn_grid_index(uint32_t n, int32_t lx, int32_t ly, int32_t lz) {
+    const uint32_t g = n + 4;
+    return (uint32_t)lx + g * ((uint32_t)lz + g * (uint32_t)ly);
+}
+
+/** @brief Trilinear sample of the local halo grid at LOCAL float coordinates
+ *         (grid units: sample li is at li; clamp at the grid edge — never
+ *         reached for owned-edge vertices by construction). */
+static inline float sn_grid_sample(const SNetsCtx* restrict c, float gx, float gy, float gz) {
+    const uint32_t n = c->n;
+    const uint32_t gmax = n + 3;
+    gx = fminf(fmaxf(gx, 0.0f), (float)gmax - 0.001f);
+    gy = fminf(fmaxf(gy, 0.0f), (float)gmax - 0.001f);
+    gz = fminf(fmaxf(gz, 0.0f), (float)gmax - 0.001f);
+    const int32_t x0 = (int32_t)gx, y0 = (int32_t)gy, z0 = (int32_t)gz;
+    const float tx = gx - (float)x0, ty = gy - (float)y0, tz = gz - (float)z0;
+    const float c000 = c->sdf[sn_grid_index(n, x0,         y0,         z0        )];
+    const float c100 = c->sdf[sn_grid_index(n, x0 + 1,     y0,         z0        )];
+    const float c010 = c->sdf[sn_grid_index(n, x0,         y0 + 1,     z0        )];
+    const float c110 = c->sdf[sn_grid_index(n, x0 + 1,     y0 + 1,     z0        )];
+    const float c001 = c->sdf[sn_grid_index(n, x0,         y0,         z0 + 1    )];
+    const float c101 = c->sdf[sn_grid_index(n, x0 + 1,     y0,         z0 + 1    )];
+    const float c011 = c->sdf[sn_grid_index(n, x0,         y0 + 1,     z0 + 1    )];
+    const float c111 = c->sdf[sn_grid_index(n, x0 + 1,     y0 + 1,     z0 + 1    )];
+    const float cx00 = c000 + (c100 - c000) * tx;
+    const float cx10 = c010 + (c110 - c010) * tx;
+    const float cx01 = c001 + (c101 - c001) * tx;
+    const float cx11 = c011 + (c111 - c011) * tx;
+    const float cxy0 = cx00 + (cx10 - cx00) * ty;
+    const float cxy1 = cx01 + (cx11 - cx01) * ty;
+    return cxy0 + (cxy1 - cxy0) * tz;
+}
+
+/**
+ * @brief Extract one chunk's mesh.
+ *
+ * @param f        the authoritative volume
+ * @param ci       chunk index (f->chunks order; stable)
+ * @param ctx      reusable scratch (sized for f->chunk)
+ * @param mesh     output mesh (kept by the host per chunk index)
+ * @return         true when the mesh changed (vertices added/removed).
+ */
+static bool snets_extract(SField* restrict f, uint32_t ci,
+                          SNetsCtx* restrict ctx, SNMesh* restrict mesh) {
+    const uint32_t prev_count = mesh->vert_count;
+    { LOOM_ZONE("snets:extract");
+    const uint32_t n = f->chunk;
+    const SFCoord c0 = f->ccoord[ci];
+    SFieldChunk* ch = &f->chunks[ci];
+    const uint32_t g = n + 4;
+
+    /* --- pass 1: halo copy (own cells direct, halo cells through the map).
+     * Skip fully-uniform chunks (all solid / all empty) outright. */
+    bool has_neg = false, has_pos = false;
+    {
+        LOOM_ZONE("snets:halo");
+        for (int32_t lz = 0; lz < (int32_t)g; ++lz)
+            for (int32_t ly = 0; ly < (int32_t)g; ++ly) {
+                const int32_t wz = c0.z - 2 + lz;
+                const int32_t wy = c0.y - 2 + ly;
+                float* restrict row = ctx->sdf + sn_grid_index(n, 0, ly, lz);
+                uint8_t* restrict mrow = ctx->mat + sn_grid_index(n, 0, ly, lz);
+                /* interior x-run: direct chunk reads */
+                const int32_t wx0 = c0.x - 2;
+                for (int32_t lx = 0; lx < (int32_t)g; ++lx) {
+                    const int32_t wx = wx0 + lx;
+                    if (wx >= c0.x && wx < c0.x + (int32_t)n &&
+                        wy >= c0.y && wy < c0.y + (int32_t)n &&
+                        wz >= c0.z && wz < c0.z + (int32_t)n) {
+                        const uint32_t li =
+                            sfield_local_index(f, wx - c0.x, wy - c0.y, wz - c0.z);
+                        row[lx] = ch->sdf[li];
+                        mrow[lx] = ch->mat[li];
+                    } else {
+                        row[lx] = sfield_get_sdf(f, wx, wy, wz);
+                        mrow[lx] = sfield_get_mat(f, wx, wy, wz);
+                    }
+                    if (row[lx] < 0.0f) has_neg = true; else has_pos = true;
+                }
+            }
+        LOOM_ZONE_END();
+    }
+
+    mesh->vert_count = 0;
+    mesh->tri_count = 0;
+    mesh->empty = !(has_neg && has_pos);
+    if (!mesh->empty) {
+        /* --- pass 2: dual vertices for the dual cells owned-edge quads can
+         * touch: d in [1, n+1]^3 (samples d..d+1). Position = average of the
+         * block's edge zero-crossings; normal = negated central-difference
+         * gradient of the trilinear field at the vertex. Both are pure
+         * functions of world samples -> identical on both sides of a border. */
+        { LOOM_ZONE("snets:vertices");
+        memset(ctx->vmap, 0xFF, (size_t)(n + 3) * (n + 3) * (n + 3) * sizeof(int32_t));
+        for (int32_t dz = 1; dz <= (int32_t)n + 1; ++dz)
+            for (int32_t dy = 1; dy <= (int32_t)n + 1; ++dy)
+                for (int32_t dx = 1; dx <= (int32_t)n + 1; ++dx) {
+                    /* world position of sample (dx,dy,dz): cell + 0.5 */
+                    const float s000 = ctx->sdf[sn_grid_index(n, dx, dy, dz)];
+                    const float s100 = ctx->sdf[sn_grid_index(n, dx + 1, dy,     dz    )];
+                    const float s010 = ctx->sdf[sn_grid_index(n, dx,     dy + 1, dz    )];
+                    const float s110 = ctx->sdf[sn_grid_index(n, dx + 1, dy + 1, dz    )];
+                    const float s001 = ctx->sdf[sn_grid_index(n, dx,     dy,     dz + 1)];
+                    const float s101 = ctx->sdf[sn_grid_index(n, dx + 1, dy,     dz + 1)];
+                    const float s011 = ctx->sdf[sn_grid_index(n, dx,     dy + 1, dz + 1)];
+                    const float s111 = ctx->sdf[sn_grid_index(n, dx + 1, dy + 1, dz + 1)];
+                    const bool neg = s000 < 0.0f || s100 < 0.0f || s010 < 0.0f || s110 < 0.0f ||
+                                    s001 < 0.0f || s101 < 0.0f || s011 < 0.0f || s111 < 0.0f;
+                    const bool pos = s000 >= 0.0f || s100 >= 0.0f || s010 >= 0.0f || s110 >= 0.0f ||
+                                     s001 >= 0.0f || s101 >= 0.0f || s011 >= 0.0f || s111 >= 0.0f;
+                    if (!(neg && pos)) continue;
+
+                    /* average of the edge crossings inside this block.
+                     * base = world position of sample (dx,dy,dz); the 8
+                     * corners are the samples (bit0=+x, bit1=+y, bit2=+z),
+                     * the 12 edges are the unit cube's. */
+                    const float bx = (float)(c0.x - 2 + dx) + 0.5f;
+                    const float by = (float)(c0.y - 2 + dy) + 0.5f;
+                    const float bz = (float)(c0.z - 2 + dz) + 0.5f;
+                    const float s8[8] = { s000, s100, s010, s110, s001, s101, s011, s111 };
+                    static const int32_t SN_EDGES[12][2] = {
+                        {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},{2,6},{3,7},{4,5},{4,6},{5,7},{6,7},
+                    };
+                    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+                    uint32_t crossings = 0;
+                    for (int e = 0; e < 12; ++e) {
+                        const float sa = s8[SN_EDGES[e][0]];
+                        const float sb = s8[SN_EDGES[e][1]];
+                        if ((sa < 0.0f) == (sb < 0.0f)) continue;
+                        const float t = sa / (sa - sb);
+                        const int32_t oa = SN_EDGES[e][0];
+                        const int32_t ob = SN_EDGES[e][1];
+                        const float cx = (float)(oa & 1), cy = (float)((oa >> 1) & 1), cz = (float)((oa >> 2) & 1);
+                        const float ex = (float)(ob & 1) - cx;
+                        const float ey = (float)((ob >> 1) & 1) - cy;
+                        const float ez = (float)((ob >> 2) & 1) - cz;
+                        vx += bx + cx + t * ex;
+                        vy += by + cy + t * ey;
+                        vz += bz + cz + t * ez;
+                        ++crossings;
+                    }
+                    if (!crossings) continue;
+                    vx /= (float)crossings;
+                    vy /= (float)crossings;
+                    vz /= (float)crossings;
+
+                    /* gradient normal at the vertex: local grid coords of the
+                     * world point (sample li is at world c0-2+li+0.5) */
+                    const float lgx = vx - (float)(c0.x - 2) - 0.5f;
+                    const float lgy = vy - (float)(c0.y - 2) - 0.5f;
+                    const float lgz = vz - (float)(c0.z - 2) - 0.5f;
+                    const float h = 0.5f;
+                    float gx = sn_grid_sample(ctx, lgx + h, lgy, lgz) - sn_grid_sample(ctx, lgx - h, lgy, lgz);
+                    float gy = sn_grid_sample(ctx, lgx, lgy + h, lgz) - sn_grid_sample(ctx, lgx, lgy - h, lgz);
+                    float gz = sn_grid_sample(ctx, lgx, lgy, lgz + h) - sn_grid_sample(ctx, lgx, lgy, lgz - h);
+                    const float gl = sqrtf(gx * gx + gy * gy + gz * gz);
+                    float nx = 0.0f, ny = 0.0f, nz = 1.0f;
+                    /* SDF grows away from solid -> +grad is the outward normal */
+                    if (gl > 1e-6f) { nx = gx / gl; ny = gy / gl; nz = gz / gl; }
+
+                    if (mesh->vert_count == mesh->vert_cap) {
+                        mesh->vert_cap = mesh->vert_cap ? mesh->vert_cap * 2 : 4096;
+                        mesh->v = realloc(mesh->v, (size_t)mesh->vert_cap * sizeof(SNVertex));
+                    }
+                    SNVertex* sv = &mesh->v[mesh->vert_count];
+                    sv->px = vx; sv->py = vy; sv->pz = vz;
+                    sv->nx = nx; sv->ny = ny; sv->nz = nz;
+                    sv->mat = 0;   /* set per quad below (non-indexed soup) */
+                    ctx->vmap[(size_t)(dx) + (n + 3) * ((size_t)dz + (n + 3) * (size_t)dy)] =
+                        (int32_t)mesh->vert_count;
+                    ++mesh->vert_count;
+                }
+        LOOM_ZONE_END(); }
+
+        /* The dual vertices above were only a lookup scratch for the quads:
+         * the emitted triangle soup is self-contained (each triangle vertex
+         * is a full copy carrying its quad's material). Strip the dual
+         * prefix so the mesh is exactly 6 vertices per quad. */
+        const uint32_t dual_count = mesh->vert_count;
+
+        /* --- pass 3: quads over the OWNED primal edges (first sample cell
+         * own; local sample index li in [2, n+1] per axis).
+         *
+         * For an edge along axis A at first sample E, the quad joins the 4
+         * dual cells around that edge: with perpendicular axes (p1, p2)
+         * chosen so p1 x p2 = +A,
+         *   A-quad corners: A = E - p1 - p2, B = E - p2, C = E, D = E - p1
+         * (verified: B-A = +p1, C-B = +p2, cross = +A).
+         * Winding: E's sample solid -> ABCD (faces +A); E's sample empty
+         * -> ADCB (faces -A). Either way front faces point out of the solid,
+         * identically on both sides of any chunk border. */
+        { LOOM_ZONE("snets:quads");
+        for (int32_t axis = 0; axis < 3; ++axis) {
+            /* edge direction + perpendicular pair (p1 x p2 = +axis):
+             * p1 = axis (A+1)%3, p2 = axis (A+2)%3  (x: y,z  y: z,x  z: x,y) */
+            const int32_t ex = axis == 0, ey = axis == 1, ez = axis == 2;
+            const int32_t p1x = (axis + 1) % 3 == 0, p1y = (axis + 1) % 3 == 1, p1z = (axis + 1) % 3 == 2;
+            const int32_t p2x = (axis + 2) % 3 == 0, p2y = (axis + 2) % 3 == 1, p2z = (axis + 2) % 3 == 2;
+            for (int32_t lz = 2; lz <= (int32_t)n + 1; ++lz)
+                for (int32_t ly = 2; ly <= (int32_t)n + 1; ++ly)
+                    for (int32_t lx = 2; lx <= (int32_t)n + 1; ++lx) {
+                        const uint32_t ia = sn_grid_index(n, lx, ly, lz);
+                        const uint32_t ib = sn_grid_index(n, lx + ex, ly + ey, lz + ez);
+                        const float s0 = ctx->sdf[ia];
+                        const float s1 = ctx->sdf[ib];
+                        if ((s0 < 0.0f) == (s1 < 0.0f)) continue;
+
+                        const int32_t qx[4] = { lx - p1x - p2x, lx - p2x, lx,             lx - p1x };
+                        const int32_t qy[4] = { ly - p1y - p2y, ly - p2y, ly,             ly - p1y };
+                        const int32_t qz[4] = { lz - p1z - p2z, lz - p2z, lz,             lz - p1z };
+                        int32_t vid[4];
+                        bool all = true;
+                        for (int k = 0; k < 4; ++k) {
+                            vid[k] = ctx->vmap[(size_t)qx[k] + (n + 3) * ((size_t)qz[k] + (n + 3) * (size_t)qy[k])];
+                            if (vid[k] < 0) all = false;
+                        }
+                        if (!all) continue;   /* degenerate guard (cannot happen) */
+
+                        /* material: the SOLID cell of the bracketing pair */
+                        const uint32_t m = (s0 < 0.0f) ? ctx->mat[ia] : ctx->mat[ib];
+
+                        /* winding by the sign of the first sample */
+                        const int32_t* o = s0 < 0.0f
+                            ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
+                            : (const int32_t*)&(const int32_t[4]){ 0, 3, 2, 1 };
+
+                        /* append 2 triangles (6 vertices), each carrying m */
+                        static const int32_t TRI[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
+                        for (int t = 0; t < 2; ++t)
+                            for (int k = 0; k < 3; ++k) {
+                                if (mesh->vert_count == mesh->vert_cap) {
+                                    mesh->vert_cap *= 2;
+                                    mesh->v = realloc(mesh->v, (size_t)mesh->vert_cap * sizeof(SNVertex));
+                                }
+                                SNVertex* sv = &mesh->v[mesh->vert_count++];
+                                *sv = mesh->v[vid[o[TRI[t][k]]]];
+                                sv->mat = m;
+                            }
+                        mesh->tri_count += 2;
+                    }
+        }
+        LOOM_ZONE_END(); }
+
+        if (mesh->vert_count > dual_count)
+            memmove(mesh->v, mesh->v + dual_count,
+                    (size_t)(mesh->vert_count - dual_count) * sizeof(SNVertex));
+        mesh->vert_count -= dual_count;
+    }
+
+    ch->dirty = false;
+    ++mesh->revision;
+    LOOM_ZONE_END(); }
+    return mesh->vert_count != prev_count;
+}

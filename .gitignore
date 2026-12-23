@@ -12,3 +12,4 @@ cmake-build-asan-gl
 .idea
 shaders/*.spv
 editor_headless.ppm
+loom-save/

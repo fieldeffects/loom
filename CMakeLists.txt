@@ -108,6 +108,11 @@ elseif(LOOM_RENDERER STREQUAL "vulkan")
         ${SHADER_DIR}/layer.frag
         ${SHADER_DIR}/line.vert
         ${SHADER_DIR}/line.frag
+        ${SHADER_DIR}/mesh.vert
+        ${SHADER_DIR}/mesh.frag
+        ${SHADER_DIR}/shadow.vert
+        ${SHADER_DIR}/overlay.vert
+        ${SHADER_DIR}/overlay.frag
     )
     set(SHADER_OUTPUTS "")
     foreach(SHADER ${SHADER_SOURCES})
@@ -147,6 +152,28 @@ endif()
 # The loom editor: single translation unit (main.c includes editor/*.h),
 # header-only style like the field library itself.
 add_executable(loom main.c)
+
+# Core data-level tests (small TU — the fast iteration loop for the volume
+# and meshing code; visual checks live in `loom --headless`). Tracy zones in
+# the headers compile to no-ops here (no LOOM_TRACY), so no client is linked.
+add_executable(loom-tests tests/test_mesh.c)
+set_target_properties(loom-tests PROPERTIES
+    C_STANDARD 23
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS ON
+)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(loom-tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+if(MSVC)
+    target_compile_options(loom-tests PRIVATE /W4)
+endif()
+if(WIN32)
+    target_compile_definitions(loom-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+if(NOT WIN32)
+    target_link_libraries(loom-tests m)
+endif()
 
 if(LOOM_TRACY)
     target_compile_definitions(loom PRIVATE LOOM_TRACY)

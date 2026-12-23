@@ -1,0 +1,202 @@
+# loom — mesh-slice vertical slice
+
+A vertical slice replacing the editor's render path with **extracted triangle
+meshes**: a sparse, editable signed-distance volume as the authoritative
+world, CPU **Naive Surface Nets** extraction into per-chunk meshes, and a
+regular mesh renderer (lighting, shadows, materials, debug views). The volume
+remains the sole source of truth for physics and picking; meshes are derived,
+rebuildable render caches.
+
+```
+sparse SDF volume (editor/sfield.h)
+        │  brush edits (union / subtract / paint), SDF maintained per edit
+        ▼
+Naive Surface Nets (editor/snets.h) — per dirty chunk, ≤1 remesh/frame
+        │  position + gradient normal + material, crack-free across chunks
+        ▼
+mesh render path
+        ├── GPU (Vulkan, editor/mesh_gpu.h): MSAA + depth + shadow map +
+        │        PBR-lite + triplanar micro-detail + debug modes,
+        │        composited over the field GUI
+        └── software (editor/meshsw.h): same camera/light/palette,
+                 z-buffered raster — `--headless` capture + OpenGL fallback
+```
+
+## Data layout
+
+**Volume** (`editor/sfield.h`) — sparse map of `32×32×32`-cell chunks
+(configurable at `sfield_init`), allocated lazily on first edit:
+
+| per cell      | type    | notes                                        |
+|---------------|---------|----------------------------------------------|
+| SDF           | `float` | distance to the iso-zero surface, negative inside solid, clamped to ±64 |
+| material id   | `uint8` | never interpolated; assigned by brushes      |
+| flags         | `uint8` | runtime state (e.g. `SFIELD_CELL_EDITED`)   |
+
+A chunk is 196 KB (`32³ × 6 B`). Unallocated space reads as `+64` (pure
+empty). Chunk indices are stable (chunks are never removed), so meshes and
+GPU buffers live in parallel arrays.
+
+**Meshes** (`editor/snets.h`) — one `SNMesh` per chunk: a non-indexed
+triangle soup of 28-byte vertices `{pos3f, normal3f, mat u32}` (6 vertices per
+quad; per-quad materials need no index buffer or provoking-vertex support).
+Empty and fully-solid chunks produce no geometry.
+
+## Meshing flow (Naive Surface Nets)
+
+Extraction samples cell **centres** (cell `(x,y,z)` → point `(+½,+½,+½)`):
+
+- A **dual cell** is a 2×2×2 block of samples; when its 8 samples straddle
+  iso-zero it gets one vertex at the average of its 12-edge zero-crossings
+  (linear interpolation — smooth silhouettes, no stair-steps).
+- A **primal edge** (two adjacent samples along an axis) that straddles
+  iso-zero emits one **quad** joining the 4 dual vertices around it. Winding
+  flips by the sign of the first sample, so front faces point out of the
+  solid everywhere.
+- **Ownership** (crack-free + duplicate-free): a chunk emits exactly the
+  edges whose *first sample cell* it owns — every edge has exactly one owner,
+  and border vertices are recomputed from identical world samples by identical
+  code on both sides, so they are **bitwise identical**: no cracks, no normal
+  seams, no duplicated quads. Verified by the 8-chunk watertightness test
+  (`tests/test_mesh.c`: every edge of the union mesh appears exactly twice).
+- **Halo**: extraction reads a 2-cell halo — one cell feeds geometry, the
+  second feeds per-vertex normal gradients so central differences at border
+  vertices never clamp on either side.
+- **Normals** are the negated-free gradient of the trilinearly interpolated
+  field (`+grad` points out of solid — the SDF grows away from it), never
+  triangle faces.
+- **Materials**: a quad carries the material of the solid cell of its
+  bracketing pair — deterministic, never interpolated. Triplanar coordinates
+  are derived in the fragment shader from world position (no UV attribute;
+  currently driving a subtle procedural micro-detail, ready for an atlas).
+
+## Editing pipeline
+
+Brushes are analytic rounded boxes (spheres are the `half == round` case):
+
+1. `sfield_brush_*` stamps the brush SDF into every cell of the brush AABB
+   (+2 cells margin, so the whole near-surface band gets exact distances):
+   **union** = `min`, **subtract** = `max(-d)`, **paint** = recolour solid
+   cells inside the brush.
+2. Every touched chunk plus every neighbour whose 1-cell extraction halo
+   overlaps the edit AABB is marked mesh-dirty.
+3. The host consumes the dirty set **once per frame** — each chunk is
+   re-extracted at most once per frame (`editor_remesh_dirty`).
+4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
+   uploads are counted per frame in the stats line.
+
+Edits are driven from the toolbar (s7-declared): ADD/SUB/PAINT radio group,
+brush-radius and material sliders, applied at the picked surface point
+(orthographic ray vs the extracted triangles, Möller–Trumbore).
+
+## Rendering and engine integration
+
+- **One lighting/material code path** for extracted surfaces and regular
+  meshes: the chrome test ball (a plain icosahedron) is drawn through the
+  same pipeline, uniform and material table as the extracted chunks.
+- **Lighting**: directional sun + ambient, Lambert diffuse, Blinn-Phong
+  specular scaled by `(1 − roughness)` — PBR-lite (not full PBR; reported
+  as such), one 2048² shadow map with 3×3 PCF and slope-scaled bias.
+- **Antialiasing**: the mesh pass renders at the backend's MSAA sample count
+  (silhouette AA). No post-processing.
+- **Debug views** (toolbar `VIEW` cycles): lit / wireframe / normals /
+  material ids / SDF slice (software overlay at the hover height) /
+  dirty-chunk flash.
+- **s7 content plane**: `editor/tuning.scm` — sun direction, ambient and
+  intensity, brush defaults and the material table (id, rgb, roughness,
+  metallic) — read back by the host at startup (AGENTS.md §3.2: Scheme
+  defines *what the numbers are*).
+- **Physics**: the test ball integrates gravity and collides against the
+  *volume* (never the mesh): `sfield_sample` + `sfield_gradient` push-out at
+  120 Hz fixed substeps — deterministic. Tolerance: the ball rests while
+  `sdf(centre) ≥ r − 0.6` (trilinear sample vs the extracted surface can
+  differ by up to ~half a cell near the iso-zero; the headless test asserts
+  the contact band).
+- **PLANE interchange**: `sfield_save/sfield_load` write the workspace as
+  `.plane` stacks (plane/plane.h, AGENTS.md §9): per z row a float32 SDF
+  slice (`sdf_z%04u.plane`, shift=5) and a uint8 material slice
+  (`mat_z%04u.plane`, shift=3); the slice index rides in the PLANE header's
+  user flags. Round-trip is cell-exact (tested).
+
+## Known tolerances and limitations
+
+- **SDF composition** (`min`/`max` brushes) is sign-exact and exact within
+  ~2.5 cells of every new surface (the band Surface Nets interpolates in);
+  deep interior/exterior magnitudes can stay stale until a brush reaches
+  them, and saturate at the ±64 clamp. This never moves the iso-surface or
+  near-surface normals; it is the standard CSG-composed-SDF trade-off.
+- Face culling is disabled on the mesh/shadow pipelines (depth handles
+  self-occlusion); the winding was verified outward by the CPU tests, but
+  culling is deferred until the Vulkan-side orientation is confirmed
+  on-device.
+- The software path renders plain Lambert (no MSAA/shadows/debug modes) —
+  it is the verification/fallback raster, not the target look.
+- Save/load round-trips the whole workspace (uniform slices), not
+  per-chunk deltas.
+- One directional light, one shadow map; no ambient occlusion, no
+  transparency (per AGENTS.md these arrive incrementally).
+
+## Building and running
+
+```powershell
+.\build-windows.ps1                # Vulkan + Tracy, clang, Release
+.\build-windows.ps1 -Renderer opengl   # software-mesh build
+cd build\windows-clang-Release
+.\loom.exe                         # interactive editor
+.\loom-tests.exe                   # data-level tests (tests/test_mesh.c)
+.\loom.exe --headless              # host-integration tests + PPM capture
+.\loom.exe --bench                 # extraction / remesh / raster timings
+```
+
+Controls: **LMB** brush (mode per toolbar), **RMB** carve, **ALT+LMB**
+rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc** quit. Toolbar: ADD/SUB/PAINT
+radio, BRUSH radius, MAT material, VIEW debug-cycle, SAVE/LOAD `.plane`
+stacks to `loom-save/`, live stats line (remesh ms, dirty chunks, triangles,
+buffer uploads, memory, ball height).
+
+## What is verified (and how)
+
+| claim | evidence |
+|---|---|
+| SDF matches analytic near the surface; composition keeps signs | `loom-tests` (axis sweep + carve test) |
+| Smooth silhouette, no stair-steps | perimeter/ideal-circle = 0.90 at 8× (cube stairs ≈ 1.27) — `loom-tests` |
+| Watertight across chunk borders, no duplicated quads | 8-chunk sphere-at-corner edge census: every edge exactly twice — `loom-tests` |
+| Same seed → byte-identical meshes | `loom-tests` determinism test |
+| Dirty-region remeshing (≤1 extract/chunk/frame, exact dirty set) | `loom-tests` |
+| PLANE save/load cell-exact + identical re-extraction | `loom-tests` |
+| Host integration: UI handles, brush-via-screen-pick, radio modes, ball contact, save/load, SDF slice, software render | `loom --headless` checks + `editor_headless.ppm` |
+| Timings (cold extract, dirty remesh, software raster, save) | `loom --bench` |
+
+The **GPU path** (mesh pipeline, shadows, overlay composite) is built on the
+field backend's device exactly like the old splat compute path, but its
+visuals need a windowed run on real hardware — run `loom.exe` and cycle the
+VIEW modes; stderr logs the per-frame stats line (`LOOM_PROFILE=1` adds
+phase timings).
+
+Debug levers for a blank viewport (also printed on frame 2: a one-shot
+`[mesh] probe` line with the SN stencil value at the viewport centre, the
+expected node index, triangle count and GPU-path status):
+
+- `LOOM_MESH_SW=1` — force the software raster path (skips the GPU mesh
+  path entirely). Meshes appear → the fault is in the GPU path; still
+  blank → extraction/sync.
+- `LOOM_MESH_NOSNCLIP=1` — composite the mesh overlay everywhere, without
+  the viewport-node SN clip. Meshes appear → the SN stencil content is the
+  fault; still blank → the offscreen mesh pass.
+
+## Repository map (slice-relevant)
+
+```
+editor/sfield.h     authoritative sparse SDF volume (+ brushes, scene, PLANE IO)
+editor/snets.h      CPU Naive Surface Nets extraction
+editor/meshsw.h     shared camera math + software raster + mesh picking
+editor/mesh_gpu.h   Vulkan mesh render path (Vulkan builds only)
+editor/viewport.h   viewport plugin: view transform, grid, SDF slice, hover
+editor/editor.h     host: world lifecycle, remesh scheduler, input, toolbar,
+                    ball physics, bench, headless suite
+editor/*.scm        UI + tuning (s7 content plane)
+shaders/mesh.*      mesh pipeline (lighting/shadow/debug modes)
+shaders/shadow.*    depth-only shadow pass
+shaders/overlay.*   in-pass composite of the mesh image over the GUI
+tests/test_mesh.c   data-level tests (fast small TU)
+```

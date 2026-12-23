@@ -75,13 +75,12 @@ The GUI library is `field/` (see **docs/gui.md** — the source of truth for the
 
 ### 4.1 Representation
 
-The world is a 3D grid of cells divided into chunks. A starting chunk dimension of **16 × 16 × 16** is a working hypothesis, not a permanent constraint; benchmark before committing.
+The world is a 3D grid of cells divided into chunks. The mesh slice (editor/sfield.h) uses **32 × 32 × 32** as the working default — still a hypothesis, not a permanent constraint; benchmark before changing it.
 
 Each cell holds, minimally:
 
 - **Signed distance** to the iso-surface (signed distance was chosen over plain density from the very start).
 - **Material ID.**
-- **Palette color/tint** (small palette index or tint, not full RGBA per cell).
 - **Flag bits** (special state).
 
 Keep the cell compact and cache-friendly. Do not add further per-cell fields pre-emptively; extend only when gameplay requires it.
@@ -108,9 +107,9 @@ Basic edit flow:
 
 1. Validate the requested edit.
 2. Apply field arithmetic to authoritative data.
-3. Mark the affected chunk region dirty, including adjacent chunks when an edit crosses a boundary.
+3. Mark the affected chunk region dirty, including adjacent chunks whose extraction halo overlaps the edit.
 4. Recompute SDF for the dirty region.
-5. Refresh empty-space-skip/acceleration data.
+5. Remesh dirty chunks (Surface Nets, at most once per chunk per frame); upload only changed mesh buffers.
 6. Notify gameplay systems through events.
 
 The edit API is independent of the renderer. A field edit must be valid with rendering disabled or before any re-render.
@@ -149,20 +148,34 @@ screen_y = (world_x + world_y) * vertical_scale
 
 Treat the scales as tunable presentation parameters. Exact angle, cell dimensions, and pixel density are not settled; see Open Decisions.
 
-### 5.2 Surfaces are raymarched, not meshed
+### 5.2 Surfaces are extracted meshes (Surface Nets), not raymarched
 
-**There is no meshing pipeline.** No greedy meshing, no face generation, no cube instancing as a render path. The renderer raymarches the iso-zero surface of the trilinearly filtered field per pixel:
+**Status change (mesh slice):** the render path is now CPU **Naive Surface
+Nets** extraction into per-chunk triangle meshes (editor/snets.h), rendered
+through the regular mesh pipeline. Raymarching, splats, and cube/face-quad
+render paths are all prohibited as the final render path. See README.md for
+the meshing flow and its guarantees:
 
-- DDA traversal with coarse empty-space skip.
-- Trilinear filtering of the field for smooth organic surfaces.
-- Depth buffer for opaque compositing; keep entity-metaball and field depth consistent.
+- The iso-zero surface is extracted with one-cell-consistent dual vertices:
+  crack-free across chunk borders, no duplicated quads, gradient normals
+  (never face normals), deterministic material assignment (never
+  interpolated).
+- Extraction reads a two-cell halo (geometry + normal gradients); a chunk
+  emits exactly the primal edges whose first sample cell it owns.
+- Only dirty chunks remesh, at most once per frame; only changed mesh
+  buffers upload. Empty and fully-solid chunks skip extraction.
+- Meshes are derived render caches; the field stays authoritative for
+  physics, picking, and edits (edit the field, mark dirty, remesh).
+- The mesh renderer is editor/mesh_gpu.h (Vulkan, on the field backend's
+  device); the software raster (editor/meshsw.h) is the headless/OpenGL
+  fallback sharing the same camera/light/palette.
 
 Keep distinct: world-space position, cell coordinates, camera projection, depth/visibility, and gameplay collision. They are five different systems that may share data but not code paths.
 
 ### 5.3 Player and enemies share one shader family
 
-- **Player:** fragment-shader raymarched SDF metaball as the first slice (cheap path); geometry-resolved marching cubes is a later option, and the final choice may remain screen-space because the camera is fixed.
-- **Enemies:** authored voxel blueprints with bounded per-instance procedural noise (variation must never escape the authored silhouette), rendered through the same field/raymarch grammar and shader family.
+- **Player:** a regular mesh (or metaball-resolved mesh) rendered through the same mesh pipeline, lighting and material table as the extracted world — one code path for everything visible (proven by the chrome test ball in the slice).
+- **Enemies:** authored voxel blueprints with bounded per-instance procedural noise (variation must never escape the authored silhouette), rendered through the same mesh pipeline and shader family.
 - **World/environments:** hand-painted, traditionally authored assets composited with the volumetric elements. The dichotomy is law: the dead world is painted; everything that lives is a field.
 
 ### 5.4 Renderer responsibilities and milestones
@@ -325,11 +338,11 @@ Build vertical slices. Each milestone must compile and run before expanding the 
 - Dirty-region recompute (dilation/jump-flood style), including cross-boundary reads.
 - Unit tests against analytic distances for primitive shapes.
 
-### Milestone 6 — Raymarch renderer
+### Milestone 6 — Mesh renderer
 
-- Full-screen pass: DDA with coarse empty-space skip, trilinear filtering, iso-zero surface.
-- Opaque depth handling for overlapping volumes.
-- Small test world visibly volumetric under the fixed camera.
+- CPU Naive Surface Nets extraction per chunk (crack-free, gradient normals).
+- Regular mesh pipeline: depth, MSAA, directional shadows, PBR-lite materials.
+- Small test world visibly volumetric and smooth under the fixed camera.
 
 ### Milestone 7 — Field edits and destruction
 
@@ -381,7 +394,7 @@ When working in this repository, coding agents should:
 11. Add tests for coordinate conversion, chunk boundaries, field edits, SDF recompute correctness, and PLANE I/O.
 12. Profile before claiming a performance optimization is beneficial.
 13. Document public interfaces and non-obvious ownership/lifetime rules.
-14. Do not silently add camera rotation, zoom, cube/splat render paths, raw OpenGL, or non-volumetric terrain.
+14. Do not silently add camera rotation, zoom, raymarch/splat/cube render paths, raw OpenGL, or non-volumetric terrain. The render path is extracted Surface Nets meshes (§5.2).
 15. If a requirement is ambiguous, state the assumption. Ask before making an irreversible architectural choice.
 16. Do not claim a feature is implemented unless it exists and has been verified.
 17. Declare UI (nodes, entities, widget layouts) in s7 scripts, not in C — see docs/gui.md. Layout lives in `editor/common.scm` (shared helpers: the `sector` macro), one `.scm` per node type (`editor/viewport.scm`, `editor/toolbar.scm`, …) using the `<prefix>-width/-height/-id/-anchors/-descriptor` convention, and the entry point `editor/init.scm` which calls `load-module`/`place-node` per node over the `field/field_s7.h` bindings. C hosts the interpreter, binds constants/primitives (including plugin sector type ids like `ST_VIEWPORT`), and only reads back the handles/UIDs the scripts publish; per-frame updates to widgets go through the same bindings (`set-text`, …), never per-frame Scheme evaluation.
@@ -416,14 +429,14 @@ These are not settled. Agents must not present guesses as established requiremen
 
 The first meaningful engine prototype demonstrates all of the following:
 
-- A fixed isometric view of a genuinely volumetric SDF field, raymarched per pixel (no cubes, no splats).
+- A fixed isometric view of a genuinely volumetric SDF field, rendered as extracted Surface Nets meshes (no raymarching, no cubes, no splats).
 - Cells small enough to support the intended organic pixel-like density.
 - A chunked field representation with maintained signed distance.
 - Field edits that visibly subtract and add volume, exposing real interiors.
-- Correct dirty-region SDF recompute across chunk boundaries.
-- At least one Flecs-managed entity moving with field-sampled collision.
-- One s7-defined tuning table hot-modifying a live engine parameter through a safe binding.
-- The player's metaball rendered by the same raymarch grammar as the world.
+- Correct dirty-region SDF recompute across chunk boundaries; remeshing is per-dirty-chunk, crack-free across borders.
+- At least one entity moving with field-sampled collision (Flecs-managed once Flecs is integrated; the slice proves it with the test ball).
+- One s7-defined tuning table driving engine parameters (materials, light, brush) through safe bindings.
+- Extracted surfaces and regular meshes sharing the same lighting and material code.
 
 This prototype validates the engine's central technical premise before any game content is built on it.
 
