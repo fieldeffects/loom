@@ -100,8 +100,10 @@ brush-radius and material sliders, applied at the picked surface point
 - **Antialiasing**: the mesh pass renders at the backend's MSAA sample count
   (silhouette AA). No post-processing.
 - **Debug views** (toolbar `VIEW` cycles): lit / wireframe / normals /
-  material ids / SDF slice (software overlay at the hover height) /
-  dirty-chunk flash.
+  material ids / SDF slice / dirty-chunk flash. The SDF slice shows the
+  ±6-cell distance band on one z-plane; the wheel scrolls the plane while in
+  that mode, and brush stamps move it only while the SDF view is active
+  (clicking in other modes no longer jumps the layer you see later).
 - **s7 content plane**: `editor/tuning.scm` — sun direction, ambient and
   intensity, brush defaults and the material table (id, rgb, roughness,
   metallic) — read back by the host at startup (AGENTS.md §3.2: Scheme

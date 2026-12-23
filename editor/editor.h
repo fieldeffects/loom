@@ -431,9 +431,11 @@ static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z
     const SFCoord c = { (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z) };
     sfield_brush_sphere(&ed->world, c, ed->brush_radius,
                         ed->brush_material, ed->brush_op);
-    /* keep the SDF slice following the sculpt height for the debug view */
+    /* keep the SDF slice following the sculpt height for the debug view —
+     * but ONLY while the SDF view is active; in other modes the slice stays
+     * where the user left it (mouse wheel scrolls it in SDF mode) */
     auto ext = (Viewport*)ed->viewport->extension;
-    ext->slice_z = z;
+    if (ext->mode == VP_MODE_SDF) ext->slice_z = z;
     ed->field->repaint = true;
     LOOM_ZONE_END();
 }
@@ -1546,6 +1548,27 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(warm > 500, "SDF-slice overlay rendered (%llu warm px)",
               (unsigned long long)warm);
         ext->mode = VP_MODE_LIT;
+        ed.field->repaint = true;
+    }
+
+    /* SDF slice plane: brush stamps only move it while the SDF view is active;
+     * the wheel scrolls it there (and not in other modes) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->mode = VP_MODE_LIT;
+        ext->slice_z = 8.0f;
+        editor_apply_brush_at(&ed, 0.5f, 0.5f, 20.0f);
+        CHECK(ext->slice_z == 8.0f, "brush in LIT mode leaves the SDF slice alone (%.1f)",
+              ext->slice_z);
+        ext->mode = VP_MODE_SDF;
+        editor_apply_brush_at(&ed, 0.5f, 0.5f, 20.0f);
+        CHECK(ext->slice_z == 20.0f, "brush in SDF mode follows the sculpt (%.1f)", ext->slice_z);
+        field_scroll(ed.field, (int)(w / 2), (int)(h / 2), 0, 2);   /* wheel up */
+        CHECK(ext->slice_z == 22.0f, "wheel scrolls the slice in SDF mode (%.1f)", ext->slice_z);
+        ext->mode = VP_MODE_LIT;
+        field_scroll(ed.field, (int)(w / 2), (int)(h / 2), 0, 2);
+        CHECK(ext->slice_z == 22.0f, "wheel does nothing outside SDF mode (%.1f)", ext->slice_z);
+        ext->slice_z = 8.0f;
         ed.field->repaint = true;
     }
 

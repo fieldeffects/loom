@@ -103,6 +103,10 @@ typedef struct Viewport {
 
 /** @brief The registered sector type id. */
 static uint32_t field_viewport_type = FIELD_SECTOR_INVALID;
+
+/** @brief Wheel handler (defined below; registered in field_viewport_register). */
+static inline void field_viewport_scroll(Entity* restrict, int, int);
+
 /** @brief The single viewport entity (set at create). */
 static Entity* field_viewport_entity = nullptr;
 /** @brief The bound volume (SDF-slice debug view reads it; set by the host). */
@@ -444,12 +448,33 @@ static inline uint32_t field_viewport_register(Field* field) {
         .init   = field_viewport_init,
         .set    = nullptr,
         .draw   = field_viewport_draw,
+        .scroll = field_viewport_scroll,
     };
     field_viewport_type = field_register_sector(&h);
     return field_viewport_type;
 }
 
 /* --- hover marker (called by the host after a mesh pick) -------------------- */
+
+/** @brief Wheel over the viewport: in SDF-slice mode, move the slice plane
+ *         (wheel up = higher z), clamped to the bound volume. No-op in other
+ *         modes. */
+static inline void field_viewport_scroll(Entity* restrict entity, int dx, int dy) {
+    (void)dx;
+    auto ext = (Viewport*)entity->extension;
+    if (ext->mode != VP_MODE_SDF) return;
+    float nz = ext->slice_z + (float)dy;
+    if (field_viewport_volume) {
+        const float zlo = (float)field_viewport_volume->bmin.z;
+        const float zhi = (float)(field_viewport_volume->bmax.z - 1);
+        if (nz < zlo) nz = zlo;
+        if (nz > zhi) nz = zhi;
+    }
+    if (nz == ext->slice_z) return;
+    ext->slice_z = nz;
+    entity->repaint = true;
+    entity->parent->parent->repaint = true;
+}
 
 /** @brief Set the hover cross to a world point (or hide it). */
 static inline void field_viewport_set_hover(Entity* restrict entity, bool valid,
