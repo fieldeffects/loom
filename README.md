@@ -112,11 +112,21 @@ brush-radius and material sliders, applied at the picked surface point
   `sdf(centre) ≥ r − 0.6` (trilinear sample vs the extracted surface can
   differ by up to ~half a cell near the iso-zero; the headless test asserts
   the contact band).
-- **PLANE interchange**: `sfield_save/sfield_load` write the workspace as
-  `.plane` stacks (plane/plane.h, AGENTS.md §9): per z row a float32 SDF
-  slice (`sdf_z%04u.plane`, shift=5) and a uint8 material slice
-  (`mat_z%04u.plane`, shift=3); the slice index rides in the PLANE header's
-  user flags. Round-trip is cell-exact (tested).
+- **manifold interchange** (the save/load path): `sfield_save_manifold` /
+  `sfield_load_manifold` (editor/manifold_io.h) write/read a `.manifold`
+  voxel asset using the vendored manifold/ submodule format (SPEC.md):
+  folder form `loom-save.manifold/` = `manifest.scm` (manifoldscm manifest:
+  dims, axis z, palette encoding, palette = material table, cropped layer
+  rects, empty slices omitted) + `layers/NNN.plane` (PLANE shift=5 RGBA8:
+  alpha = occupancy, R = palette/material id). The exact float SDF rides in
+  `sdf/NNN.plane` slices referenced via `(meta (sdf-dir "sdf"))` — unknown
+  keys are ignored by conforming readers, so the asset stays valid for
+  other tools while our round-trip stays cell-exact. Load accepts folder
+  AND packed (`MNF1`) forms, parsed + validated with the manifold library's
+  own reader (`manifold_validate`, `manifold_image_decode`); foreign
+  occupancy-only assets get a ±0.5 cell band and a full remesh.
+  Raw PLANE stacks remain in `sfield_save/sfield_load` for the data-level
+  tests (plane/plane.h, AGENTS.md §9).
 
 ## Known tolerances and limitations
 
@@ -131,8 +141,9 @@ brush-radius and material sliders, applied at the picked surface point
   on-device.
 - The software path renders plain Lambert (no MSAA/shadows/debug modes) —
   it is the verification/fallback raster, not the target look.
-- Save/load round-trips the whole workspace (uniform slices), not
-  per-chunk deltas.
+- Save/load writes a `.manifold` asset with per-slice cropped rects (empty
+  slices omitted) + meta-referenced exact SDF slices — cell-exact round-trip
+  for our own assets; foreign occupancy-only assets load with a ±0.5 band.
 - One directional light, one shadow map; no ambient occlusion, no
   transparency (per AGENTS.md these arrive incrementally).
 
@@ -150,9 +161,9 @@ cd build\windows-clang-Release
 
 Controls: **LMB** brush (mode per toolbar), **RMB** carve, **ALT+LMB**
 rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc** quit. Toolbar: ADD/SUB/PAINT
-radio, BRUSH radius, MAT material, VIEW debug-cycle, SAVE/LOAD `.plane`
-stacks to `loom-save/`, live stats line (remesh ms, dirty chunks, triangles,
-buffer uploads, memory, ball height).
+radio, BRUSH radius, MAT material, VIEW debug-cycle, SAVE/LOAD as a
+`.manifold` asset (`loom-save.manifold/`), live stats line (remesh ms, dirty
+chunks, triangles, buffer uploads, memory, ball height).
 
 ## What is verified (and how)
 
@@ -164,6 +175,7 @@ buffer uploads, memory, ball height).
 | Same seed → byte-identical meshes | `loom-tests` determinism test |
 | Dirty-region remeshing (≤1 extract/chunk/frame, exact dirty set) | `loom-tests` |
 | PLANE save/load cell-exact + identical re-extraction | `loom-tests` |
+| `.manifold` asset round-trip cell-exact + identical re-extraction (manifold/ submodule reader + validator) | `loom --headless` checks |
 | Host integration: UI handles, brush-via-screen-pick, radio modes, ball contact, save/load, SDF slice, software render | `loom --headless` checks + `editor_headless.ppm` |
 | Timings (cold extract, dirty remesh, software raster, save) | `loom --bench` |
 

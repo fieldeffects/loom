@@ -27,6 +27,35 @@ include_directories(${CMAKE_SOURCE_DIR})
 add_library(field INTERFACE)
 target_include_directories(field INTERFACE ${CMAKE_SOURCE_DIR})
 
+# manifold — the voxel asset exchange format (submodule, consumed read-only):
+# manifoldscm manifest parser, packed .manifold container reader, validator,
+# PLANE layer decoder. The editor's SAVE/LOAD goes through this format.
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/manifold/include/manifold.h")
+    message(FATAL_ERROR
+        "Submodule 'manifold' is not initialized. Run: git submodule update --init --recursive")
+endif()
+add_library(manifold STATIC
+    manifold/src/manifoldscm.c
+    manifold/src/plane.c
+    manifold/src/manifold.c
+    cmake/msvc_compat.c          # strndup shim for the MSVC CRT (see header)
+)
+target_include_directories(manifold PUBLIC ${CMAKE_SOURCE_DIR}/manifold/include)
+set_target_properties(manifold PROPERTIES
+    C_STANDARD 23
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS ON
+)
+# The submodule calls POSIX strndup, undeclared in the MSVC CRT — force-include
+# the compat declaration on Windows (no-op elsewhere via the _MSC_VER guard).
+if(WIN32)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(manifold PRIVATE -include ${CMAKE_SOURCE_DIR}/cmake/msvc_compat.h)
+    elseif(MSVC)
+        target_compile_options(manifold PRIVATE /FI"${CMAKE_SOURCE_DIR}/cmake/msvc_compat.h")
+    endif()
+endif()
+
 # Rendering backend selection: vulkan (default) or opengl. Both implement the
 # same renderer_* interface (see field/backend/*.h).
 set(LOOM_RENDERER "vulkan" CACHE STRING "Rendering backend: vulkan or opengl")
@@ -211,9 +240,9 @@ endif()
 # Platform system libraries: m (math) and dl (dynamic loading) are Unix-only;
 # on Windows both are part of the CRT / kernel32.
 if(WIN32)
-    target_link_libraries(loom field s7 ${RENDERER_LIBS} SDL3::SDL3 Threads::Threads)
+    target_link_libraries(loom field manifold s7 ${RENDERER_LIBS} SDL3::SDL3 Threads::Threads)
 else()
-    target_link_libraries(loom field s7 ${RENDERER_LIBS} SDL3::SDL3 m dl Threads::Threads)
+    target_link_libraries(loom field manifold s7 ${RENDERER_LIBS} SDL3::SDL3 m dl Threads::Threads)
 endif()
 
 # Warning flags are GCC/Clang-specific; MSVC uses /W4 etc.

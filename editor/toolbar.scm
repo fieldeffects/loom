@@ -11,7 +11,7 @@
  |   VIEW   — cycles the debug render modes (lit/wire/normals/material/SDF/dirty);
  |            the current mode shows in the dedicated label right of the button
  |            (tb-mode-uid; the host updates it via field_set_text_data)
- |   SAVE/LOAD — write/read the volume as .plane stacks (loom-save/)
+ |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
  |#
 
 (define toolbar-id     #x200)

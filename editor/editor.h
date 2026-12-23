@@ -12,7 +12,9 @@
  * WORLD MODEL (the vertical slice):
  *   - The authoritative world is a sparse chunked SDF volume
  *     (editor/sfield.h): float SDF + material + flags per cell, 32^3
- *     chunks, lazily allocated, min/max brush composition, .plane save/load.
+ *     chunks, lazily allocated, min/max brush composition. Save/load goes
+ *     through the .manifold asset format (editor/manifold_io.h +
+ *     manifold/ submodule): manifest.scm + cropped PLANE layers.
  *   - Editing is brush stamps driven by the toolbar (ADD/SUB/PAINT radio,
  *     radius + material sliders) applied at the picked surface point.
  *   - Dirty chunks are re-extracted (CPU Naive Surface Nets,
@@ -51,6 +53,7 @@
 #include "snets.h"
 #include "viewport.h"
 #include "meshsw.h"
+#include "manifold_io.h"  /* .manifold save/load (manifold/ submodule format) */
 #if defined(LOOM_RENDERER_VULKAN)
     #include "mesh_gpu.h"   /* the mesh render path (no-op stub otherwise) */
 #endif
@@ -517,22 +520,21 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->save_btn) {
         const bool down = ed->save_btn->value[CP_COARSE] > 0.5f;
         if (down && !ed->save_btn_was) {
-#if defined(_WIN32)
-            _mkdir("loom-save");
-#else
-            mkdir("loom-save", 0755);
-#endif
-            printf("[editor] save: %s\n", sfield_save(&ed->world, "loom-save") ? "ok" : "FAILED");
+            /* .manifold folder asset (manifest.scm + PLANE layers + exact SDF) */
+            printf("[editor] save: %s\n",
+                   sfield_save_manifold(&ed->world, ed->materials, "loom-save.manifold")
+                       ? "ok (loom-save.manifold/)" : "FAILED");
         }
         ed->save_btn_was = down;
     }
     if (ed->load_btn) {
         const bool down = ed->load_btn->value[CP_COARSE] > 0.5f;
         if (down && !ed->load_btn_was) {
-            if (sfield_load(&ed->world, "loom-save"))
+            /* folder form or packed single file, both via the manifold reader */
+            if (sfield_load_manifold(&ed->world, ed->materials, "loom-save.manifold"))
                 printf("[editor] load: ok (%u chunks)\n", ed->world.chunk_count);
             else
-                printf("[editor] load: FAILED (loom-save/ present?)\n");
+                printf("[editor] load: FAILED (loom-save.manifold present?)\n");
         }
         ed->load_btn_was = down;
     }
@@ -1274,16 +1276,11 @@ static int editor_bench(uint32_t w, uint32_t h) {
                ms, w, h, (unsigned long long)ed.tri_count);
         free(zbuf);
     }
-    /* save/load round trip */
+    /* save/load round trip (manifold asset) */
     {
-#if defined(_WIN32)
-        _mkdir("loom-save");
-#else
-        mkdir("loom-save", 0755);
-#endif
         const double t0 = editor_now_dbg();
-        const bool ok = sfield_save(&ed.world, "loom-save");
-        printf("[bench] plane save   : %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
+        const bool ok = sfield_save_manifold(&ed.world, ed.materials, "loom-save.manifold");
+        printf("[bench] manifold save: %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
                ok ? "ok" : "FAILED");
     }
 
@@ -1470,17 +1467,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
               d, EDITOR_BALL_R - 0.6f, speed);
     }
 
-    /* save/load through the host path (round-trip + remesh after load) */
+    /* save/load through the host path: .manifold asset round-trip (cell-exact
+     * via the meta sdf slices) + remesh after load */
     {
-#if defined(_WIN32)
-        _mkdir("loom-save");
-#else
-        mkdir("loom-save", 0755);
-#endif
-        CHECK(sfield_save(&ed.world, "loom-save"), "host save wrote loom-save/*.plane");
+        CHECK(sfield_save_manifold(&ed.world, ed.materials, "loom-save.manifold"),
+              "host save wrote loom-save.manifold/");
         SField check;
         sfield_init(&check, 32, ed.world.bmin, ed.world.bmax);
-        CHECK(sfield_load(&check, "loom-save"), "host load read it back");
+        CHECK(sfield_load_manifold(&check, ed.materials, "loom-save.manifold"),
+              "host load read it back (manifold reader + validator)");
         bool same = true;
         for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z && same; ++z)
             for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && same; ++y)
@@ -1488,7 +1483,21 @@ static int editor_headless(uint32_t w, uint32_t h) {
                     if (sfield_get_sdf(&ed.world, x, y, z) != sfield_get_sdf(&check, x, y, z) ||
                         sfield_get_mat(&ed.world, x, y, z) != sfield_get_mat(&check, x, y, z))
                         same = false;
-        CHECK(same, "save/load round-trip is cell-exact");
+        CHECK(same, "manifold save/load round-trip is cell-exact");
+        /* remesh the loaded copy and compare triangle counts */
+        for (uint32_t i = 0; i < check.chunk_count; ++i) check.chunks[i].dirty = true;
+        SNetsCtx cctx;
+        snets_ctx_init(&cctx, check.chunk);
+        SNMesh* cm = calloc(check.chunk_count, sizeof(SNMesh));
+        for (uint32_t i = 0; i < check.chunk_count; ++i)
+            if (check.chunks[i].dirty) snets_extract(&check, i, &cctx, &cm[i]);
+        uint64_t tris = 0;
+        for (uint32_t i = 0; i < check.chunk_count; ++i) tris += cm[i].tri_count;
+        CHECK(tris == ed.tri_count, "loaded volume re-extracts identically (%llu vs %llu tris)",
+              (unsigned long long)tris, (unsigned long long)ed.tri_count);
+        for (uint32_t i = 0; i < check.chunk_count; ++i) free(cm[i].v);
+        free(cm);
+        snets_ctx_free(&cctx);
         sfield_free(&check);
     }
 

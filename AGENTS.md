@@ -300,6 +300,7 @@ The in-house container for engine-internal runtime and tooling data is **PLANE**
 - No magic, no version, no compression; interpretation lives in flags and filename conventions (`fog_mask.plane`).
 - Uses: paint RGBA8 (shift=5), 1-bit masks (shift=0), palette indices (shift=2/3), voxel ID maps. Volume data = a **stack of `.plane` files**, which is the field pipeline's interchange form.
 - `plane.h` (single-header C, zero-copy load) is the loader; large painted assets stay PNG-compressed on disk.
+- **manifold** (the `manifold/` submodule, consumed read-only) is the voxel **asset exchange** container layered on PLANE: a `.manifold` asset = a manifoldscm manifest (`manifest.scm`, restricted Scheme) + cropped PLANE layer images (RGBA8, alpha = occupancy). Folder form is canonical for authoring/VC; packed single-file form (`MNF1` magic) is the built artifact. Engine save/load of editable volumes goes through manifold (see `editor/manifold_io.h`); raw `.plane` stacks remain the field pipeline's low-level interchange.
 
 Tooling (importers, field sculpting, stack builders) is engine scope. Authoring environments (MagicaVoxel/Avoyd blueprints, painted art) are upstream of the pipeline and not the engine's concern.
 
