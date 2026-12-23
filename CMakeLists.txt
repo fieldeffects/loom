@@ -108,9 +108,6 @@ elseif(LOOM_RENDERER STREQUAL "vulkan")
         ${SHADER_DIR}/layer.frag
         ${SHADER_DIR}/line.vert
         ${SHADER_DIR}/line.frag
-        ${SHADER_DIR}/splat.comp
-        ${SHADER_DIR}/splat.vert
-        ${SHADER_DIR}/splat.frag
     )
     set(SHADER_OUTPUTS "")
     foreach(SHADER ${SHADER_SOURCES})

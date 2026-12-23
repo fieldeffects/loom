@@ -26,14 +26,13 @@
 
 #include "../field/field.h"
 #include "voxel.h"
-#include "splat.h"
 #include "prof.h"
 
 #include <math.h>
 #include <string.h>
 
 /** @brief Pick-buffer value meaning "no voxel at this pixel". */
-#define FIELD_VIEWPORT_PICK_NONE SPLAT_PICK_NONE
+#define FIELD_VIEWPORT_PICK_NONE 0xFFFFFFFFu
 
 /** @brief Face ids recorded in the pick buffer (add-offset direction).
  *         Which side faces are drawn depends on the view yaw — see
@@ -47,13 +46,12 @@ typedef enum {
     VP_FACE_LIMIT
 } ViewportFace;
 
-/** @brief Isometric projection scales (pixels per world unit). Aliased to the
- *         canonical values in splat.h so face picking and the splat projection
- *         share one definition. HS/VS/ES chosen so the view-ray depth key
- *         x + y + (2*VS/ES)*z is exactly x+y+z. */
-#define VP_HS SPLAT_ISO_HS
-#define VP_VS SPLAT_ISO_VS
-#define VP_ES SPLAT_ISO_ES
+/** @brief Isometric projection scales (pixels per world unit). HS/VS/ES are
+ *         chosen so the view-ray depth key x + y + (2*VS/ES)*z is exactly
+ *         x+y+z. Pick math and projection share these definitions. */
+#define VP_HS 12.0f
+#define VP_VS 6.0f
+#define VP_ES 12.0f
 
 /** @brief Viewport background (opaque, drawn over the BG grid). */
 #define VP_BACKGROUND 0x11161CFF
@@ -92,26 +90,17 @@ typedef struct Viewport {
     /* Edit bounds (inclusive min, exclusive max) — the editor clips edits. */
     int32_t bx0, by0, bz0, bx1, by1, bz1;
 
-    /* Gaussian-splat render option (editor/splat.h): splats are a render-only
-     * cache over the voxel world, rebuilt per dirty chunk. splat_gpu=true
-     * means the host composites the splats on the GPU compute path, so this
-     * draw only fills the pick buffer (the visible raster happens in the host). */
-    SplatCache* splats;
-    bool        splat_mode;
-    bool        splat_gpu;
-    uint32_t    splat_rev;  ///< splat cache revision already stamped into pick
     uint32_t    hover_px_l, hover_px_t, hover_px_r, hover_px_b;  ///< last hover stamp in FG
     bool        hover_px_valid;
 
     /* Scene signature of the last FULL NG draw. When a repaint finds view,
-     * world revision, size and render mode unchanged, the scene pixels are
-     * already on the texture: skip the rebuild and only update the FG hover
-     * rect (plain mouse movement must not cost a fullscreen redraw+upload). */
+     * world revision and size unchanged, the scene pixels are already on
+     * the texture: skip the rebuild and only update the FG hover rect
+     * (plain mouse movement must not cost a fullscreen redraw+upload). */
     bool     sig_valid;
     uint32_t sig_w, sig_h;
     float    sig_rot, sig_zoom, sig_pan_x, sig_pan_y;
     uint64_t sig_world_rev;
-    bool     sig_splat, sig_splat_gpu;
 } Viewport;
 
 /** @brief The world bound to viewport entities (set once before creation). */
@@ -124,42 +113,27 @@ static Entity* field_viewport_entity = nullptr;
 /** @brief Bind the world all viewport entities display. */
 static inline void field_viewport_bind_world(VoxelWorld* w) { field_viewport_world = w; }
 
-/** @brief Force the next draw to be a FULL scene rebuild (view/world/size
- *         signature is invalidated). Used when a render parameter that is not
- *         part of the view transform changes — e.g. the splat blur slider. */
-static inline void field_viewport_invalidate(Entity* restrict entity) {
-    auto ext = (Viewport*)entity->extension;
-    ext->sig_valid = false;
-    entity->repaint = true;
-    entity->parent->parent->repaint = true;
-}
-
 /** @brief The registered viewport entity, or nullptr. */
 [[nodiscard]] static inline Entity* field_viewport_get(void) { return field_viewport_entity; }
 
-/** @brief Attach the render-only splat cache and set the render mode.
- *         @p gpu=true when the host composites splats on the GPU compute
- *         path (editor/splat_gpu.h); the viewport then only pick-stamps. */
-static inline void field_viewport_set_splat(Entity* restrict entity, SplatCache* cache,
-                                            bool mode, bool gpu) {
-    auto ext = (Viewport*)entity->extension;
-    ext->splats = cache;
-    ext->splat_mode = mode;
-    ext->splat_gpu = gpu;
-    ext->splat_rev = UINT32_MAX;   /* force a pick re-stamp on the next draw */
-    entity->repaint = true;
-    entity->parent->parent->repaint = true;
-}
-
-/** @brief Material palette: colour per material id (0 = empty, unused).
- *         Canonical table lives in splat.h (shared with the splat cache). */
+/** @brief Material palette: colour per material id (0 = empty, unused). */
 [[nodiscard]] static inline uint32_t field_viewport_palette(uint8_t mat) {
-    return splat_palette(mat);
+    static const uint32_t palette[] = {
+        0x00000000,   /* 0 = empty */
+        0xE08BD0FF,   /* 1 = biolume pink */
+        0xC3E88DFF,   /* 2 = green */
+        0x82AAFFFF,   /* 3 = blue */
+        0xFFCB6BFF,   /* 4 = amber */
+    };
+    return palette[mat < 5 ? mat : 1];
 }
 
 /** @brief Multiply the RGB channels of a 0xRRGGBBAA colour, keep alpha. */
 [[nodiscard]] static inline uint32_t field_viewport_shade(uint32_t c, float f) {
-    return splat_shade(c, f);
+    uint32_t r = (uint32_t)(((c >> 24) & 0xFF) * f) & 0xFF;
+    uint32_t g = (uint32_t)(((c >> 16) & 0xFF) * f) & 0xFF;
+    uint32_t b = (uint32_t)(((c >>  8) & 0xFF) * f) & 0xFF;
+    return (r << 24) | (g << 16) | (b << 8) | (c & 0xFF);
 }
 
 /** @brief Cached view transform: cosf/sinf(rot) and the projection origin,
@@ -216,10 +190,6 @@ static void* field_viewport_create(Entity* restrict entity, const SectorDescript
     ext->zoom = 1.0f;
     ext->pan_x = 0.0f;
     ext->pan_y = 0.0f;
-    ext->splats = nullptr;
-    ext->splat_mode = false;
-    ext->splat_gpu = false;
-    ext->splat_rev = 0;
     ext->hover_px_valid = false;
     field_viewport_entity = entity;
     return ext;
@@ -402,15 +372,6 @@ static void field_viewport_face_quad_t(const ViewTrig* restrict t, VoxelCoord c,
     }
 }
 
-/** @brief Compute the 4 screen-space corners of a voxel face (cold path:
- *         builds the ViewTrig itself). */
-static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c, int face,
-                                     float p[4][2]) {
-    ViewTrig t;
-    field_viewport_trig(entity, &t);
-    field_viewport_face_quad_t(&t, c, face, p);
-}
-
 /** @brief Per-face shade (top brightest; negative sides darker). */
 [[nodiscard]] static inline float field_viewport_face_shade(int face) {
     switch (face) {
@@ -423,15 +384,42 @@ static void field_viewport_face_quad(const Entity* restrict entity, VoxelCoord c
     }
 }
 
+/**
+ * @brief LSD radix sort of packed 64-bit keys (8 passes × 8 bits, 256-bucket
+ *        histogram on the stack). Stable, allocation-free besides @p tmp,
+ *        and re-entrant. Sorts ascending by the full 64-bit value
+ *        (quantized key << 32 | index), so ties fall back to ascending index.
+ */
+static void field_viewport_radix_sort_u64(uint64_t* restrict keys, uint32_t n,
+                                          uint64_t* restrict tmp) {
+    if (n < 2) return;
+    uint32_t count[256];
+    for (int pass = 0; pass < 8; ++pass) {
+        const unsigned shift = (unsigned)pass * 8u;
+        memset(count, 0, sizeof(count));
+        for (uint32_t i = 0; i < n; ++i)
+            ++count[(keys[i] >> shift) & 0xFFu];
+        uint32_t sum = 0;
+        for (int b = 0; b < 256; ++b) {
+            const uint32_t c = count[b];
+            count[b] = sum;
+            sum += c;
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            tmp[count[(keys[i] >> shift) & 0xFFu]++] = keys[i];
+        memcpy(keys, tmp, (size_t)n * sizeof(uint64_t));
+    }
+}
+
 /** @brief Sector draw: paint background, ground grid, sorted voxel faces into
  *         the NG layer, filling the pick buffer; then re-flag every other
  *         entity so panels drawn after this node stay on top in NG.
  *
  *         A repaint whose scene signature (view transform, world revision,
- *         size, render mode) matches the last full draw skips the whole NG
- *         rebuild — the pixels are already on the texture — and only
- *         updates the FG hover rect. That is what makes plain mouse movement
- *         cheap: no fullscreen redraw, no fullscreen NG upload. */
+ *         size) matches the last full draw skips the whole NG rebuild — the
+ *         pixels are already on the texture — and only updates the FG hover
+ *         rect. That is what makes plain mouse movement cheap: no fullscreen
+ *         redraw, no fullscreen NG upload. */
 static void field_viewport_draw(Entity* restrict entity) {
     auto field = entity->parent->parent;
     auto ext = (Viewport*)entity->extension;
@@ -443,13 +431,10 @@ static void field_viewport_draw(Entity* restrict entity) {
     ViewTrig vt;
     field_viewport_trig(entity, &vt);
 
-    const bool splat_branch   = ext->splat_mode && ext->splats;
-    const bool splat_gpu_mode = splat_branch && ext->splat_gpu;
     const bool full = !ext->sig_valid ||
                       ext->sig_w != entity->width || ext->sig_h != entity->height ||
                       ext->sig_rot != ext->rot || ext->sig_zoom != ext->zoom ||
                       ext->sig_pan_x != ext->pan_x || ext->sig_pan_y != ext->pan_y ||
-                      ext->sig_splat != splat_branch || ext->sig_splat_gpu != splat_gpu_mode ||
                       (w && ext->sig_world_rev != w->revision);
 
     if (full) {
@@ -460,18 +445,14 @@ static void field_viewport_draw(Entity* restrict entity) {
         ext->sig_zoom      = ext->zoom;
         ext->sig_pan_x     = ext->pan_x;
         ext->sig_pan_y     = ext->pan_y;
-        ext->sig_splat     = splat_branch;
-        ext->sig_splat_gpu = splat_gpu_mode;
         ext->sig_world_rev = w ? w->revision : 0;
 
         { LOOM_ZONE("vp:bg_grid");
         /* Opaque viewport background over the BG grid (fast direct fill). */
         field_viewport_fill_rect(layer, b, VP_BACKGROUND);
 
-        /* Clear pick buffer. In GPU-splat mode the pick stamp below clears it
-         * itself — and only when the splat cache was rebuilt, so hover-only
-         * repaints don't wipe picking. */
-        if (ext->pick && !splat_gpu_mode)
+        /* Clear pick buffer. */
+        if (ext->pick)
             memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
 
         /* Ground grid on the z = 0 plane (no picking) — fast 1px lines; the
@@ -492,42 +473,6 @@ static void field_viewport_draw(Entity* restrict entity) {
         }
         LOOM_ZONE_END(); }
 
-        if (splat_branch) {
-            /* Gaussian-splat render path (editor/splat.h): the splat cache is
-             * regenerated per dirty chunk, projected with the same affine iso
-             * transform, sorted front-to-back on the single view-depth axis and
-             * bucketed into 16×16 tiles. With no GPU splat path the CPU raster
-             * composites the soft Gaussians straight into NG; with one, the host
-             * dispatches them on the compute path and this draw only pick-stamps. */
-            SplatView v = {
-                .rot = ext->rot, .zoom = ext->zoom,
-                .pan_x = ext->pan_x, .pan_y = ext->pan_y,
-                .ox = vt.ox, .oy = vt.oy,
-                .blur = ext->splats->blur,
-            };
-            { LOOM_ZONE("vp:splat_build");
-            splat_render_build(ext->splats, &v, field->width, field->height);
-            LOOM_ZONE_END(); }
-            if (splat_gpu_mode) {
-                /* GPU path: the compute shader does the visible raster; here we
-                 * only re-stamp the pick buffer when the splat cache actually
-                 * changed (edit or view change). Hover-only repaints keep the
-                 * previous pick — re-stamping costs ~6 ms at horde scale. */
-                if (ext->splats->revision != ext->splat_rev) {
-                    ext->splat_rev = ext->splats->revision;
-                    if (ext->pick)
-                        memset(ext->pick, 0xFF, (size_t)ext->pick_cap * sizeof(uint32_t));
-                    { LOOM_ZONE("vp:splat_pick");
-                    splat_pick_stamp(ext->splats, b, ext->pick, ext->pick_face, ext->pick_cap);
-                    LOOM_ZONE_END(); }
-                }
-            } else {
-                /* CPU raster path: NG was cleared above, so re-composite every draw. */
-                { LOOM_ZONE("vp:splat_raster");
-                splat_raster_cpu(ext->splats, layer, b, ext->pick, ext->pick_face, ext->pick_cap);
-                LOOM_ZONE_END(); }
-            }
-        } else {
         /* Collect occupied cells inside the edit bounds. Iterate only the world's
          * allocated chunks overlapping the bounds (direct array reads) instead of
          * probing the chunk hash for every cell in the bounds volume. Per cell we
@@ -606,7 +551,7 @@ static void field_viewport_draw(Entity* restrict entity) {
             for (uint32_t i = 0; i < ext->cell_count; ++i)
                 ext->keyf[i] = ((uint64_t)(uint32_t)((ext->key[i] - kmin) * kscale) << 32) | i;
             uint64_t* tmp = malloc((size_t)ext->cell_count * sizeof(uint64_t));
-            splat_radix_sort_u64(ext->keyf, ext->cell_count, tmp);
+            field_viewport_radix_sort_u64(ext->keyf, ext->cell_count, tmp);
             free(tmp);
             LOOM_ZONE_END(); }
 
@@ -639,7 +584,6 @@ static void field_viewport_draw(Entity* restrict entity) {
             }
             LOOM_ZONE_END(); }
         }
-        } /* splat_branch ? splats : face quads */
     } /* full */
 
     /* Hover highlight (selection cursor): a picked voxel gets its
@@ -770,12 +714,7 @@ static inline uint32_t field_viewport_register(Field* field) {
     const uint32_t li = (uint32_t)(sy - entity->bounds.t) * (entity->bounds.r - entity->bounds.l + 1)
                       + (uint32_t)(sx - entity->bounds.l);
     if (li >= ext->pick_cap || ext->pick[li] == FIELD_VIEWPORT_PICK_NONE) return false;
-    if (ext->splat_mode && ext->splats && ext->pick[li] < ext->splats->all_count) {
-        const Splat* s = &ext->splats->all[ext->pick[li]];
-        *out = (VoxelCoord){ s->cx, s->cy, s->cz };
-    } else {
-        *out = ext->cell[ext->pick[li]];
-    }
+    *out = ext->cell[ext->pick[li]];
     if (face) *face = ext->pick_face[li];
     return true;
 }

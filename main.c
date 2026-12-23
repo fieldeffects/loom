@@ -6,7 +6,7 @@
  *   loom --headless     self-test: voxel world + pick/add/delete + software
  *                       render to editor_headless.ppm (no window needed)
  *   loom --bench        headless frame-pipeline benchmark (rotate/hover/paint
- *                       drags, face + splat mode; see editor/editor.h)
+ *                       drags; see editor/editor.h)
  */
 #include <stdlib.h>
 #include <string.h>

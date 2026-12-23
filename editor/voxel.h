@@ -199,8 +199,8 @@ static inline void voxel_set(VoxelWorld* w, int32_t x, int32_t y, int32_t z, uin
     }
     VoxelCoord lc = voxel_local_coord(x, y, z);
     w->chunks[ci].material[voxel_chunk_index(lc.x, lc.y, lc.z)] = material;
-    /* The edited chunk is always dirty — derived data (splat cache, later SDF
-     * recompute) rebuilds per dirty region (AGENTS.md 4.3). */
+    /* The edited chunk is always dirty — derived data (later SDF recompute)
+     * rebuilds per dirty region (AGENTS.md 4.3). */
     w->chunks[ci].dirty = true;
 
     /* Boundary edits dirty the neighbour chunk across the face, so derived

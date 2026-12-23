@@ -217,28 +217,17 @@ the backend; layer textures are uploaded with `renderer_upload_layer` /
 
 - `./loom --headless` — no window/GPU: builds the UI **through the s7 layout**,
   runs the voxel/pick/edit self-tests, composites one frame in software and
-  writes `editor_headless.ppm`. All checks must pass. The headless suite also
-  covers the toolbar's **gaussian splats** checkbox (`editor-splat-uid` in
-  `editor/init.scm`): toggling it switches the viewport between hard voxel
-  faces and the soft Gaussian cloud (editor/splat.h), and the tests check the
-  splat cache (one splat per iso-zero surface face), splat normals, picking
-  in splat mode, and that the surface is densely covered (not spotty).
+  writes `editor_headless.ppm`. All checks must pass.
 - Interactive debug hooks (env-gated, in `editor/editor.h`, `main.c`):
-  `LOOM_TEST_CLICK=x,y,LMB|RMB` injects a click after presented frame 2
-  (e.g. `LOOM_TEST_CLICK=352,28,LMB` clicks the splat checkbox);
-  `LOOM_TEST_SPLAT_ON_AT=<frame>` / `LOOM_TEST_SPLAT_OFF_AT=<frame>` drive the
-  splat checkbox directly (window-size independent);
+  `LOOM_TEST_CLICK=x,y,LMB|RMB` injects a click after presented frame 2;
   `LOOM_TEST_BLOB=WxHxD` paints a W×H×D voxel box at (8,8,0) at frame 2
-  (load-test the splat path at horde scale); `LOOM_WIN=WxH` overrides the
+  (load-test rendering at scale); `LOOM_WIN=WxH` overrides the
   window size; `LOOM_TEST_WIGGLE=1` drag-paints in a circle for frames 3..300;
   `LOOM_TEST_VIEW=rot,zoom,panx,pany` sets the viewport transform;
   `LOOM_PROFILE=1` prints per-phase ms every 30 frames;
   `LOOM_DUMP_FRAME=path` writes the composited layers to PPM every frame.
 - stderr logs: `[input] press …` per click (includes `pressed_vp`, occupied
-  count), `[render] presented #N` every 60 frames, `[editor] render mode: …`
-  when the splat checkbox flips, `[splat] GPU compute path: …` on the first
-  compute dispatch (Vulkan backend only — the OpenGL backend and `--headless`
-  rasterize the same splats on the CPU).
+  count), `[render] presented #N` every 60 frames.
 
 ---
 

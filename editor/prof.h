@@ -13,12 +13,10 @@
  *
  * Zone placement (frame-pipeline Phase 0 instrumentation):
  *   editor.h   — per-frame: field_draw_scene, editor_upload_dirty,
- *                renderer_begin_frame, splat_gpu_frame, render_pass, present;
+ *                renderer_begin_frame, render_pass, present;
  *                per input event: cursor_at, drag:rotate/scale/pan/paint
  *   viewport.h — inside field_viewport_draw: vp:bg_grid, vp:collect, vp:sort,
- *                vp:faces, vp:hover, vp:splat_build, vp:splat_pick/raster
- *   splat.h    — inside splat_render_build: splat:sync, splat:project,
- *                splat:sort, splat:bucket; splat:chunk_rebuild per dirty chunk
+ *                vp:faces, vp:hover
  */
 #pragma once
 
