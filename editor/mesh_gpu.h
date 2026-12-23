@@ -108,6 +108,7 @@ typedef struct {
     uint32_t w, h;
     uint32_t diag_done;   ///< one-shot first-frame diagnostic printed
     uint32_t nosnclip;    ///< LOOM_MESH_NOSNCLIP: composite everywhere (debug)
+    uint32_t frame_no;    ///< mesh frames presented (dump trigger)
 
     /* shared mesh descriptor: UBO (0) + shadow sampler (1) */
     VkDescriptorSetLayout dsl;
@@ -842,6 +843,95 @@ static uint32_t mesh_gpu_upload(RendererContext* restrict ctx, MeshGpu* restrict
     return 1;
 }
 
+/** @brief Copy a 2D RGBA8 image to a host buffer and write it as a PPM.
+ *         Calls vkDeviceWaitIdle first so the content is settled. */
+static void mesh_gpu_dump_image(RendererContext* restrict ctx, VkImage img,
+                                uint32_t w, uint32_t h, const char* restrict path,
+                                const char* restrict tag) {
+    vkDeviceWaitIdle(ctx->device);
+    const VkDeviceSize size = (VkDeviceSize)w * h * 4;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* map = nullptr;
+    if (!mesh_gpu_buffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf, &mem, &map))
+        { fprintf(stderr, "[mesh] dump: buffer alloc failed\n"); return; }
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = ctx->command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer dcmd;
+    if (vkAllocateCommandBuffers(ctx->device, &cai, &dcmd) != VK_SUCCESS) return;
+    vkBeginCommandBuffer(dcmd, &(VkCommandBufferBeginInfo){
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT });
+    VkImageMemoryBarrier to_src = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(dcmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+    VkBufferImageCopy region = {
+        .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 }, .imageExtent = { w, h, 1 },
+    };
+    vkCmdCopyImageToBuffer(dcmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &region);
+    VkImageMemoryBarrier to_shader = to_src;
+    to_shader.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(dcmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_shader);
+    vkEndCommandBuffer(dcmd);
+    VkFence fence;
+    vkCreateFence(ctx->device, &(VkFenceCreateInfo){ .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO },
+                  nullptr, &fence);
+    vkQueueSubmit(ctx->graphics_queue, 1, &(VkSubmitInfo){
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &dcmd },
+        fence);
+    vkWaitForFences(ctx->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(ctx->device, fence, nullptr);
+    vkFreeCommandBuffers(ctx->device, ctx->command_pool, 1, &dcmd);
+
+    uint64_t nonzero = 0;
+    const uint8_t* px = (const uint8_t*)map;
+    for (uint32_t i = 0; i < w * h; ++i)
+        if (px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2] || px[i * 4 + 3]) ++nonzero;
+    const uint8_t* c = px + (size_t)(h / 2 * w + w / 2) * 4;
+    fprintf(stderr, "[mesh] dump %s: %llu/%u px non-zero, center RGBA=(%u,%u,%u,%u)\n",
+            tag, (unsigned long long)nonzero, w * h, c[0], c[1], c[2], c[3]);
+    FILE* fp = fopen(path, "wb");
+    if (fp) {
+        fprintf(fp, "P6\n%u %u\n255\n", w, h);
+        for (uint32_t i = 0; i < w * h; ++i)
+            fwrite(px + (size_t)i * 4, 1, 3, fp);
+        fclose(fp);
+    }
+    vkUnmapMemory(ctx->device, mem);
+    vkDestroyBuffer(ctx->device, buf, nullptr);
+    vkFreeMemory(ctx->device, mem, nullptr);
+}
+
+/**
+ * @brief Read back the resolved offscreen mesh image + the GPU SN stencil
+ *        layer and write PPMs. Debug tool (LOOM_MESH_DUMP=1): proves
+ *        whether the mesh pass rendered (mesh_resolve.ppm) and what the
+ *        overlay's clip input looks like on-device (mesh_sn.ppm).
+ */
+static void mesh_gpu_dump_resolve(MeshGpu* restrict g, RendererContext* restrict ctx,
+                                  const char* restrict path) {
+    mesh_gpu_dump_image(ctx, g->resolve_img, g->w, g->h, path, "resolve");
+    mesh_gpu_dump_image(ctx, ctx->layers[5].image, g->w, g->h, "mesh_sn.ppm", "sn-layer");
+}
+
 /**
  * @brief One frame's mesh work: upload changed buffers, shadow pass, mesh
  *        pass. Records into the CURRENT command buffer — call after
@@ -863,6 +953,15 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     VkCommandBuffer cmd = ctx->command_buffers[f];
     mesh_gpu_retire_tick(ctx, g);
     g->time += 1.0 / 60.0;
+
+    /* LOOM_MESH_DUMP=1: on the 4th frame, read back the resolved offscreen
+     * image and write it as a PPM — splits "mesh pass rendered nothing"
+     * from "overlay/composite dropped it". Done with its own one-time command
+     * buffer BEFORE this frame's mesh pass is recorded (the image still
+     * holds last frame's render). */
+    if (g->frame_no == 3 && getenv("LOOM_MESH_DUMP"))
+        mesh_gpu_dump_resolve(g, ctx, "mesh_resolve.ppm");
+    ++g->frame_no;
 
     /* --- UBO --- */
     MeshUBO* ubo = (MeshUBO*)g->ubo_map[f];
@@ -1073,6 +1172,7 @@ static void mesh_gpu_draw(MeshGpu* restrict g, RendererContext* restrict ctx,
 static void mesh_gpu_resize(MeshGpu* restrict g, RendererContext* restrict ctx,
                             uint32_t w, uint32_t h) {
     if (!g->ok) return;
+    if (w == g->w && h == g->h) return;   /* startup sends a same-size event */
     vkDeviceWaitIdle(ctx->device);
     if (!mesh_gpu_create_targets(g, ctx, w, h)) {
         fprintf(stderr, "[mesh] offscreen resize failed — mesh path disabled\n");

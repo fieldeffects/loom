@@ -183,6 +183,13 @@ expected node index, triangle count and GPU-path status):
 - `LOOM_MESH_NOSNCLIP=1` — composite the mesh overlay everywhere, without
   the viewport-node SN clip. Meshes appear → the SN stencil content is the
   fault; still blank → the offscreen mesh pass.
+- `LOOM_MESH_DUMP=1` — on the 4th frame, read back the offscreen resolved
+  mesh image and write `mesh_resolve.ppm`. World visible in the PPM → the
+  mesh pass rendered fine and the overlay composite is the fault; empty
+  PPM → the mesh pass itself produced nothing.
+
+Console output is unbuffered, so a crash never swallows the startup
+lines (`[editor] startup`, `[mesh] GPU path ready…`, `[mesh] probe: …`).
 
 ## Repository map (slice-relevant)
 

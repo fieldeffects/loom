@@ -13,3 +13,5 @@ cmake-build-asan-gl
 shaders/*.spv
 editor_headless.ppm
 loom-save/
+mesh_resolve.ppm
+mesh_sn.ppm

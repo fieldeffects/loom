@@ -13,6 +13,8 @@
 #include "editor/editor.h"
 
 int main(int argc, char** argv) {
+    /* unbuffered stdout: a crash mid-run must not swallow diagnostics */
+    setvbuf(stdout, NULL, _IONBF, 0);
     /* Debug hook: LOOM_WIN=WxH overrides the editor window size (testing). */
     uint32_t w = EDITOR_WIDTH, h = EDITOR_HEIGHT;
     const char* sz = getenv("LOOM_WIN");

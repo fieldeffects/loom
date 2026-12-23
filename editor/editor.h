@@ -307,11 +307,13 @@ static void editor_read_tuning(Editor* restrict ed) {
  *        the handles the host drives directly.
  */
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
+    fprintf(stderr, "[editor] build_ui: field\n");
     Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
     ed->field = f;
     const uint32_t vp_type = field_viewport_register(f);
     field_viewport_bind_volume(&ed->world);
 
+    fprintf(stderr, "[editor] build_ui: s7\n");
     s7_scheme* s7 = s7_init();
     ed->s7 = s7;
     field_s7_bind(s7, f);   /* *field*, constants, create-node / place-node / load-module / … */
@@ -665,6 +667,7 @@ static void editor_apply_view_drag(Editor* restrict ed, int fx, int fy) {
  *         LOOM_TEST_WIGGLE debug hook). */
 static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
     LOOM_ZONE("cursor_at");
+    if (!ed->field) return;   /* startup events before build_ui */
     ed->input_dirty = true;
     if (ed->field->drag || ed->field->pressed)
         field_hit_test_drag(ed->field, fx, fy);
@@ -753,6 +756,7 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             break;
         }
         case SDL_EVENT_MOUSE_MOTION: {
+            if (!ed->field) break;   /* events can arrive before build_ui */
             int fx, fy;
             editor_window_to_field(ed, ed->window, e->motion.x, e->motion.y, &fx, &fy);
             editor_cursor_at(ed, fx, fy);
@@ -760,6 +764,7 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
+            if (!ed->field) break;
             ed->input_dirty = true;
             int fx, fy;
             editor_window_to_field(ed, ed->window, e->button.x, e->button.y, &fx, &fy);
@@ -772,6 +777,7 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             break;
         }
         case SDL_EVENT_MOUSE_WHEEL: {
+            if (!ed->field) break;
             ed->input_dirty = true;
             int fx, fy;
             editor_window_to_field(ed, ed->window, e->wheel.x, e->wheel.y, &fx, &fy);
@@ -875,10 +881,15 @@ static int editor_write_ppm(const Frame* restrict f, const char* path);
 
 /** @brief Run the interactive editor window. Returns the process exit code. */
 static int editor_run(uint32_t w, uint32_t h) {
+    /* unbuffered stdout: if the process dies mid-frame, the diagnostic
+     * prints must still be on the console */
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    fprintf(stderr, "[editor] startup %ux%u\n", w, h);
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "[editor] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    fprintf(stderr, "[editor] SDL_Init ok\n");
 #if defined(LOOM_RENDERER_OPENGL)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -900,6 +911,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
 
     ed.window = SDL_CreateWindow("loom — mesh slice", (int)w, (int)h, flags);
+    fprintf(stderr, "[editor] window: %s\n", ed.window ? "ok" : SDL_GetError());
     if (!ed.window) {
         fprintf(stderr, "[editor] SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -924,7 +936,9 @@ static int editor_run(uint32_t w, uint32_t h) {
     }
 
     editor_build_ui(&ed, w, h);
+    fprintf(stderr, "[editor] build_ui returned\n");
     editor_world_init(&ed);
+    fprintf(stderr, "[editor] world ready\n");
     printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d)\n",
            ed.world.chunk_count, ed.world.chunk, ed.world.bmin.x, ed.world.bmax.x);
 
@@ -936,6 +950,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     }
     printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB carve, Esc quit\n",
            EDITOR_RENDERER_NAME, w, h);
+    fprintf(stderr, "[editor] renderer_init ok\n");
     editor_upload_all(&ed);
 
 #if defined(LOOM_RENDERER_VULKAN)
@@ -1112,6 +1127,8 @@ static int editor_run(uint32_t w, uint32_t h) {
             LOOM_ZONE("present");
             renderer_end_frame(&ed.renderer, image_index);
             LOOM_ZONE_END();
+            if (frame_no == 1)
+                fprintf(stderr, "[editor] first frame presented\n");
         }
         next_frame = editor_now() + frame_interval;
         if (prof) {
