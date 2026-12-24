@@ -110,7 +110,7 @@ itself (`(height − 8)/2` = 1 px) — no manual text offset. `ui-row-pitch` =
 row height + gap. Placement helpers:
 `ui-row`, `ui-ctrl-x`, `ui-next-x`; composite controls:
 `ui-text`, `ui-check-label`, `ui-slider-at`, `ui-label-slider`, `ui-button`.
-Node scripts (`viewport.scm`, `toolbar.scm`, `terragen.scm`) derive every
+Node scripts (`viewport.scm`, `toolbar.scm`, `terragen.scm`, `lights.scm`) derive every
 `Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
 name are content widths expressed as grid multiples (e.g.
 `(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the

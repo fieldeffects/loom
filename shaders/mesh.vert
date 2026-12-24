@@ -15,8 +15,10 @@ layout(set = 0, binding = 0) uniform UBO {
     mat4  light_vp;
     vec4  sun;        /* xyz: unit dir toward the light, w: intensity */
     vec4  view;       /* xyz: camera forward (into the screen), w: unused */
-    vec4  params;     /* x: ambient, y: debug mode, z: time, w: unused */
+    vec4  params;     /* x: ambient, y: debug mode, z: time, w: point-light count */
     vec4  mats[8];    /* per material: rgb albedo, a: roughness */
+    vec4  points[4];  /* per point light: xyz world position, w intensity */
+    vec4  pcols[4];   /* per point light: rgb colour */
 } ubo;
 
 layout(push_constant) uniform PC {

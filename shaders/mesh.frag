@@ -3,6 +3,8 @@
  * chunk surfaces and regular meshes (the whole point: one code path).
  *
  *   diffuse  = albedo * (ambient + sun * NdotL * shadow)
+ *            + sum over point lights of albedo * pcol * NdotL * attenuation
+ *              (point lights are unshadowed for now)
  *   specular = Blinn-Phong scaled by (1 - roughness), metal tinted
  *   + 3x3 PCF shadows from the directional shadow map
  *   + triplanar procedural micro-detail from world position (no texture
@@ -18,8 +20,10 @@ layout(set = 0, binding = 0) uniform UBO {
     mat4  light_vp;
     vec4  sun;
     vec4  view;
-    vec4  params;     /* x ambient, y mode, z time, w unused */
+    vec4  params;     /* x ambient, y mode, z time, w point-light count */
     vec4  mats[8];
+    vec4  points[4];  /* xyz world position, w intensity */
+    vec4  pcols[4];   /* rgb colour */
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D shadowTex;
@@ -102,6 +106,15 @@ void main() {
 
     float amb = ubo.params.x;
     vec3 diffuse = albedo * (amb + ndl * ubo.sun.w * shadow);
+
+    /* point lights (LIGHTS panel): unshadowed, distance-attenuated Lambert */
+    uint pcount = uint(ubo.params.w + 0.5);
+    for (uint i = 0u; i < pcount && i < 4u; ++i) {
+        vec3 toL = ubo.points[i].xyz - vWorld;
+        float d = length(toL);
+        float att = ubo.points[i].w / (1.0 + 0.02 * d * d);
+        diffuse += albedo * ubo.pcols[i].rgb * max(dot(n, toL / max(d, 1e-4)), 0.0) * att;
+    }
 
     /* Blinn-Phong specular: roughness 0 -> sharp, 1 -> diffuse-only */
     vec3 v = normalize(ubo.view.xyz);

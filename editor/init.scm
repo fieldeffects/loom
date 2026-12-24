@@ -25,6 +25,12 @@
             (max ui-margin (- *editor-width* terragen-width ui-margin))
             ui-margin)
 
+;; The lights panel hugs the bottom-right corner (clamped so it stays on screen).
+(define editor-lights-node (load-module "lights"))
+(place-node editor-lights-node
+            (max ui-margin (- *editor-width* lights-width ui-margin))
+            (max ui-margin (- *editor-height* lights-height ui-margin)))
+
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
 (define editor-fps-uid      tb-fps-uid)
@@ -44,3 +50,18 @@
 (define editor-tg-rocks-uid  tg-rocks-uid)
 (define editor-tg-gen-uid    tg-gen-uid)
 (define editor-tg-clear-uid  tg-clear-uid)
+(define editor-lt-sunx-uid    lt-sunx-uid)
+(define editor-lt-suny-uid    lt-suny-uid)
+(define editor-lt-sunz-uid    lt-sunz-uid)
+(define editor-lt-amb-uid     lt-amb-uid)
+(define editor-lt-sunint-uid lt-sunint-uid)
+(define editor-lt-sel-uid     lt-sel-uid)
+(define editor-lt-px-uid      lt-px-uid)
+(define editor-lt-py-uid      lt-py-uid)
+(define editor-lt-pz-uid      lt-pz-uid)
+(define editor-lt-pr-uid      lt-pr-uid)
+(define editor-lt-pg-uid      lt-pg-uid)
+(define editor-lt-pb-uid      lt-pb-uid)
+(define editor-lt-pint-uid    lt-pint-uid)
+(define editor-lt-add-uid     lt-add-uid)
+(define editor-lt-del-uid     lt-del-uid)

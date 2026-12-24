@@ -80,8 +80,10 @@ typedef struct {
     float light_vp[16];
     float sun[4];        /* xyz dir toward light, w intensity */
     float view[4];       /* xyz camera forward, w unused */
-    float params[4];     /* x ambient, y debug mode, z time, w unused */
+    float params[4];     /* x ambient, y debug mode, z time, w point-light count */
     float mats[8][4];    /* rgb albedo + a roughness, per material id */
+    float points[EDITOR_MAX_POINT_LIGHTS][4];  /* xyz world pos, w intensity */
+    float pcols[EDITOR_MAX_POINT_LIGHTS][4];   /* rgb colour */
 } MeshUBO;
 
 /** @brief One host-visible vertex buffer per chunk / extra mesh, with one
@@ -967,6 +969,7 @@ static void mesh_gpu_dump_resolve(MeshGpu* restrict g, RendererContext* restrict
  */
 static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ctx,
                                const EditorCam* restrict cam, const EditorLight* restrict light,
+                               const EditorPointLight* restrict points, uint32_t point_count,
                                const MaterialParams mats[8],
                                const SNMesh* restrict chunks, uint32_t chunk_count,
                                const SNMesh* restrict* restrict extra, const int32_t* restrict extra_ids,
@@ -1002,12 +1005,29 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     ubo->params[0] = light->ambient;
     ubo->params[1] = (float)debug_mode;
     ubo->params[2] = (float)g->time;
-    ubo->params[3] = 0.0f;
+    ubo->params[3] = (float)(point_count > EDITOR_MAX_POINT_LIGHTS ? EDITOR_MAX_POINT_LIGHTS : point_count);
     for (int i = 0; i < 8; ++i) {
         ubo->mats[i][0] = mats[i].r;
         ubo->mats[i][1] = mats[i].g;
         ubo->mats[i][2] = mats[i].b;
         ubo->mats[i][3] = mats[i].rough;
+    }
+    for (int i = 0; i < EDITOR_MAX_POINT_LIGHTS; ++i) {
+        if (i < (int)point_count) {
+            ubo->points[i][0] = points[i].x;
+            ubo->points[i][1] = points[i].y;
+            ubo->points[i][2] = points[i].z;
+            ubo->points[i][3] = points[i].intensity;
+            ubo->pcols[i][0] = points[i].r;
+            ubo->pcols[i][1] = points[i].g;
+            ubo->pcols[i][2] = points[i].b;
+            ubo->pcols[i][3] = 0.0f;
+        } else {
+            ubo->points[i][0] = 0.0f; ubo->points[i][1] = 0.0f;
+            ubo->points[i][2] = 0.0f; ubo->points[i][3] = 0.0f;
+            ubo->pcols[i][0] = 0.0f; ubo->pcols[i][1] = 0.0f;
+            ubo->pcols[i][2] = 0.0f; ubo->pcols[i][3] = 0.0f;
+        }
     }
 
     /* --- upload changed chunk meshes (only these copy) --- */

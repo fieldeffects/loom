@@ -53,6 +53,18 @@ typedef struct {
     float intensity;         ///< >= 0 (1 = plain Lambert)
 } EditorLight;
 
+/** @brief Max simultaneous point lights (the LIGHTS panel's ADD POINT caps here). */
+#define EDITOR_MAX_POINT_LIGHTS 4
+
+/** @brief A point light: world position + colour + intensity. Unshadowed
+ *         (the directional shadow map stays sun-only for now). Driven by the
+ *         LIGHTS panel (editor/lights.scm) through editor/editor.h. */
+typedef struct {
+    float x, y, z;           ///< world position
+    float r, g, b;           ///< colour, 0..1
+    float intensity;         ///< >= 0
+} EditorPointLight;
+
 /** @brief Per-material shading parameters (s7 tuning table feeds this; the
  *         GPU uniform and the software palette both derive from it). */
 typedef struct {
@@ -351,11 +363,12 @@ static bool sw_pick(const SwRay* restrict r,
  *        the same light + palette parameters feed the GPU pipeline, so the
  *        --headless PPM capture and the windowed render agree by construction
  *        (the GPU adds MSAA, shadows and the debug views; this path is plain
- *        Lambert — documented in the README).
+ *        Lambert + unshadowed point lights — documented in the README).
  *
  * @param zbuf  fw*fh floats (scratch, reused between frames).
  */
 static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* restrict light,
+                          const EditorPointLight* restrict points, uint32_t point_count,
                           uint32_t (*palette)(uint8_t),
                           const SNMesh* restrict meshes, uint32_t mesh_count,
                           const SNMesh* restrict* restrict extra, uint32_t extra_count,
@@ -394,15 +407,31 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 if (fabsf(area) < 1e-9f) continue;
                 const float inv_area = 1.0f / area;
                 /* flat shade from the first vertex normal (smooth enough at
-                 * capture resolution; the GPU interpolates per pixel) */
+                 * capture resolution; the GPU interpolates per pixel).
+                 * Sun term is grayscale Lambert; point lights add their colour
+                 * with quadratic-ish attenuation (unshadowed), matching the
+                 * GPU fragment stage. */
                 const SNVertex* nv = &m->v[i];
                 const float ndl = fmaxf(0.0f, nv->nx * lx + nv->ny * ly + nv->nz * lz);
-                const float shade = fminf(1.0f, amb + (1.0f - amb) * ndl * light->intensity);
+                const float sun = fminf(1.0f, amb + (1.0f - amb) * ndl * light->intensity);
                 const uint32_t base = palette((uint8_t)nv->mat);
-                const uint32_t r = (uint32_t)(((base >> 24) & 0xFF) * shade);
-                const uint32_t g = (uint32_t)(((base >> 16) & 0xFF) * shade);
-                const uint32_t b = (uint32_t)(((base >>  8) & 0xFF) * shade);
-                const uint32_t col = 0xFFu | (b << 8) | (g << 16) | (r << 24);
+                float r = ((base >> 24) & 0xFF) * sun;
+                float g = ((base >> 16) & 0xFF) * sun;
+                float b = ((base >>  8) & 0xFF) * sun;
+                for (uint32_t pi = 0; pi < point_count && pi < EDITOR_MAX_POINT_LIGHTS; ++pi) {
+                    const EditorPointLight* pl = &points[pi];
+                    const float tx = pl->x - nv->px, ty = pl->y - nv->py, tz = pl->z - nv->pz;
+                    const float d = sqrtf(tx * tx + ty * ty + tz * tz);
+                    const float att = pl->intensity / (1.0f + 0.02f * d * d);
+                    const float pd = fmaxf(0.0f, (nv->nx * tx + nv->ny * ty + nv->nz * tz) / fmaxf(d, 1e-4f));
+                    r += ((base >> 24) & 0xFF) * pl->r * pd * att;
+                    g += ((base >> 16) & 0xFF) * pl->g * pd * att;
+                    b += ((base >>  8) & 0xFF) * pl->b * pd * att;
+                }
+                if (r > 255.0f) r = 255.0f;
+                if (g > 255.0f) g = 255.0f;
+                if (b > 255.0f) b = 255.0f;
+                const uint32_t col = 0xFFu | ((uint32_t)b << 8) | ((uint32_t)g << 16) | (uint32_t)r;
 
                 for (int32_t y = y0; y <= y1; ++y) {
                     float* restrict zrow = zbuf + (size_t)y * fw;
