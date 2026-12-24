@@ -40,12 +40,29 @@
 #define VP_VS 6.0f
 #define VP_ES 12.0f
 
-/** @brief Viewport background (opaque, drawn over the BG grid). */
-#define VP_BACKGROUND 0x11161CFF
-/** @brief Ground grid line colour (z = 0 plane). */
-#define VP_GRID       0x232B33FF
-/** @brief Hover marker colour. */
-#define VP_HIGHLIGHT  0xC3E88DFF
+/* UI palette colours — sourced from editor/palette.scm (the dedicated s7
+ * palette file) and applied at startup via field_viewport_set_palette().
+ * The initialisers mirror palette.scm so a missing script still looks right.
+ * Never hardcode a UI hex here — extend palette.scm instead. */
+static uint32_t vp_col_background   = 0x141A1FFF;  /* pal-editor-bg */
+static uint32_t vp_col_grid         = 0x2E3C43FF;  /* pal-grid (grid lines) */
+static uint32_t vp_col_highlight    = 0xC3E88DFF;  /* pal-green (hover marker) */
+static uint32_t vp_col_slice_solid  = 0xF07178FF;  /* pal-red (SDF slice, solid = warm) */
+static uint32_t vp_col_slice_empty  = 0x89DDFFFF;  /* pal-cyan (SDF slice, empty) */
+static uint32_t vp_col_selection_fg = 0xFFFFFFFF;  /* pal-selection-foreground */
+
+/** @brief Apply the palette (values read from editor/palette.scm). */
+static inline void field_viewport_set_palette(uint32_t background, uint32_t grid,
+                                               uint32_t highlight,
+                                               uint32_t slice_solid, uint32_t slice_empty,
+                                               uint32_t selection_fg) {
+    vp_col_background   = background;
+    vp_col_grid         = grid;
+    vp_col_highlight    = highlight;
+    vp_col_slice_solid  = slice_solid;
+    vp_col_slice_empty  = slice_empty;
+    vp_col_selection_fg = selection_fg;
+}
 
 /** @brief Multiply the RGB channels of a 0xRRGGBBAA colour, keep alpha. */
 [[nodiscard]] static inline uint32_t field_viewport_shade(uint32_t c, float f) {
@@ -342,8 +359,8 @@ static void field_viewport_draw_slice(Viewport* restrict ext, Frame* restrict la
                 if (s < -band || s > band) continue;
                 const float t = 1.0f - fabsf(s) / band;   /* 1 at iso-zero */
                 uint32_t col;
-                if (s < 0.0f) col = field_viewport_shade(0xFF6A8CFF, 0.35f + 0.65f * t);
-                else           col = field_viewport_shade(0x6A9CFFFF, 0.35f + 0.65f * t);
+                if (s < 0.0f) col = field_viewport_shade(vp_col_slice_solid, 0.35f + 0.65f * t);
+                else           col = field_viewport_shade(vp_col_slice_empty, 0.35f + 0.65f * t);
                 const float wx = (float)(cc.x + lx), wy = (float)(cc.y + ly), wz = ext->slice_z;
                 float p[4][2];
                 field_viewport_project_t(vt, wx,     wy,     wz, &p[0][0], &p[0][1]);
@@ -395,7 +412,7 @@ static void field_viewport_draw(Entity* restrict entity) {
         ext->sig_rev    = vol_rev;
 
         { LOOM_ZONE("vp:bg_grid");
-        field_viewport_fill_rect(layer, b, VP_BACKGROUND);
+        field_viewport_fill_rect(layer, b, vp_col_background);
 
         /* Ground grid on the z = 0 plane (no picking). */
         if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
@@ -403,13 +420,13 @@ static void field_viewport_draw(Entity* restrict entity) {
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
             }
             for (int32_t gy = ext->by0; gy <= ext->by1; gy += 4) {
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, VP_GRID);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
             }
         }
         LOOM_ZONE_END(); }
@@ -445,7 +462,7 @@ static void field_viewport_draw(Entity* restrict entity) {
             float sx0, sy0, sx1, sy1;
             field_viewport_project_t(&vt, ax0, ay0, az0, &sx0, &sy0);
             field_viewport_project_t(&vt, ax1, ay1, az1, &sx1, &sy1);
-            field_viewport_draw_line(hlayer, b, sx0, sy0, sx1, sy1, VP_HIGHLIGHT);
+            field_viewport_draw_line(hlayer, b, sx0, sy0, sx1, sy1, vp_col_highlight);
             if (fminf(sx0, sx1) < minx) minx = fminf(sx0, sx1);
             if (fminf(sy0, sy1) < miny) miny = fminf(sy0, sy1);
             if (fmaxf(sx0, sx1) > maxx) maxx = fmaxf(sx0, sx1);

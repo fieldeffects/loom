@@ -116,7 +116,10 @@ name are content widths expressed as grid multiples (e.g.
 `(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the
 content grid (widest row + padding, button rows derived from panel width).
 `init.scm` places nodes with `ui-margin`. A raw number in a descriptor is a
-bug.
+bug. Colours are not layout: every UI colour lives in `editor/palette.scm`
+(`pal-*` defines, 0xRRGGBBAA) and is read back by the C host — never hardcode
+a UI hex in C; the headless suite pins the field library's palette enum to the
+same values.
 
 ---
 

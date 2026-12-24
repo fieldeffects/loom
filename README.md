@@ -240,7 +240,8 @@ editor/mesh_gpu.h   Vulkan mesh render path (Vulkan builds only)
 editor/viewport.h   viewport plugin: view transform, grid, SDF slice, hover
 editor/editor.h     host: world lifecycle, remesh scheduler, input, toolbar,
                     terragen + lights nodes, bench, headless suite
-editor/*.scm        UI + tuning (s7 content plane)
+editor/*.scm        UI + tuning + palette (s7 content plane; palette.scm is
+                    THE UI colour file — all UI colours come from it)
 shaders/mesh.*      mesh pipeline (lighting/shadow/debug modes)
 shaders/shadow.*    depth-only shadow pass
 shaders/overlay.*   in-pass composite of the mesh image over the GUI

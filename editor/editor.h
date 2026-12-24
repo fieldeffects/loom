@@ -72,6 +72,7 @@
 /* The editor layout, declared in s7 and evaluated by editor_build_ui:
  *   common.scm   — shared helpers (sector macro, …)
  *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
+ *   palette.scm  — THE UI palette (all UI colours; see editor_read_palette)
  *   viewport.scm, toolbar.scm, terragen.scm, lights.scm — one file per node type
  *   init.scm     — entry point: load-module + place-node per node
  * See docs/gui.md. */
@@ -81,6 +82,10 @@ static const char editor_common_scm[] = {
 };
 static const char editor_tuning_scm[] = {
     #embed "tuning.scm"
+    , 0
+};
+static const char editor_palette_scm[] = {
+    #embed "palette.scm"
     , 0
 };
 static const char editor_viewport_scm[] = {
@@ -279,6 +284,28 @@ static bool editor_s7_vec3(s7_scheme* s7, const char* name, float out[3]) {
     return true;
 }
 
+/** @brief Read an integer (0xRRGGBBAA colour) variable published by the s7 scripts. */
+[[nodiscard]] static inline uint32_t editor_s7_color(s7_scheme* s7, const char* name, uint32_t def) {
+    s7_pointer v = s7_name_to_value(s7, name);
+    return s7_is_integer(v) ? (uint32_t)s7_integer(v) : def;
+}
+
+/**
+ * @brief Read the UI palette (editor/palette.scm — the dedicated colour file)
+ *        and apply the viewport colours from it. The field library's own
+ *        palette enum (field/geometry.h) is pinned to the same values by the
+ *        headless palette check, so ALL UI colours trace back to palette.scm.
+ */
+static void editor_read_palette(Editor* restrict ed) {
+    field_viewport_set_palette(
+        editor_s7_color(ed->s7, "pal-editor-bg",            vp_col_background),
+        editor_s7_color(ed->s7, "pal-grid",                 vp_col_grid),   /* grid lines: visible but muted on pal-editor-bg */
+        editor_s7_color(ed->s7, "pal-green",                vp_col_highlight),
+        editor_s7_color(ed->s7, "pal-red",                  vp_col_slice_solid),  /* solid side stays warm */
+        editor_s7_color(ed->s7, "pal-cyan",                 vp_col_slice_empty),
+        editor_s7_color(ed->s7, "pal-selection-foreground", vp_col_selection_fg));
+}
+
 /**
  * @brief Read the tuning table: light, brush defaults, and the material
  *        parameters (id r g b roughness metallic) that drive BOTH the GPU
@@ -351,6 +378,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     static const struct { const char* name; const char* src; s7_int bytes; } scm_files[] = {
         { "editor/common.scm",   editor_common_scm,   (s7_int)(sizeof(editor_common_scm) - 1)   },
         { "editor/tuning.scm",   editor_tuning_scm,   (s7_int)(sizeof(editor_tuning_scm) - 1)   },
+        { "editor/palette.scm",  editor_palette_scm,  (s7_int)(sizeof(editor_palette_scm) - 1)  },
         { "editor/viewport.scm", editor_viewport_scm, (s7_int)(sizeof(editor_viewport_scm) - 1) },
         { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
         { "editor/terragen.scm", editor_terragen_scm, (s7_int)(sizeof(editor_terragen_scm) - 1) },
@@ -363,6 +391,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     }
     editor_read_tuning(ed);
     memcpy(g_sw_mats, ed->materials, sizeof g_sw_mats);
+    editor_read_palette(ed);   /* apply editor/palette.scm to the viewport */
 
     /* Fetch the handles the host drives directly. */
     s7_pointer vn = s7_name_to_value(s7, "editor-viewport-node");
@@ -939,7 +968,7 @@ static void editor_draw_light_marker(Editor* restrict ed, uint32_t i, Frame* res
     if (sel)   /* white ring for the selected light */
         field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cx - 4), (uint32_t)(cy - 4),
                                            (uint32_t)(cx + 4), (uint32_t)(cy + 4) },
-                          0xFFFFFFFFu);
+                          vp_col_selection_fg);
     /* diamond outline via 4 segments */
     field_draw_segment_aa(fg, (float)cx, (float)(cy - r), (float)(cx + r), (float)cy, 0.5f, col);
     field_draw_segment_aa(fg, (float)(cx + r), (float)cy, (float)cx, (float)(cy + r), 0.5f, col);
@@ -1812,6 +1841,55 @@ static int editor_headless(uint32_t w, uint32_t h) {
           "tuning.scm drove materials + light (mat1 r=%.2f amb=%.2f)",
           ed.materials[1].r, ed.light.ambient);
 
+    /* palette.scm is the single source of truth for UI colours: every define
+     * must read back, and the field library's built-in palette enum (which it
+     * uses to draw panels/buttons/text) must equal the scm values — that is
+     * what makes ALL UI colours trace back to the scm file */
+    {
+        static const struct { const char* name; uint32_t want; } pal[] = {
+            /* pal-background intentionally differs from the library's BACKGROUND enum:
+             * the viewport NG fill (vp_col_background) covers the canvas BG layer */
+            { "pal-background", 0x1E272CFFu }, { "pal-foreground", FOREGROUND },
+            { "pal-text", TEXT }, { "pal-selection-background", SELECTIONBACKGROUND },
+            { "pal-selection-foreground", SELECTIONFOREGROUND }, { "pal-buttons", BUTTONS },
+            { "pal-second-background", SECONDBACKGROUND }, { "pal-disabled", DISABLED },
+            { "pal-contrast", CONTRAST }, { "pal-active", ACTIVE }, { "pal-border", BORDER },
+            { "pal-highlight", HIGHLIGHT }, { "pal-notifications", NOTIFICATIONS },
+            { "pal-accent", ACCENT }, { "pal-excluded", EXCLUDED },
+            { "pal-green", GREEN }, { "pal-yellow", YELLOW }, { "pal-blue", BLUE },
+            { "pal-red", RED }, { "pal-purple", PURPLE }, { "pal-orange", ORANGE },
+            { "pal-cyan", CYAN }, { "pal-gray", GRAY }, { "pal-white", VARIABLES },
+            { "pal-error", 0xFF5370FFu },  /* enum ERROR is clobbered by the Win32 ERROR macro */
+            { "pal-comments", COMMENTS }, { "pal-variables", VARIABLES },
+            { "pal-links", LINKS }, { "pal-functions", FUNCTIONS }, { "pal-keywords", KEYWORDS },
+            { "pal-tags", TAGS }, { "pal-strings", STRINGS }, { "pal-operators", OPERATORS },
+            { "pal-attributes", ATTRIBUTES }, { "pal-numbers", NUMBERS }, { "pal-parameters", PARAMETERS },
+            { "pal-minor", MINOR }, { "pal-major", MAJOR },
+            { "pal-socket-in", SOCKET_IN }, { "pal-socket-out", SOCKET_OUT },
+            { "pal-tree", 0x546E7A70u },   /* editor-side only (has alpha) */
+            { "pal-editor-bg", 0x141A1FFFu }, { "pal-grid", 0x2E3C43FFu },  /* editor-side only */
+        };
+        bool all = true;
+        for (size_t i = 0; i < sizeof(pal) / sizeof(pal[0]); ++i) {
+            s7_pointer v = s7_name_to_value(ed.s7, pal[i].name);
+            if (!s7_is_integer(v) || (uint32_t)s7_integer(v) != pal[i].want) {
+                printf("    palette mismatch: %s -> %s%08llx, want %08x\n", pal[i].name,
+                       s7_is_integer(v) ? "" : "<missing> ",
+                       s7_is_integer(v) ? (unsigned long long)s7_integer(v) : 0ull,
+                       pal[i].want);
+                all = false;
+            }
+        }
+        CHECK(all, "palette.scm: all %zu colours read back and match the library palette enum",
+              sizeof(pal) / sizeof(pal[0]));
+        CHECK(vp_col_background == 0x141A1FFFu && vp_col_grid == 0x2E3C43FFu &&
+              vp_col_highlight == (uint32_t)GREEN && vp_col_slice_solid == (uint32_t)RED &&
+              vp_col_slice_empty == (uint32_t)CYAN &&
+              vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND,
+              "viewport colours applied from palette.scm (bg=%08x grid=%08x hl=%08x)",
+              vp_col_background, vp_col_grid, vp_col_highlight);
+    }
+
     /* full extract once */
     for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
     editor_remesh_dirty(&ed);
@@ -1979,7 +2057,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
             for (uint32_t y = (uint32_t)row_t; y < (uint32_t)row_b; ++y)
                 for (uint32_t x = lbl->bounds.l; x < lbl->bounds.r; ++x) {
                     const uint32_t px = field_frame_get(tl, x, y);
-                    if ((px & 0xFFFFFF00u) == 0x607D8B00u) {
+                    if ((px & 0xFFFFFF00u) == ((uint32_t)TEXT & 0xFFFFFF00u)) {
                         if (ink_top < 0) ink_top = (int32_t)y;
                         ink_bot = (int32_t)y;
                     }
@@ -2002,8 +2080,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
         uint64_t mesh_px = 0, panel_px = 0;
         for (uint32_t i = 0; i < w * h; ++i) {
             const uint32_t px = out.data[i];
-            if (px != VP_BACKGROUND && px != VP_GRID) ++mesh_px;
-            if (px == SECONDBACKGROUND) ++panel_px;
+            if (px != vp_col_background && px != vp_col_grid) ++mesh_px;
+            if (px == (uint32_t)SECONDBACKGROUND) ++panel_px;
         }
         CHECK(mesh_px > 20000, "mesh pixels rendered in software (%llu px)", (unsigned long long)mesh_px);
         CHECK(panel_px > 1000, "toolbar panel rendered (%llu px)", (unsigned long long)panel_px);
