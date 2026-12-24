@@ -84,7 +84,10 @@ add_subdirectory(third_party/SDL3)
 # Provides: SDL3::SDL3 (alias for SDL3-static)
 
 # s7 Scheme interpreter (drives the editor layout via field/field_s7.h).
-add_subdirectory(s7 build/s7)
+# Submodule pinned at c0c59cb; compiled from a configure-time patched copy in
+# the build dir (C23/MSVC-clang fixes) so the submodule stays pristine —
+# see cmake/s7.cmake.
+include(cmake/s7.cmake)
 find_package(Threads REQUIRED)
 
 if(LOOM_RENDERER STREQUAL "opengl")

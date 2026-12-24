@@ -123,6 +123,8 @@ try {
     # field is header-only and has no CMakeLists.txt, so check its main header instead.
     $requiredFiles = [ordered]@{
         'field'            = 'field.h'
+        'glfw'             = 'CMakeLists.txt'
+        's7'               = 's7.c'
         'third_party/SDL3' = 'CMakeLists.txt'
     }
     if ($Renderer -eq 'vulkan') {

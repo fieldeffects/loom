@@ -146,7 +146,11 @@ brush-radius and material sliders, applied at the picked surface point
 
 ## Building and running
 
+All third-party code lives in git submodules (`field`, `plane`, `manifold`,
+`glfw`, `s7`, `third_party/…`) — after cloning:
+
 ```powershell
+git submodule update --init --recursive
 .\build-windows.ps1                # Vulkan + Tracy, clang, Release
 .\build-windows.ps1 -Renderer opengl   # software-mesh build
 cd build\windows-clang-Release
@@ -155,6 +159,12 @@ cd build\windows-clang-Release
 .\loom.exe --headless              # host-integration tests + PPM capture
 .\loom.exe --bench                 # extraction / remesh / raster timings
 ```
+
+`s7/` is pinned at `c0c59cb` (fieldeffects/s7), the commit the former vendored
+copy came from. That upstream pin predates C23-on-MSVC-clang, so the build
+compiles a configure-time patched copy from the build dir instead of touching
+the submodule — see `cmake/s7.cmake`. `glfw/` (tag 3.4) is the reference host
+for `field/backend/field_glfw.h`; nothing links it yet.
 
 A fresh window opens on an **empty grid** (no chunks) — terrain is
 generated on demand from the dedicated **TERRAIN** panel (top-right node,
