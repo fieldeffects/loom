@@ -53,10 +53,10 @@
 (define pal-numbers              #xF78C6CFF)  ; Numbers Color
 (define pal-parameters           #xF78C6CFF)  ; Parameters Color
 
-;; editor canvas + viewport grid + sun gizmo (editor-side only, not in the library enum)
+;; editor canvas + viewport grid (editor-side only, not in the library enum)
 (define pal-editor-bg            #x141A1FFF)  ; editor canvas background — darker than pal-contrast
 (define pal-grid                 #x2E3C43FF)  ; viewport ground grid lines
-(define pal-sun                  #xFFCB6BFF)  ; sun gizmo marker (Yellow Color)
+;; light markers (point lights + sun gizmo): pal-green = selected, pal-accent = non-selected
 
 ;; canvas grid lines (field library palette entries, used by the viewport grid)
 (define pal-minor                #x232935FF)  ; minor grid lines

@@ -69,6 +69,12 @@
     #include <sys/stat.h>  /* mkdir  */
 #endif
 
+/** @brief Minimal usable brush radius: 1 cell. Smaller spheres never reach
+ *         d < 0 at any cell centre (the brush centre sits on a cell corner,
+ *         whose nearest cell centre is ~0.87 away), so they would stamp
+ *         nothing. The BRUSH slider's min in toolbar.scm is this value. */
+#define EDITOR_BRUSH_RADIUS_MIN 1.0f
+
 /* The editor layout, declared in s7 and evaluated by editor_build_ui:
  *   common.scm   — shared helpers (sector macro, …)
  *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
@@ -135,7 +141,7 @@ typedef struct {
     Entity*     fps_box;
     Entity*     stats_box;
     Entity*     add_box, *sub_box, *paint_box;
-    Entity*     brush_slider, *mat_slider;
+    Entity*     brush_slider;
     Entity*     view_btn, *save_btn, *load_btn;
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
     bool        view_btn_was, save_btn_was, load_btn_was;
@@ -305,7 +311,7 @@ static void editor_read_palette(Editor* restrict ed) {
         editor_s7_color(ed->s7, "pal-red",                  vp_col_slice_solid),  /* solid side stays warm */
         editor_s7_color(ed->s7, "pal-cyan",                 vp_col_slice_empty),
         editor_s7_color(ed->s7, "pal-selection-foreground", vp_col_selection_fg),
-        editor_s7_color(ed->s7, "pal-sun",                  vp_col_sun));
+        editor_s7_color(ed->s7, "pal-accent",               vp_col_marker));  /* non-selected light markers; selected = pal-green (vp_col_highlight) */
 }
 
 /**
@@ -405,7 +411,6 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
     ed->paint_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-paint-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
-    ed->mat_slider    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mat-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
     ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
@@ -443,7 +448,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->add_box || !ed->sub_box || !ed->paint_box || !ed->brush_slider ||
-        !ed->mat_slider || !ed->view_btn || !ed->mode_box ||
+        !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
         !ed->tg_gen || !ed->tg_clear)
@@ -486,7 +491,7 @@ static void editor_terragen_defaults(Editor* restrict ed) {
  */
 static void editor_generate_terrain(Editor* restrict ed) {
     const double t0 = editor_now_dbg();
-    ed->terragen.material = ed->brush_material;   /* uniform: the MAT slider */
+    ed->terragen.material = ed->brush_material;   /* uniform: loom-brush-material tuning value (no MAT slider anymore) */
     sfield_clear(&ed->world);
     sfield_scene_terrain(&ed->world, ed->terragen);
     ed->field->repaint = true;
@@ -617,11 +622,8 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     else if (ed->paint_box && ed->paint_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_PAINT;
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
-        if (v > 0.1f) ed->brush_radius = v;
-    }
-    if (ed->mat_slider) {
-        const float v = ed->mat_slider->value[CP_COARSE] + ed->mat_slider->value[CP_FINE];
-        if (v >= 1.0f) ed->brush_material = (uint8_t)(v > 6.0f ? 6.0f : v);
+        /* the slider's min is the minimal usable radius — clamp, never dead-zone */
+        ed->brush_radius = v < EDITOR_BRUSH_RADIUS_MIN ? EDITOR_BRUSH_RADIUS_MIN : v;
     }
     auto ext = (Viewport*)ed->viewport->extension;
     if (ed->view_btn) {
@@ -807,17 +809,6 @@ static void editor_poll_lights(Editor* restrict ed) {
 #define LIGHT_MARKER_RADIUS 32
 /** @brief Light-marker diamond radius (px): 60 px across, selected and unselected alike. */
 #define LIGHT_MARKER_R     30
-/** @brief Unselected-marker opacity: 30% (alpha 76/255), premultiplied rgb. */
-#define LIGHT_MARKER_DIM_ALPHA 76u
-
-/** @brief 30%-opacity variant of a 0xRRGGBBAA colour, premultiplied (rgb * 76/255,
- *         a = 76) so the GPU's premultiplied-alpha blend composites it at 30%. */
-[[nodiscard]] static inline uint32_t editor_col_dim30(uint32_t c) {
-    const uint32_t r = ((c >> 24) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
-    const uint32_t g = ((c >> 16) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
-    const uint32_t b = ((c >>  8) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
-    return (r << 24) | (g << 16) | (b << 8) | LIGHT_MARKER_DIM_ALPHA;
-}
 
 /** @brief Pick a point-light marker at field coords (fx, fy); -1 = none. */
 [[nodiscard]] static int editor_pick_light_marker(Editor* restrict ed, int fx, int fy) {
@@ -1073,16 +1064,12 @@ static void editor_draw_light_marker(Editor* restrict ed, uint32_t i, Frame* res
     if (cx < LIGHT_MARKER_R + 1 || cy < LIGHT_MARKER_R + 1 ||
         cx >= (int32_t)fg->width - LIGHT_MARKER_R - 1 ||
         cy >= (int32_t)fg->height - LIGHT_MARKER_R - 1) return;
-    const uint32_t col = 0xFFu |
-        ((uint32_t)(pl->b * 255.0f) << 8) |
-        ((uint32_t)(pl->g * 255.0f) << 16) |
-        ((uint32_t)(pl->r * 255.0f) << 24);
     const bool sel = (int)i == ed->light_sel;
     const int32_t r = LIGHT_MARKER_R;
     ed->marker_rects[i] = (ltrb32u){ (uint32_t)(cx - r - 1), (uint32_t)(cy - r - 1),
                                       (uint32_t)(cx + r + 1), (uint32_t)(cy + r + 1) };
-    /* selected = the marker's normal solid look; unselected = 30% transparent */
-    const uint32_t mcol = sel ? col : editor_col_dim30(col);
+    /* selected = pal-green, unselected = pal-accent — both solid */
+    const uint32_t mcol = sel ? vp_col_highlight : vp_col_marker;
     /* diamond outline via 4 segments */
     field_draw_segment_aa(fg, (float)cx, (float)(cy - r), (float)(cx + r), (float)cy, 0.5f, mcol);
     field_draw_segment_aa(fg, (float)(cx + r), (float)cy, (float)cx, (float)(cy + r), 0.5f, mcol);
@@ -1107,8 +1094,8 @@ static void editor_draw_sun_gizmo(Editor* restrict ed, Frame* restrict fg) {
     editor_sun_tip(ed, &tx, &ty, &tz);
     field_viewport_project(ed->viewport, tx, ty, tz, &x1, &y1);
     const bool sel = ed->light_sel < 0;
-    /* selected = the gizmo's normal solid look; unselected = 30% transparent */
-    const uint32_t gcol = sel ? vp_col_sun : editor_col_dim30(vp_col_sun);
+    /* selected = pal-green, unselected = pal-accent — both solid */
+    const uint32_t gcol = sel ? vp_col_highlight : vp_col_marker;
     field_draw_segment_aa(fg, x0, y0, x1, y1, 0.5f, gcol);
     const int32_t cxp = (int32_t)x1, cyp = (int32_t)y1;
     if (cxp < LIGHT_MARKER_R + 1 || cyp < LIGHT_MARKER_R + 1 ||
@@ -2024,7 +2011,6 @@ static int editor_headless(uint32_t w, uint32_t h) {
             { "pal-socket-in", SOCKET_IN }, { "pal-socket-out", SOCKET_OUT },
             { "pal-tree", 0x546E7A70u },   /* editor-side only (has alpha) */
             { "pal-editor-bg", 0x141A1FFFu }, { "pal-grid", 0x2E3C43FFu },  /* editor-side only */
-            { "pal-sun", 0xFFCB6BFFu },
         };
         bool all = true;
         for (size_t i = 0; i < sizeof(pal) / sizeof(pal[0]); ++i) {
@@ -2043,7 +2029,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
               vp_col_highlight == (uint32_t)GREEN && vp_col_slice_solid == (uint32_t)RED &&
               vp_col_slice_empty == (uint32_t)CYAN &&
               vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND &&
-              vp_col_sun == 0xFFCB6BFFu,
+              vp_col_marker == (uint32_t)ACCENT,
               "viewport colours applied from palette.scm (bg=%08x grid=%08x hl=%08x)",
               vp_col_background, vp_col_grid, vp_col_highlight);
     }
@@ -2106,6 +2092,23 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.sub_box->value[CP_COARSE] = 0.0f;
         editor_poll_toolbar(&ed);
         CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
+    }
+
+    /* BRUSH slider: values below the minimal usable radius clamp to it (the
+     * slider min is 1 cell — smaller spheres would stamp nothing) */
+    {
+        editor_set_slider(ed.brush_slider, 0.5f);
+        editor_poll_toolbar(&ed);
+        CHECK(fabsf(ed.brush_radius - EDITOR_BRUSH_RADIUS_MIN) < 1e-4f,
+              "brush radius clamps to the minimum (%.2f)", ed.brush_radius);
+        editor_set_slider(ed.brush_slider, 1.0f);
+        editor_poll_toolbar(&ed);
+        CHECK(fabsf(ed.brush_radius - 1.0f) < 1e-4f,
+              "brush radius accepts the minimum (%.2f)", ed.brush_radius);
+        editor_set_slider(ed.brush_slider, 3.0f);
+        editor_poll_toolbar(&ed);
+        CHECK(fabsf(ed.brush_radius - 3.0f) < 1e-4f, "brush radius follows the slider (%.2f)",
+              ed.brush_radius);
     }
 
     /* VIEW button: one cycle per click (press fires, release must NOT —
@@ -2409,8 +2412,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 editor_markers_draw(&ed);
                 Frame* fg = ed.field->layer[FG];
                 const uint32_t cxp = (uint32_t)sx, cyp = (uint32_t)sy;
-                CHECK(fg->data[cyp * fg->width + cxp] == 0xFF00FFFFu,
-                      "selected marker centre is the solid light colour (got %08x)",
+                CHECK(fg->data[cyp * fg->width + cxp] == (uint32_t)GREEN,
+                      "selected marker centre is solid pal-green (got %08x)",
                       fg->data[cyp * fg->width + cxp]);
                 CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
                       "marker top vertex at r=%d", LIGHT_MARKER_R);
@@ -2480,8 +2483,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                        ed.points[0].z, &psx, &psy);
                 const uint32_t cxp = (uint32_t)psx, cyp = (uint32_t)psy;
-                CHECK(fg->data[cyp * fg->width + cxp] == 0x4C004C4Cu,
-                      "unselected marker centre is the light colour at 30%% (got %08x)",
+                CHECK(fg->data[cyp * fg->width + cxp] == (uint32_t)ACCENT,
+                      "unselected marker centre is solid pal-accent (got %08x)",
                       fg->data[cyp * fg->width + cxp]);
                 CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
                       "unselected marker top vertex at r=%d", LIGHT_MARKER_R);

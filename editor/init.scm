@@ -38,7 +38,6 @@
 (define editor-sub-uid      tb-sub-uid)
 (define editor-paint-uid    tb-paint-uid)
 (define editor-brush-uid     tb-brush-uid)
-(define editor-mat-uid       tb-mat-uid)
 (define editor-view-uid      tb-view-uid)
 (define editor-mode-uid      tb-mode-uid)
 (define editor-save-uid      tb-save-uid)

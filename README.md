@@ -172,15 +172,18 @@ generated on demand from the dedicated **TERRAIN** panel (top-right node,
 size), **SEED** (deterministic — same seed gives identical terrain, parameters
 logged to stdout), **ROCKS** (boulders), then **GENERATE** (clears the volume
 and generates heightmap terrain: fractal value noise, one exact-box UNION stamp
-per column, one uniform material — the toolbar's MAT selection) and **CLEAR**
+per column, one uniform material — the `loom-brush-material` tuning value)
+and **CLEAR**
 (back to the empty grid). The **LIGHTS** panel (bottom-right node,
 `editor/lights.scm`) edits the sun (**SUN X/Y/Z** direction, **SUN INT**,
 **AMB** ambient — initialised from `tuning.scm`) and manages up to 4 point
 lights (**PT SEL** picks one, **PT X/Y/Z** position, **PR/PG/PB** colour,
 **PT INT** intensity; **ADD POINT** appends one above the origin and selects
 it, **DEL POINT** removes the selected one). Point lights are unshadowed,
-distance-attenuated Lambert in both render paths. Each point light is drawn
-as a coloured diamond marker in the viewport — **click a marker with LMB or
+distance-attenuated Lambert in both render paths. Each light (point lights and
+the sun, which has an arrow gizmo from the workspace centre) is drawn as a
+60 px diamond marker — **pal-green (#C3E88D) when selected, pal-accent
+(#009688) otherwise, both solid** — and **click a marker with LMB or
 RMB to select that light** (Blender-style; no painting on a marker click),
 then Blender-style keys transform it: **G** grab (slide on the
 light's z-plane), **S** scale intensity, **R** rotate (orbit around the
@@ -188,7 +191,7 @@ origin); **X/Y/Z** while transforming constrain to that axis, **LMB/Enter**
 confirms, **RMB/Esc** cancels. Controls: **LMB** brush
 (mode per toolbar; drags are z-locked at press),
 **RMB** carve, **ALT+LMB** rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc**
-quit. Toolbar: ADD/SUB/PAINT radio, BRUSH radius, MAT material, VIEW
+quit. Toolbar: ADD/SUB/PAINT radio, BRUSH radius, VIEW
 debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
 stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).
 

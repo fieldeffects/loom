@@ -13,7 +13,6 @@
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB / PAINT — radio group 1: the active brush
  |   BRUSH  — brush radius slider (world units)
- |   MAT    — brush material id slider
  |   VIEW   — cycles the debug render modes (the current mode shows in the
  |            dedicated label right of the button: tb-mode-uid; the host
  |            updates it via field_set_text_data)
@@ -30,8 +29,6 @@
 (define tb-paint-uid   #x207)
 (define tb-brush-uid   #x208)
 (define tb-brush-label-uid #x209)
-(define tb-mat-uid     #x20a)
-(define tb-mat-label-uid #x20b)
 (define tb-view-uid    #x20c)
 (define tb-save-uid    #x20d)
 (define tb-load-uid    #x20e)
@@ -49,8 +46,6 @@
 (define tb-title-w (ui-u 85))
 (define tb-fps-w (ui-u 45))
 (define tb-brush-w (ui-u 60))
-(define tb-mat-label-w (ui-u 20))
-(define tb-mat-w (ui-u 35))
 (define tb-view-w (ui-u 30))
 (define tb-mode-w (ui-u 35))
 (define tb-btn-w (ui-u 35))          ; SAVE / LOAD share the action-button width
@@ -59,7 +54,7 @@
 
 ;; Panel size from the rules: width = widest row (row 2) + side padding,
 ;; height = last row + its text line + bottom padding.
-(define tb-row2-widths (list ui-label-w tb-brush-w tb-mat-label-w tb-mat-w
+(define tb-row2-widths (list ui-label-w tb-brush-w
                             tb-view-w tb-mode-w tb-save-w tb-load-w))
 (define toolbar-width  (+ ui-pad (apply + tb-row2-widths)
                            (* ui-gap (- (length tb-row2-widths) 1)) ui-pad))
@@ -72,13 +67,10 @@
 (define tb-add-x   (ui-next-x tb-fps-x tb-fps-w))
 (define tb-sub-x   (ui-next-x (ui-next-x tb-add-x ui-check) ui-label-w))
 (define tb-paint-x (ui-next-x (ui-next-x tb-sub-x ui-check) ui-label-w))
-;; Row 2 x positions: BRUSH label+slider, MAT label+slider, VIEW, mode label,
-;; SAVE, LOAD.
+;; Row 2 x positions: BRUSH label+slider, VIEW, mode label, SAVE, LOAD.
 (define tb-brush-l-x ui-pad)
 (define tb-brush-x   (ui-next-x tb-brush-l-x ui-label-w))
-(define tb-mat-l-x   (ui-next-x tb-brush-x tb-brush-w))
-(define tb-mat-x     (ui-next-x tb-mat-l-x tb-mat-label-w))
-(define tb-view-x    (ui-next-x tb-mat-x tb-mat-w))
+(define tb-view-x    (ui-next-x tb-brush-x tb-brush-w))
 (define tb-mode-x    (ui-next-x tb-view-x tb-view-w))
 (define tb-save-x    (ui-next-x tb-mode-x tb-mode-w))
 (define tb-load-x    (ui-next-x tb-save-x tb-save-w))
@@ -106,12 +98,11 @@
       (list (ui-text toolbar-id tb-hint-uid
                      "LMB BRUSH(Z-LOCK)/RMB CARVE/ALT+LMB ROT/SHIFT+LMB ZOOM/MMB PAN/WHEEL SDF-Z/ESC"
                      ui-pad (ui-row 1) (- toolbar-width ui-pad ui-pad)))
-      ;; Row 2 — BRUSH slider, MAT slider, VIEW button + mode label, SAVE, LOAD.
+      ;; Row 2 — BRUSH slider, VIEW button + mode label, SAVE, LOAD.
+      ;; BRUSH radius: min = 1.0 — one cell, the smallest stamp that changes any
+      ;; cell (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
       (ui-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 2)
-                       tb-brush-w 2.5 0.5 8.0 0.25 0.05)
-      (list (ui-text toolbar-id tb-mat-label-uid "MAT" tb-mat-l-x (ui-row 2) tb-mat-label-w))
-      (list (ui-slider-at toolbar-id tb-mat-uid tb-mat-x (ui-row 2)
-                          tb-mat-w 1 1 6 1 0))
+                       tb-brush-w 2.5 1.0 8.0 0.25 0.05)
       (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" tb-view-x (ui-row 2) tb-view-w)
       (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 2) tb-mode-w))
       (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 2) tb-save-w)

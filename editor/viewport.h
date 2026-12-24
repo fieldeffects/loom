@@ -50,20 +50,20 @@ static uint32_t vp_col_highlight    = 0xC3E88DFF;  /* pal-green (hover marker) *
 static uint32_t vp_col_slice_solid  = 0xF07178FF;  /* pal-red (SDF slice, solid = warm) */
 static uint32_t vp_col_slice_empty  = 0x89DDFFFF;  /* pal-cyan (SDF slice, empty) */
 static uint32_t vp_col_selection_fg = 0xFFFFFFFF;  /* pal-selection-foreground */
-static uint32_t vp_col_sun          = 0xFFCB6BFF;  /* pal-sun (sun gizmo marker) */
+static uint32_t vp_col_marker       = 0x009688FF;  /* pal-accent (non-selected light markers) */
 
 /** @brief Apply the palette (values read from editor/palette.scm). */
 static inline void field_viewport_set_palette(uint32_t background, uint32_t grid,
                                                uint32_t highlight,
                                                uint32_t slice_solid, uint32_t slice_empty,
-                                               uint32_t selection_fg, uint32_t sun) {
+                                               uint32_t selection_fg, uint32_t marker) {
     vp_col_background   = background;
     vp_col_grid         = grid;
     vp_col_highlight    = highlight;
     vp_col_slice_solid  = slice_solid;
     vp_col_slice_empty  = slice_empty;
     vp_col_selection_fg = selection_fg;
-    vp_col_sun          = sun;
+    vp_col_marker       = marker;
 }
 
 /** @brief Multiply the RGB channels of a 0xRRGGBBAA colour, keep alpha. */
