@@ -18,6 +18,11 @@
 (define editor-toolbar-node (load-module "toolbar"))
 (place-node editor-toolbar-node 12 12)
 
+;; Terrain generator panel, docked to the right edge (stays on screen on
+;; narrow windows via the max clamp).
+(define editor-terragen-node (load-module "terragen"))
+(place-node editor-terragen-node (max 12 (- *editor-width* terragen-width 12)) 12)
+
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
 (define editor-fps-uid      tb-fps-uid)
@@ -31,3 +36,9 @@
 (define editor-save-uid      tb-save-uid)
 (define editor-load-uid      tb-load-uid)
 (define editor-stats-uid     tb-stats-uid)
+(define editor-tg-maxh-uid   tg-maxh-uid)
+(define editor-tg-feature-uid tg-feature-uid)
+(define editor-tg-seed-uid   tg-seed-uid)
+(define editor-tg-rocks-uid  tg-rocks-uid)
+(define editor-tg-gen-uid    tg-gen-uid)
+(define editor-tg-clear-uid  tg-clear-uid)

@@ -432,6 +432,112 @@ done:
     sfield_free(&b);
 }
 
+static void test_terrain(void) {
+    printf("[terrain] procedural terrain: determinism, coverage, clear\n");
+    SField a, b, c, d;
+    const SFCoord bmin = { -64, -64, 0 }, bmax = { 64, 64, 48 };
+    const SFTerrainParams tp  = { 12345u, 25.0f, 18.0f, 20u, 2 };
+    const SFTerrainParams tp2 = { 999u,   25.0f, 18.0f, 20u, 2 };
+    sfield_init(&a, 32, bmin, bmax);
+    sfield_init(&b, 32, bmin, bmax);
+    sfield_init(&c, 32, bmin, bmax);
+    sfield_init(&d, 32, bmin, bmax);
+    sfield_scene_terrain(&a, tp);
+    sfield_scene_terrain(&b, tp);
+    sfield_scene_terrain(&c, tp2);
+    sfield_scene_terrain(&d, (SFTerrainParams){ 777u, 8.0f, 18.0f, 0u, 2 });
+
+    /* same seed -> cell-identical volume */
+    bool same = a.chunk_count == b.chunk_count;
+    for (int32_t z = bmin.z; z < bmax.z && same; ++z)
+        for (int32_t y = bmin.y; y < bmax.y && same; ++y)
+            for (int32_t x = bmin.x; x < bmax.x && same; ++x)
+                if (sfield_get_sdf(&a, x, y, z) != sfield_get_sdf(&b, x, y, z) ||
+                    sfield_get_mat(&a, x, y, z) != sfield_get_mat(&b, x, y, z))
+                    same = false;
+    CHECK(same, "same seed -> cell-identical terrain");
+
+    /* same seed -> byte-identical meshes */
+    MeshStore ma, mb;
+    mstore_init(&ma, a.chunk);
+    mstore_init(&mb, b.chunk);
+    remesh_all(&a, &ma);
+    remesh_all(&b, &mb);
+    bool meshes_same = a.chunk_count == b.chunk_count;
+    for (uint32_t i = 0; meshes_same && i < a.chunk_count; ++i)
+        if (ma.m[i].vert_count != mb.m[i].vert_count ||
+            memcmp(ma.m[i].v, mb.m[i].v, (size_t)ma.m[i].vert_count * sizeof(SNVertex)) != 0)
+            meshes_same = false;
+    CHECK(meshes_same && total_tris(&a, &ma) > 2000,
+          "same seed -> byte-identical meshes (%llu tris)",
+          (unsigned long long)total_tris(&a, &ma));
+
+    /* different seed -> different terrain */
+    bool diff = false;
+    for (int32_t z = bmin.z; z < bmax.z && !diff; ++z)
+        for (int32_t y = bmin.y; y < bmax.y && !diff; ++y)
+            for (int32_t x = bmin.x; x < bmax.x && !diff; ++x)
+                if (sfield_get_sdf(&a, x, y, z) != sfield_get_sdf(&c, x, y, z)) diff = true;
+    CHECK(diff, "different seed -> different terrain");
+
+    /* coverage: floor solid everywhere, top slice empty */
+    bool floor_solid = true;
+    for (int32_t y = bmin.y; y < bmax.y && floor_solid; ++y)
+        for (int32_t x = bmin.x; x < bmax.x && floor_solid; ++x)
+            if (sfield_get_sdf(&a, x, y, bmin.z) >= 0.0f) floor_solid = false;
+    CHECK(floor_solid, "terrain covers the whole workspace floor");
+    bool top_empty = true;
+    for (int32_t y = bmin.y; y < bmax.y && top_empty; ++y)
+        for (int32_t x = bmin.x; x < bmax.x && top_empty; ++x)
+            if (sfield_get_sdf(&a, x, y, bmax.z - 1) <= 0.0f) top_empty = false;
+    CHECK(top_empty, "top slice is empty (height clamped below bmax)");
+
+    /* parameter: max_height=8 keeps everything above z=12 empty */
+    bool high_empty = true;
+    for (int32_t y = bmin.y; y < bmax.y && high_empty; ++y)
+        for (int32_t x = bmin.x; x < bmax.x && high_empty; ++x)
+            if (sfield_get_sdf(&d, x, y, 12) <= 0.0f) high_empty = false;
+    CHECK(high_empty, "max_height=8 keeps z >= 12 empty");
+    bool d_floor = true;
+    for (int32_t y = bmin.y; y < bmax.y && d_floor; ++y)
+        for (int32_t x = bmin.x; x < bmax.x && d_floor; ++x)
+            if (sfield_get_sdf(&d, x, y, bmin.z) >= 0.0f) d_floor = false;
+    CHECK(d_floor, "max_height=8 still covers the floor");
+
+    /* uniform material: every solid cell of the terrain carries tp.material */
+    bool uniform = true;
+    for (int32_t z = bmin.z; z < bmax.z && uniform; ++z)
+        for (int32_t y = bmin.y; y < bmax.y && uniform; ++y)
+            for (int32_t x = bmin.x; x < bmax.x && uniform; ++x)
+                if (sfield_get_sdf(&a, x, y, z) < 0.0f &&
+                    sfield_get_mat(&a, x, y, z) != tp.material)
+                    uniform = false;
+    CHECK(uniform, "terrain is one uniform material (mat %u)", tp.material);
+
+    /* clear: chunk indices stable, every cell +FAR, all dirty, no geometry */
+    const uint32_t nchunks = a.chunk_count;
+    sfield_clear(&a);
+    CHECK(a.chunk_count == nchunks, "clear keeps chunk indices stable (%u)", nchunks);
+    bool all_empty = true;
+    for (int32_t z = bmin.z; z < bmax.z && all_empty; ++z)
+        for (int32_t y = bmin.y; y < bmax.y && all_empty; ++y)
+            for (int32_t x = bmin.x; x < bmax.x && all_empty; ++x)
+                if (sfield_get_sdf(&a, x, y, z) != SFIELD_SDF_FAR) all_empty = false;
+    CHECK(all_empty, "clear resets every cell to +FAR");
+    uint32_t dirty = 0;
+    for (uint32_t i = 0; i < a.chunk_count; ++i) dirty += a.chunks[i].dirty;
+    CHECK(dirty == a.chunk_count, "clear marks every chunk dirty for remesh");
+    remesh_dirty(&a, &ma);
+    CHECK(total_tris(&a, &ma) == 0, "remesh after clear produces no geometry");
+
+    mstore_free(&ma);
+    mstore_free(&mb);
+    sfield_free(&a);
+    sfield_free(&b);
+    sfield_free(&c);
+    sfield_free(&d);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);   /* crash bisect: never lose output */
     test_volume_basic();
@@ -440,6 +546,7 @@ int main(void) {
     test_multichunk_borders();
     test_determinism_and_dirty();
     test_plane_roundtrip();
+    test_terrain();
     printf("[loom-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail > 100 ? 100 : g_fail;
 }

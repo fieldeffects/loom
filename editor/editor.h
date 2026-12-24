@@ -26,8 +26,7 @@
  *     (editor/meshsw.h, same camera + light + palette) is the
  *     --headless capture path and the OpenGL-backend fallback.
  *   - Picking: orthographic ray vs the extracted triangles (meshsw.h), so
- *     edits land exactly on the visible surface. Physics (the chrome test
- *     ball) samples the volume directly via sfield_gradient.
+ *     edits land exactly on the visible surface.
  *
  * Run modes (main.c):
  *     loom                — interactive editor window
@@ -73,7 +72,7 @@
 /* The editor layout, declared in s7 and evaluated by editor_build_ui:
  *   common.scm   — shared helpers (sector macro, …)
  *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
- *   viewport.scm, toolbar.scm — one file per node type (<prefix>-descriptor)
+ *   viewport.scm, toolbar.scm, terragen.scm — one file per node type
  *   init.scm     — entry point: load-module + place-node per node
  * See docs/gui.md. */
 static const char editor_common_scm[] = {
@@ -90,6 +89,10 @@ static const char editor_viewport_scm[] = {
 };
 static const char editor_toolbar_scm[] = {
     #embed "toolbar.scm"
+    , 0
+};
+static const char editor_terragen_scm[] = {
+    #embed "terragen.scm"
     , 0
 };
 static const char editor_init_scm[] = {
@@ -112,9 +115,6 @@ enum {
 #define EDITOR_WIDTH  1280
 #define EDITOR_HEIGHT 720
 
-/** @brief Physics ball radius (world units). */
-#define EDITOR_BALL_R 2.0f
-
 /** @brief The editor application state. */
 typedef struct {
     Field*      field;
@@ -131,19 +131,16 @@ typedef struct {
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
     bool        view_btn_was, save_btn_was, load_btn_was;
 
+    /* terrain generator node (editor/terragen.scm; sliders + GENERATE/CLEAR) */
+    Entity*     tg_maxh, *tg_feature, *tg_seed, *tg_rocks, *tg_gen, *tg_clear;
+    bool        tg_gen_was, tg_clear_was;
+    SFTerrainParams terragen;       ///< live parameters read from the sliders
+
     /* the authoritative world + derived render caches */
     SField      world;
     SNetsCtx    snctx;             ///< extraction scratch (reused per chunk)
     SNMesh*     meshes;            ///< per-chunk extracted meshes (index-stable)
     uint32_t    mesh_cap;
-
-    /* regular (non-extracted) meshes sharing the same pipeline: the chrome
-     * test ball doubles as the physics integration demo */
-    SNMesh      ball_src;          ///< unit icosphere at the origin
-    SNMesh      ball_draw;         ///< ball_src translated to the current position
-    float       ball_x, ball_y, ball_z;
-    float       ball_vx, ball_vy, ball_vz;
-    bool        ball_alive;
 
     /* tuning (editor/tuning.scm; read back at startup) */
     EditorLight light;
@@ -190,7 +187,6 @@ typedef struct {
 } Editor;
 
 /* forward declarations (defined further down in this file) */
-static void editor_make_icosphere(SNMesh* restrict m, float radius);
 static double editor_now_dbg(void);
 
 /** @brief Software palette derived from the tuning materials (meshsw needs
@@ -223,11 +219,9 @@ static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bou
     editor_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!g_sw_zbuf)
         g_sw_zbuf = malloc((size_t)layer->width * layer->height * sizeof(float));
-    const SNMesh* extras[1];
-    extras[0] = &ed->ball_draw;
     meshsw_raster(&cam, &ed->light, editor_sw_palette,
                   ed->meshes, ed->world.chunk_count,
-                  ed->ball_alive ? extras : nullptr, ed->ball_alive ? 1u : 0u,
+                  nullptr, 0,
                   layer, bounds, g_sw_zbuf);
 }
 
@@ -331,6 +325,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         { "editor/tuning.scm",   editor_tuning_scm,   (s7_int)(sizeof(editor_tuning_scm) - 1)   },
         { "editor/viewport.scm", editor_viewport_scm, (s7_int)(sizeof(editor_viewport_scm) - 1) },
         { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
+        { "editor/terragen.scm", editor_terragen_scm, (s7_int)(sizeof(editor_terragen_scm) - 1) },
         { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
     };
     for (size_t i = 0; i < sizeof(scm_files) / sizeof(scm_files[0]); ++i) {
@@ -355,10 +350,18 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
     ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
     ed->load_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-load-uid"));
+    ed->tg_maxh       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-maxh-uid"));
+    ed->tg_feature    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-feature-uid"));
+    ed->tg_seed       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-seed-uid"));
+    ed->tg_rocks      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-rocks-uid"));
+    ed->tg_gen        = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-gen-uid"));
+    ed->tg_clear      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-clear-uid"));
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->add_box || !ed->sub_box || !ed->paint_box || !ed->brush_slider ||
         !ed->mat_slider || !ed->view_btn || !ed->mode_box ||
-        !ed->save_btn || !ed->load_btn)
+        !ed->save_btn || !ed->load_btn ||
+        !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
+        !ed->tg_gen || !ed->tg_clear)
         fprintf(stderr, "[editor] init.scm did not publish the expected handles\n");
 
     /* Normalise the viewport entity's bounds r/b (inclusive) — see viewport.h. */
@@ -367,8 +370,12 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
 
 /* --- world lifecycle ----------------------------------------------------------- */
 
-/** @brief Init the volume + extraction scratch + demo scene (deterministic). */
-static void editor_world_init(Editor* restrict ed) {
+/**
+ * @brief Init the volume + extraction scratch. With @p seed_demo the demo scene
+ *        is generated (bench/headless); the interactive window starts on an
+ *        EMPTY grid — terrain is generated on demand via the GEN button.
+ */
+static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     auto ext = (Viewport*)ed->viewport->extension;
     sfield_init(&ed->world, 32,
                 (SFCoord){ ext->bx0, ext->by0, ext->bz0 },
@@ -377,15 +384,39 @@ static void editor_world_init(Editor* restrict ed) {
         fprintf(stderr, "[editor] extraction scratch alloc failed\n");
         exit(1);
     }
-    sfield_scene_demo(&ed->world, 20260101u);
-
-    /* chrome test ball: unit icosphere (subdivision-1), scaled to radius 2 */
-    editor_make_icosphere(&ed->ball_src, EDITOR_BALL_R);
-    memset(&ed->ball_draw, 0, sizeof(SNMesh));
-    ed->ball_x = 0.0f; ed->ball_y = 0.0f; ed->ball_z = 26.0f;
-    ed->ball_vx = 1.5f; ed->ball_vy = 0.0f; ed->ball_vz = 0.0f;
-    ed->ball_alive = true;
+    if (seed_demo) sfield_scene_demo(&ed->world, 20260101u);
     ed->field->repaint = true;   /* draw the freshly built scene without input */
+}
+
+/** @brief Default terrain-generator parameters (match terragen.scm defaults). */
+static void editor_terragen_defaults(Editor* restrict ed) {
+    ed->terragen = (SFTerrainParams){ 20260101u, 24.0f, 18.0f, 20u, 1 };
+}
+
+/**
+ * @brief GENERATE button (terragen node): clear the volume and procedurally
+ *        generate random terrain from the current slider parameters
+ *        (deterministic per seed; the parameters are logged). The next
+ *        per-frame remesh picks up the dirty chunks.
+ */
+static void editor_generate_terrain(Editor* restrict ed) {
+    const double t0 = editor_now_dbg();
+    ed->terragen.material = ed->brush_material;   /* uniform: the MAT slider */
+    sfield_clear(&ed->world);
+    sfield_scene_terrain(&ed->world, ed->terragen);
+    ed->field->repaint = true;
+    printf("[editor] GENERATE terrain: seed %u, max height %.1f, feature %.1f, rocks %u, mat %u"
+           " — %u chunks, %.1f ms\n",
+           ed->terragen.seed, ed->terragen.max_height, ed->terragen.feature,
+           ed->terragen.rocks, ed->terragen.material,
+           ed->world.chunk_count, (editor_now_dbg() - t0) * 1e3);
+}
+
+/** @brief CLEAR button (terragen node): empty the volume (back to the grid). */
+static void editor_clear_world(Editor* restrict ed) {
+    sfield_clear(&ed->world);
+    ed->field->repaint = true;
+    printf("[editor] CLEAR: volume empty\n");
 }
 
 /** @brief Ensure the per-chunk mesh array covers the volume's chunks. */
@@ -446,14 +477,9 @@ static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z
     editor_cam_build(&cam, ed->viewport, ed->field->width, ed->field->height);
     SwRay ray;
     editor_cam_ray(&cam, (float)fx, (float)fy, &ray);
-    const SNMesh* extras[1];
-    const int32_t extra_ids[1] = { -1 };
-    extras[0] = &ed->ball_draw;
     editor_meshes_sync(ed);
     return sw_pick(&ray, ed->meshes, ed->world.chunk_count,
-                   ed->ball_alive ? extras : nullptr,
-                   ed->ball_alive ? extra_ids : nullptr,
-                   ed->ball_alive ? 1u : 0u, hit);
+                   nullptr, nullptr, 0, hit);
 }
 
 /** @brief LMB press: brush at the picked surface (or the ground plane). */
@@ -548,72 +574,46 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     }
 }
 
+/**
+ * @brief Poll the terrain-generator node: copy the parameter sliders into
+ *        ed->terragen, fire GENERATE / CLEAR on the rising edge of a click.
+ */
+static void editor_poll_terragen(Editor* restrict ed) {
+    if (ed->tg_maxh) {
+        const float v = ed->tg_maxh->value[CP_COARSE] + ed->tg_maxh->value[CP_FINE];
+        if (v >= 1.0f) ed->terragen.max_height = v > 40.0f ? 40.0f : v;
+    }
+    if (ed->tg_feature) {
+        const float v = ed->tg_feature->value[CP_COARSE] + ed->tg_feature->value[CP_FINE];
+        if (v >= 1.0f) ed->terragen.feature = v > 64.0f ? 64.0f : v;
+    }
+    if (ed->tg_seed) {
+        const float v = ed->tg_seed->value[CP_COARSE] + ed->tg_seed->value[CP_FINE];
+        if (v >= 1.0f) ed->terragen.seed = (uint32_t)(v > 9999999.0f ? 9999999.0f : v);
+    }
+    if (ed->tg_rocks) {
+        const float v = ed->tg_rocks->value[CP_COARSE] + ed->tg_rocks->value[CP_FINE];
+        ed->terragen.rocks = (uint32_t)(v < 0.0f ? 0.0f : (v > 60.0f ? 60.0f : v));
+    }
+    if (ed->tg_gen) {
+        const bool down = ed->tg_gen->value[CP_COARSE] > 0.5f;
+        if (down && !ed->tg_gen_was)
+            editor_generate_terrain(ed);
+        ed->tg_gen_was = down;
+    }
+    if (ed->tg_clear) {
+        const bool down = ed->tg_clear->value[CP_COARSE] > 0.5f;
+        if (down && !ed->tg_clear_was)
+            editor_clear_world(ed);
+        ed->tg_clear_was = down;
+    }
+}
+
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
 [[nodiscard]] static inline bool editor_over_viewport(const Editor* restrict ed, int x, int y) {
     const Field* f = ed->field;
     return field_frame_get(f->layer[SC], (uint32_t)x, (uint32_t)y) == ed->viewport->index &&
            field_frame_get(f->layer[SN], (uint32_t)x, (uint32_t)y) == ed->viewport_node->index;
-}
-
-/* --- physics ball ------------------------------------------------------------------- */
-
-/**
- * @brief Step the test ball: gravity + field-sampled collision against the
- *        AUTHORITATIVE volume (never the mesh). Fixed 120 Hz substeps keep
- *        it deterministic regardless of frame rate. Contact resolution:
- *        push out along the SDF gradient until sdf(centre) >= r, then kill
- *        the into-surface velocity component (restitution 0, tangential
- *        damping 0.99). The ball is a REGULAR mesh sharing the extracted
- *        surfaces' pipeline (lighting/materials proof).
- */
-static void editor_ball_step(Editor* restrict ed, double dt) {
-    if (!ed->ball_alive) return;
-    const float sub = 1.0f / 120.0f;
-    int steps = (int)(dt / (double)sub);
-    if (steps > 8) steps = 8;
-    if (steps < 1) steps = 1;
-    for (int s = 0; s < steps; ++s) {
-        ed->ball_vz -= 30.0f * sub;   /* gravity */
-        ed->ball_x += ed->ball_vx * sub;
-        ed->ball_y += ed->ball_vy * sub;
-        ed->ball_z += ed->ball_vz * sub;
-        /* two relaxation passes against the field */
-        for (int it = 0; it < 2; ++it) {
-            const float d = sfield_sample(&ed->world, ed->ball_x, ed->ball_y, ed->ball_z);
-            if (d >= EDITOR_BALL_R) break;
-            float nx, ny, nz;
-            sfield_gradient(&ed->world, ed->ball_x, ed->ball_y, ed->ball_z, &nx, &ny, &nz);
-            const float push = EDITOR_BALL_R - d;
-            ed->ball_x += nx * push;
-            ed->ball_y += ny * push;
-            ed->ball_z += nz * push;
-            const float vn = ed->ball_vx * nx + ed->ball_vy * ny + ed->ball_vz * nz;
-            if (vn < 0.0f) {
-                ed->ball_vx -= vn * nx;
-                ed->ball_vy -= vn * ny;
-                ed->ball_vz -= vn * nz;
-            }
-            ed->ball_vx *= 0.995f;
-            ed->ball_vy *= 0.995f;
-        }
-        /* rest when slow and near the floor */
-        if (ed->ball_z < -4.0f) ed->ball_alive = false;
-    }
-    /* bake the current position into the draw mesh */
-    ed->ball_draw.vert_count = ed->ball_src.vert_count;
-    if (ed->ball_draw.vert_cap < ed->ball_src.vert_count) {
-        ed->ball_draw.vert_cap = ed->ball_src.vert_count;
-        ed->ball_draw.v = realloc(ed->ball_draw.v,
-                                  (size_t)ed->ball_draw.vert_cap * sizeof(SNVertex));
-    }
-    memcpy(ed->ball_draw.v, ed->ball_src.v, (size_t)ed->ball_src.vert_count * sizeof(SNVertex));
-    for (uint32_t i = 0; i < ed->ball_draw.vert_count; ++i) {
-        ed->ball_draw.v[i].px += ed->ball_x;
-        ed->ball_draw.v[i].py += ed->ball_y;
-        ed->ball_draw.v[i].pz += ed->ball_z;
-    }
-    ed->ball_draw.tri_count = ed->ball_src.tri_count;
-    ++ed->ball_draw.revision;
 }
 
 /* --- input --------------------------------------------------------------------- */
@@ -920,6 +920,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     ed.light.intensity = 1.0f;
     editor_materials_default(ed.materials);
     memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
+    editor_terragen_defaults(&ed);
 
     ed.window = SDL_CreateWindow("loom — mesh slice", (int)w, (int)h, flags);
     fprintf(stderr, "[editor] window: %s\n", ed.window ? "ok" : SDL_GetError());
@@ -948,9 +949,9 @@ static int editor_run(uint32_t w, uint32_t h) {
 
     editor_build_ui(&ed, w, h);
     fprintf(stderr, "[editor] build_ui returned\n");
-    editor_world_init(&ed);
+    editor_world_init(&ed, false);   /* empty grid; the terragen node generates */
     fprintf(stderr, "[editor] world ready\n");
-    printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d)\n",
+    printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d) — empty grid, TERRAIN panel generates\n",
            ed.world.chunk_count, ed.world.chunk, ed.world.bmin.x, ed.world.bmax.x);
 
     if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
@@ -959,7 +960,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         SDL_Quit();
         return 1;
     }
-    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB carve, Esc quit\n",
+    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB carve, Esc quit (TERRAIN panel: generate/clear)\n",
            EDITOR_RENDERER_NAME, w, h);
     fprintf(stderr, "[editor] renderer_init ok\n");
     editor_upload_all(&ed);
@@ -1012,8 +1013,8 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
         editor_apply_pending_resize(&ed);
         editor_poll_toolbar(&ed);
+        editor_poll_terragen(&ed);
         editor_remesh_dirty(&ed);
-        editor_ball_step(&ed, frame_interval);
         field_new_frame(ed.field);
 
         /* Debug hooks (window-size independent). */
@@ -1105,13 +1106,9 @@ static int editor_run(uint32_t w, uint32_t h) {
             auto ext = (Viewport*)ed.viewport->extension;
             EditorCam cam;
             editor_cam_build(&cam, ed.viewport, ed.field->width, ed.field->height);
-            const SNMesh* extras[1];
-            const int32_t extra_ids[1] = { -1 };
-            extras[0] = &ed.ball_draw;
             ed.uploads_last = mesh_gpu_frame(&ed.mesh_gpu, &ed.renderer, &cam, &ed.light,
                                              ed.materials, ed.meshes, ed.world.chunk_count,
-                                             ed.ball_alive ? extras : nullptr, extra_ids,
-                                             ed.ball_alive ? 1u : 0u,
+                                             nullptr, nullptr, 0,
                                              ext->mode, &ed.world, &ed.viewport->bounds,
                                              (uint32_t)(ed.viewport_node - ed.field->node));
             LOOM_ZONE_END();
@@ -1163,9 +1160,9 @@ static int editor_run(uint32_t w, uint32_t h) {
                                      ((double)SFIELD_CHUNK_VOL * 6.0) / (1024.0 * 1024.0);
                 const double mesh_mb = 0.0;   /* filled by the GPU path below */
                 snprintf(buf, sizeof buf,
-                         "REMESH %.2fms  DIRTY %u  TRIS %llu  UPLOADS %u  VOL %.1fMB  MESH %.1fMB  BALL z=%.1f",
+                         "REMESH %.2fms  DIRTY %u  TRIS %llu  UPLOADS %u  VOL %.1fMB  MESH %.1fMB",
                          ed.remesh_ms, ed.dirty_last, (unsigned long long)ed.tri_count,
-                         ed.uploads_last, vol_mb, mesh_mb, ed.ball_z);
+                         ed.uploads_last, vol_mb, mesh_mb);
                 field_set_text_data(ed.stats_box, buf);
                 fprintf(stderr, "[stats] %s\n", buf);
                 ed.field->repaint = true;
@@ -1199,8 +1196,6 @@ static int editor_run(uint32_t w, uint32_t h) {
     s7_free(ed.s7);
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
-    free(ed.ball_src.v);
-    free(ed.ball_draw.v);
     snets_ctx_free(&ed.snctx);
     sfield_free(&ed.world);
     SDL_DestroyWindow(ed.window);
@@ -1239,11 +1234,12 @@ static int editor_bench(uint32_t w, uint32_t h) {
     memset(&ed, 0, sizeof(ed));
     editor_materials_default(ed.materials);
     memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
+    editor_terragen_defaults(&ed);
     ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
     ed.light.ambient = 0.30f;
     ed.light.intensity = 1.0f;
     editor_build_ui(&ed, w, h);
-    editor_world_init(&ed);
+    editor_world_init(&ed, true);
     editor_meshes_sync(&ed);
     const int N = 30;
 
@@ -1295,8 +1291,6 @@ static int editor_bench(uint32_t w, uint32_t h) {
 
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
-    free(ed.ball_src.v);
-    free(ed.ball_draw.v);
     snets_ctx_free(&ed.snctx);
     sfield_free(&ed.world);
     fieldDestroyField(ed.field);
@@ -1335,51 +1329,9 @@ static int editor_write_ppm(const Frame* restrict f, const char* path) {
  *         (defined near the top of this file: editor_sw_overlay) */
 
 /**
- * @brief Build a unit icosahedron sphere mesh (20 faces, non-indexed soup)
- *        scaled to @p radius, material 6 (chrome mint). This is the REGULAR
- *        test mesh: it shares the extracted surfaces' pipeline, lighting and
- *        material table (the "same code path" proof), and doubles as the
- *        physics ball.
- */
-static void editor_make_icosphere(SNMesh* restrict m, float radius) {
-    memset(m, 0, sizeof(*m));
-    static const float t = 1.618033988749895f;
-    static const float verts[12][3] = {
-        { -1,  t,  0 }, {  1,  t,  0 }, { -1, -t,  0 }, {  1, -t,  0 },
-        {  0, -1,  t }, {  0,  1,  t }, {  0, -1, -t }, {  0,  1, -t },
-        {  t,  0, -1 }, {  t,  0,  1 }, { -t,  0, -1 }, { -t,  0,  1 },
-    };
-    static const int faces[20][3] = {
-        { 0, 11,  5 }, { 0,  5,  1 }, { 0,  1,  7 }, { 0,  7, 10 }, { 0, 10, 11 },
-        { 1,  5,  9 }, { 5, 11,  4 }, {11, 10,  2 }, {10,  7,  6 }, { 7,  1,  8 },
-        { 3,  9,  4 }, { 3,  4,  2 }, { 3,  2,  6 }, { 3,  6,  8 }, { 3,  8,  9 },
-        { 4,  9,  5 }, { 2,  4, 11 }, { 6,  2, 10 }, { 8,  6,  7 }, { 9,  8,  1 },
-    };
-    m->vert_cap = 60;
-    m->v = malloc((size_t)m->vert_cap * sizeof(SNVertex));
-    for (int f = 0; f < 20; ++f) {
-        float p[3][3], n[3][3];
-        for (int k = 0; k < 3; ++k) {
-            const float* src = verts[faces[f][k]];
-            const float l = sqrtf(src[0] * src[0] + src[1] * src[1] + src[2] * src[2]);
-            n[k][0] = src[0] / l; n[k][1] = src[1] / l; n[k][2] = src[2] / l;
-            p[k][0] = n[k][0] * radius; p[k][1] = n[k][1] * radius; p[k][2] = n[k][2] * radius;
-        }
-        for (int k = 0; k < 3; ++k) {
-            SNVertex* v = &m->v[m->vert_count++];
-            v->px = p[k][0]; v->py = p[k][1]; v->pz = p[k][2];
-            v->nx = n[k][0]; v->ny = n[k][1]; v->nz = n[k][2];
-            v->mat = 6;
-        }
-    }
-    m->tri_count = 20;
-    ++m->revision;
-}
-
-/**
  * @brief Headless mode: no window/GPU. Builds the UI through the s7 layout,
  *        seeds the demo scene, extracts it, runs the host-integration checks
- *        (brush via screen pick, radio modes, save/load, the physics ball),
+ *        (brush via screen pick, radio modes, save/load),
  *        renders the meshes with the SOFTWARE rasteriser through the same
  *        viewport hook the OpenGL backend uses, and writes the composited
  *        frame to editor_headless.ppm. Data-level volume/extraction tests
@@ -1392,13 +1344,14 @@ static int editor_headless(uint32_t w, uint32_t h) {
     memset(&ed, 0, sizeof(ed));
     editor_materials_default(ed.materials);
     memcpy(g_sw_mats, ed.materials, sizeof g_sw_mats);
+    editor_terragen_defaults(&ed);
     ed.light.dx = 0.45f; ed.light.dy = -0.30f; ed.light.dz = 0.84f;
     ed.light.ambient = 0.30f;
     ed.light.intensity = 1.0f;
 
     printf("[headless] build UI (%ux%u)\n", w, h);
     editor_build_ui(&ed, w, h);
-    editor_world_init(&ed);
+    editor_world_init(&ed, true);
     g_sw_ed = &ed;
     field_viewport_mesh_sw = editor_sw_overlay;   /* the software mesh path */
     editor_meshes_sync(&ed);
@@ -1485,19 +1438,6 @@ static int editor_headless(uint32_t w, uint32_t h) {
               "VIEW release does not cycle again (%d)", ext->mode);
         editor_set_view_mode(&ed, VP_MODE_LIT);  /* restore for the capture */
         ed.view_btn_was = false;
-    }
-
-    /* physics ball: drop it on the carved hill, step deterministically */
-    {
-        ed.ball_x = 0.0f; ed.ball_y = 0.0f; ed.ball_z = 26.0f;
-        ed.ball_vx = 0.0f; ed.ball_vy = 0.0f; ed.ball_vz = 0.0f;
-        for (int i = 0; i < 600; ++i) editor_ball_step(&ed, 1.0 / 60.0);
-        const float d = sfield_sample(&ed.world, ed.ball_x, ed.ball_y, ed.ball_z);
-        const float speed = sqrtf(ed.ball_vx * ed.ball_vx + ed.ball_vy * ed.ball_vy +
-                                  ed.ball_vz * ed.ball_vz);
-        CHECK(ed.ball_alive && d > EDITOR_BALL_R - 0.6f && speed < 2.0f,
-              "ball rests on the field surface (sdf=%.2f want>=%.2f, speed=%.2f)",
-              d, EDITOR_BALL_R - 0.6f, speed);
     }
 
     /* save/load through the host path: .manifold asset round-trip (cell-exact
@@ -1606,10 +1546,61 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ext->rot = 0; ext->zoom = 1; ext->pan_x = 0; ext->pan_y = 0;
     }
 
+    /* TERRAIN GEN node: set the parameter sliders, press GENERATE through
+     * the poll path (exactly like the windowed host), terrain generates;
+     * release must NOT fire again; then CLEAR -> empty grid */
+    {
+        CHECK(ed.tg_gen && ed.tg_clear && ed.tg_maxh && ed.tg_feature &&
+              ed.tg_seed && ed.tg_rocks, "init.scm published the terragen handles");
+        ed.tg_maxh->value[CP_COARSE]    = 14.0f;
+        ed.tg_feature->value[CP_COARSE] = 22.0f;
+        ed.tg_seed->value[CP_COARSE]    = 424242.0f;
+        ed.tg_rocks->value[CP_COARSE]   = 8.0f;
+        ed.tg_gen->value[CP_COARSE] = 1.0f;    /* press */
+        editor_poll_terragen(&ed);
+        CHECK(ed.terragen.seed == 424242u && ed.terragen.max_height == 14.0f &&
+              ed.terragen.feature == 22.0f && ed.terragen.rocks == 8u,
+              "terragen sliders drove the parameters (seed=%u maxh=%.1f feat=%.1f rocks=%u)",
+              ed.terragen.seed, ed.terragen.max_height, ed.terragen.feature, ed.terragen.rocks);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "GENERATE extracted terrain (%llu tris over %u chunks)",
+              (unsigned long long)ed.tri_count, ed.world.chunk_count);
+        bool floor_solid = true;
+        for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && floor_solid; y += 7)
+            for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && floor_solid; x += 7)
+                if (sfield_get_sdf(&ed.world, x, y, ed.world.bmin.z) >= 0.0f) floor_solid = false;
+        CHECK(floor_solid, "GENERATE terrain covers the workspace floor");
+        /* max height respected: with maxh=14 nothing is solid at z >= 18 */
+        bool high_empty = true;
+        for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && high_empty; y += 3)
+            for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && high_empty; x += 3)
+                if (sfield_get_sdf(&ed.world, x, y, 18) <= 0.0f) high_empty = false;
+        CHECK(high_empty, "max height respected (z >= 18 empty with maxh=14)");
+        bool uniform = true;
+        for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && uniform; y += 5)
+            for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && uniform; x += 5)
+                for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z && uniform; ++z)
+                    if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f &&
+                        sfield_get_mat(&ed.world, x, y, z) != ed.terragen.material)
+                        uniform = false;
+        CHECK(uniform, "GENERATE terrain is one uniform material (mat %u)",
+              ed.terragen.material);
+        CHECK(sfield_get_sdf(&ed.world, 0, 0, ed.world.bmax.z - 1) > 0.0f,
+              "GENERATE terrain leaves the top slice empty");
+        ed.tg_gen->value[CP_COARSE] = 0.0f;    /* release (core toggled back) */
+        editor_poll_terragen(&ed);
+        CHECK(ed.world.revision > 0 && ed.tri_count > 2000,
+              "GENERATE release does not fire again");
+        ed.tg_clear->value[CP_COARSE] = 1.0f;  /* press CLEAR */
+        editor_poll_terragen(&ed);
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count == 0, "CLEAR returns the volume to empty (%llu tris)",
+              (unsigned long long)ed.tri_count);
+    }
+
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
-    free(ed.ball_src.v);
-    free(ed.ball_draw.v);
     free(g_sw_zbuf);
     g_sw_zbuf = nullptr;
     snets_ctx_free(&ed.snctx);

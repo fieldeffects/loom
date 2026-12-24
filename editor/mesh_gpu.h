@@ -13,7 +13,7 @@
  *       2. shadow pass: depth-only, directional light ortho matrix,
  *          fit to the workspace (editor/meshsw.h: editor_light_matrix)
  *       3. mesh pass: offscreen MSAA colour + depth, the SAME pipeline for
- *          extracted chunks and regular meshes (the chrome test ball):
+ *          extracted chunks and regular meshes (extras):
  *          PBR-lite + 3x3 PCF shadows + triplanar micro-detail + debug
  *          modes (wireframe / normals / material ids / dirty flash)
  *   -> renderer_begin_render -> draw_layer(BG/NG) -> mesh_gpu_draw():
@@ -151,7 +151,7 @@ typedef struct {
     VkSampler             sn_sampler;
 
     /* persistent per-mesh vertex buffers (parallel to the volume's chunks,
-     * plus extras: [0] = the test ball) */
+     * plus slots for extra regular meshes) */
     MeshBuf*     bufs;
     uint32_t     buf_cap;
     MeshBuf      extra[2];

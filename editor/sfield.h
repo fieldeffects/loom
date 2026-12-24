@@ -348,22 +348,25 @@ static uint32_t sfield_mark_dirty(SField* restrict f, SFCoord lo, SFCoord hi) {
 /* --- edits --------------------------------------------------------------------------- */
 
 /**
- * @brief Stamp an axis-aligned rounded-box brush.
+ * @brief Stamp an axis-aligned rounded-box brush at a float centre.
  *
- * The brush shape is the SDF of a box with float half-extents @p half and
- * corner radius @p round (round == half makes it an exact sphere). The
- * stamped cell AABB is ceil(half) + 1, so every cell within ~1.5 cells of
+ * The brush shape is the SDF of a box with float half-extents @p hx/@p hy/@p hz
+ * and corner radius @p round (round == half makes it an exact sphere). The
+ * stamped cell AABB is ceil(half) + 2, so every cell within ~2.5 cells of
  * the new surface receives an exact distance — the region Surface Nets
  * interpolates in. Cells farther out keep their previous value
- * (sign-correct; see the file comment).
+ * (sign-correct; see the file comment). Use a half-extent strictly greater
+ * than 0.5 to make a column of cells solid: samples sit at cell centres
+ * (x+0.5), so half == 0.5 at an integer centre puts them exactly ON the box
+ * face (d = 0).
  *
  * @param op    SFIELD_UNION / SFIELD_SUBTRACT / SFIELD_PAINT
  * @param mat   material id for UNION (claimed cells) and PAINT.
  * @return      number of cells whose value changed (0 = no-op).
  */
-static uint32_t sfield_brush_box(SField* restrict f, SFCoord c,
-                                 float hx, float hy, float hz, float round,
-                                 uint8_t mat, SFieldOp op) {
+static uint32_t sfield_brush_box_f(SField* restrict f, float cx, float cy, float cz,
+                                   float hx, float hy, float hz, float round,
+                                   uint8_t mat, SFieldOp op) {
     if (round < 0.0f) round = 0.0f;
     if (hx < 0.0f || hy < 0.0f || hz < 0.0f) return 0;
     /* interior half-extents for the rounded box SDF */
@@ -372,8 +375,8 @@ static uint32_t sfield_brush_box(SField* restrict f, SFCoord c,
      * the new surface receives an exact stamped distance (the band Surface
      * Nets interpolates in and the gradient normals read). */
     const int32_t ax = (int32_t)ceilf(hx) + 2, ay = (int32_t)ceilf(hy) + 2, az = (int32_t)ceilf(hz) + 2;
-    const SFCoord lo = { c.x - ax, c.y - ay, c.z - az };
-    const SFCoord hi = { c.x + ax, c.y + ay, c.z + az };
+    const SFCoord lo = { (int32_t)floorf(cx) - ax, (int32_t)floorf(cy) - ay, (int32_t)floorf(cz) - az };
+    const SFCoord hi = { (int32_t)floorf(cx) + ax, (int32_t)floorf(cy) + ay, (int32_t)floorf(cz) + az };
     /* clip to the workspace */
     SFCoord a = lo, b = hi;
     if (a.x < f->bmin.x) a.x = f->bmin.x;
@@ -393,9 +396,9 @@ static uint32_t sfield_brush_box(SField* restrict f, SFCoord c,
                 /* rounded box SDF: q = |p - c| - (half - round);
                  * d = length(max(q,0)) + min(max(q),0) - round.
                  * (half == round degenerates to an exact sphere.) */
-                const float qx = fabsf((float)x + 0.5f - (float)c.x) - ix;
-                const float qy = fabsf((float)y + 0.5f - (float)c.y) - iy;
-                const float qz = fabsf((float)z + 0.5f - (float)c.z) - iz;
+                const float qx = fabsf((float)x + 0.5f - cx) - ix;
+                const float qy = fabsf((float)y + 0.5f - cy) - iy;
+                const float qz = fabsf((float)z + 0.5f - cz) - iz;
                 const float ox = fmaxf(qx, 0.0f), oy = fmaxf(qy, 0.0f), oz = fmaxf(qz, 0.0f);
                 float d = sqrtf(ox * ox + oy * oy + oz * oz)
                         + fminf(fmaxf(qx, fmaxf(qy, qz)), 0.0f) - round;
@@ -446,6 +449,14 @@ static uint32_t sfield_brush_box(SField* restrict f, SFCoord c,
     }
     LOOM_ZONE_END(); }
     return changed;
+}
+
+/** @brief Integer-centre variant (the usual brush API). */
+static inline uint32_t sfield_brush_box(SField* restrict f, SFCoord c,
+                                         float hx, float hy, float hz, float round,
+                                         uint8_t mat, SFieldOp op) {
+    return sfield_brush_box_f(f, (float)c.x, (float)c.y, (float)c.z,
+                              hx, hy, hz, round, mat, op);
 }
 
 /** @brief Sphere brush: a rounded box with half == round (exact sphere SDF). */
@@ -500,6 +511,126 @@ static void sfield_scene_demo(SField* restrict f, uint32_t seed) {
     /* painted stripes on the origin hill */
     for (int i = 0; i < 4; ++i)
         sfield_brush_sphere(f, (SFCoord){ -4 + i * 3, 6, 14 + i }, 3.0f, 4, SFIELD_PAINT);
+    ++f->revision;
+    LOOM_ZONE_END(); }
+}
+
+/* --- procedural terrain ------------------------------------------------------------- */
+
+/** @brief Deterministic 2D lattice hash (explicit seed, no global state). */
+static inline uint32_t sfield_hash2d(int32_t x, int32_t y, uint32_t seed) {
+    uint32_t h = (uint32_t)x * 0x9E3779B1u ^ (uint32_t)y * 0x85EBCA77u ^ seed * 0xC2B2AE3Du;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+/** @brief Smooth value noise in [0,1] on an integer lattice (seeded). */
+static inline float sfield_vnoise01(uint32_t seed, float x, float y) {
+    const int32_t xi = (int32_t)floorf(x), yi = (int32_t)floorf(y);
+    const float fx = x - (float)xi, fy = y - (float)yi;
+    const float u = fx * fx * (3.0f - 2.0f * fx);
+    const float v = fy * fy * (3.0f - 2.0f * fy);
+    const float a = (float)(sfield_hash2d(xi,     yi,     seed) >> 8) * (1.0f / 16777216.0f);
+    const float b = (float)(sfield_hash2d(xi + 1, yi,     seed) >> 8) * (1.0f / 16777216.0f);
+    const float c = (float)(sfield_hash2d(xi,     yi + 1, seed) >> 8) * (1.0f / 16777216.0f);
+    const float d = (float)(sfield_hash2d(xi + 1, yi + 1, seed) >> 8) * (1.0f / 16777216.0f);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+/** @brief Fractal (fBm) value noise in [0,1]. */
+static inline float sfield_fbm(uint32_t seed, float x, float y, int octaves) {
+    float amp = 1.0f, freq = 1.0f, sum = 0.0f, norm = 0.0f;
+    for (int i = 0; i < octaves; ++i) {
+        sum  += amp * sfield_vnoise01(seed + (uint32_t)i * 0x9E3779B9u, x * freq, y * freq);
+        norm += amp;
+        amp  *= 0.5f;
+        freq *= 2.0f;
+    }
+    return sum / norm;
+}
+
+/** @brief Parameters for sfield_scene_terrain — the TERRAIN GEN node's sliders
+ *         (editor/terragen.scm) read back by the host into Editor.terragen. */
+typedef struct {
+    uint32_t seed;        ///< deterministic PRNG seed
+    float    max_height;  ///< highest elevation in cells (terrain spans ~2..max_height)
+    float    feature;     ///< noise feature size in cells (bigger = broader hills)
+    uint32_t rocks;       ///< boulders scattered on the surface
+    uint8_t  material;    ///< single uniform material for the whole terrain
+} SFTerrainParams;
+
+/** @brief Terrain height (continuous) at a world (x, y); deterministic per seed. */
+static inline float sfield_terrain_h(uint32_t seed, float x, float y,
+                                     float feature, float max_h) {
+    if (feature < 1.0f) feature = 1.0f;
+    if (max_h < 3.0f) max_h = 3.0f;
+    const float n     = sfield_fbm(seed,               x / feature,            y / feature,            4);
+    const float swell = sfield_fbm(seed ^ 0x5BF03635u, x / (feature * 2.6f),   y / (feature * 2.6f),   2);
+    const float t = n * 0.7f + swell * swell * 0.3f;   /* ~0..1 */
+    return 2.0f + t * (max_h - 2.0f);
+}
+
+/**
+ * @brief Reset the volume to pure empty WITHOUT removing chunks: chunk indices
+ *        stay stable (the host's mesh/GPU arrays are parallel to them), so
+ *        every chunk is re-filled with +FAR and marked dirty — the next remesh
+ *        extracts empty meshes. Used before (re)generating terrain.
+ */
+static void sfield_clear(SField* restrict f) {
+    { LOOM_ZONE("sfield:clear");
+    for (uint32_t i = 0; i < f->chunk_count; ++i) {
+        SFieldChunk* c = &f->chunks[i];
+        for (uint32_t j = 0; j < SFIELD_CHUNK_VOL; ++j) c->sdf[j] = SFIELD_SDF_FAR;
+        memset(c->mat, 0, SFIELD_CHUNK_VOL);
+        memset(c->flags, 0, SFIELD_CHUNK_VOL);
+        c->dirty = true;
+        c->touched = false;
+    }
+    ++f->revision;
+    LOOM_ZONE_END(); }
+}
+
+/**
+ * @brief Procedurally generate random heightmap terrain over the whole
+ *        workspace: every (x, y) column is filled from the workspace floor up
+ *        to a fractal-noise height (deterministic per @p p.seed, scaled by
+ *        @p p.max_height / @p p.feature), all in ONE uniform material
+ *        (@p p.material), plus @p p.rocks seeded boulders on the surface.
+ *        Each column is one exact-box UNION stamp, so the composed SDF is
+ *        exact at every step edge and top face (min of exact box SDFs).
+ */
+static void sfield_scene_terrain(SField* restrict f, SFTerrainParams p) {
+    { LOOM_ZONE("sfield:terrain");
+    const int32_t z0 = f->bmin.z;
+    const uint8_t mat = p.material;
+    for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
+        for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
+            const float h = sfield_terrain_h(p.seed, (float)x + 0.5f, (float)y + 0.5f,
+                                            p.feature, p.max_height);
+            int32_t top = (int32_t)floorf(h);              /* top solid cell */
+            if (top < z0) top = z0;
+            if (top > f->bmax.z - 2) top = f->bmax.z - 2;
+            /* one vertical box per column, spanning exactly [x,x+1] x [y,y+1]
+             * x [z0, top+1] in continuous coords, so every cell sample of the
+             * column is strictly inside (an integer centre with half 0.5 would
+             * put each sample exactly ON the box face, d = 0, never solid) */
+            const float span = (float)(top + 1 - z0);
+            sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                               (float)z0 + span * 0.5f,
+                               0.5f, 0.5f, span * 0.5f, 0.0f, mat, SFIELD_UNION);
+        }
+    /* seeded boulders resting on the surface for silhouette variety */
+    uint32_t rng = p.seed ? p.seed : 1u;
+    for (uint32_t i = 0; i < p.rocks; ++i) {
+        const float fx = f->bmin.x + 4.0f + sfield_rand01(&rng) * (float)(f->bmax.x - f->bmin.x - 8);
+        const float fy = f->bmin.y + 4.0f + sfield_rand01(&rng) * (float)(f->bmax.y - f->bmin.y - 8);
+        const float fr = 2.0f + sfield_rand01(&rng) * 2.5f;
+        const float fh = sfield_terrain_h(p.seed, fx, fy, p.feature, p.max_height);
+        const SFCoord c = { (int32_t)fx, (int32_t)fy, (int32_t)(fh - fr * 0.5f) };
+        sfield_brush_sphere(f, c, fr, mat, SFIELD_UNION);
+    }
     ++f->revision;
     LOOM_ZONE_END(); }
 }

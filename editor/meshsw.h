@@ -231,8 +231,9 @@ typedef struct {
  * @brief Nearest ray/mesh hit over an array of meshes (Moller-Trumbore).
  * @param chunks  per-chunk meshes of the volume (chunk index reported), or
  *                pass nullptr to treat all as "extra" (-1).
- * @param extra   additional meshes sharing the vertex layout (test mesh,
- *                physics ball); drawn by the GPU through the same pipeline.
+ * @param extra   additional regular meshes sharing the vertex layout (drawn
+ *                by the GPU through the same pipeline); none in the editor
+ *                for now — pass nullptr/0.
  * @return true on hit.
  */
 static bool sw_pick(const SwRay* restrict r,

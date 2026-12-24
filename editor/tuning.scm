@@ -29,5 +29,5 @@
     (list 3 0.51 0.67 1.00 0.45 0.1)  ; wet stone blue
     (list 4 1.00 0.80 0.42 0.60 0.0)  ; amber
     (list 5 0.97 0.55 0.42 0.50 0.0)  ; coral
-    (list 6 0.51 1.00 0.85 0.35 0.6)  ; chrome mint (test/ball)
+    (list 6 0.51 1.00 0.85 0.35 0.6)  ; chrome mint
   ))

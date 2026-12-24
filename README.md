@@ -92,8 +92,9 @@ brush-radius and material sliders, applied at the picked surface point
 ## Rendering and engine integration
 
 - **One lighting/material code path** for extracted surfaces and regular
-  meshes: the chrome test ball (a plain icosahedron) is drawn through the
-  same pipeline, uniform and material table as the extracted chunks.
+  meshes: the mesh pipeline takes extra regular meshes through the same
+  pipeline, uniform and material table as the extracted chunks (the extras
+  path; the editor currently draws only the extracted world).
 - **Lighting**: directional sun + ambient, Lambert diffuse, Blinn-Phong
   specular scaled by `(1 − roughness)` — PBR-lite (not full PBR; reported
   as such), one 2048² shadow map with 3×3 PCF and slope-scaled bias.
@@ -108,12 +109,6 @@ brush-radius and material sliders, applied at the picked surface point
   intensity, brush defaults and the material table (id, rgb, roughness,
   metallic) — read back by the host at startup (AGENTS.md §3.2: Scheme
   defines *what the numbers are*).
-- **Physics**: the test ball integrates gravity and collides against the
-  *volume* (never the mesh): `sfield_sample` + `sfield_gradient` push-out at
-  120 Hz fixed substeps — deterministic. Tolerance: the ball rests while
-  `sdf(centre) ≥ r − 0.6` (trilinear sample vs the extracted surface can
-  differ by up to ~half a cell near the iso-zero; the headless test asserts
-  the contact band).
 - **manifold interchange** (the save/load path): `sfield_save_manifold` /
   `sfield_load_manifold` (editor/manifold_io.h) write/read a `.manifold`
   voxel asset using the vendored manifold/ submodule format (SPEC.md):
@@ -161,11 +156,18 @@ cd build\windows-clang-Release
 .\loom.exe --bench                 # extraction / remesh / raster timings
 ```
 
-Controls: **LMB** brush (mode per toolbar; drags are z-locked at press), **RMB** carve, **ALT+LMB**
-rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc** quit. Toolbar: ADD/SUB/PAINT
-radio, BRUSH radius, MAT material, VIEW debug-cycle, SAVE/LOAD as a
-`.manifold` asset (`loom-save.manifold/`), live stats line (remesh ms, dirty
-chunks, triangles, buffer uploads, memory, ball height).
+A fresh window opens on an **empty grid** (no chunks) — terrain is
+generated on demand from the dedicated **TERRAIN** panel (top-right node,
+`editor/terragen.scm`): **MAX H** (max elevation), **FEATURE** (noise feature
+size), **SEED** (deterministic — same seed gives identical terrain, parameters
+logged to stdout), **ROCKS** (boulders), then **GENERATE** (clears the volume
+and generates heightmap terrain: fractal value noise, one exact-box UNION stamp
+per column, one uniform material — the toolbar's MAT selection) and **CLEAR**
+(back to the empty grid). Controls: **LMB** brush (mode per toolbar; drags are z-locked at press),
+**RMB** carve, **ALT+LMB** rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc**
+quit. Toolbar: ADD/SUB/PAINT radio, BRUSH radius, MAT material, VIEW
+debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
+stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).
 
 ## What is verified (and how)
 
@@ -178,7 +180,7 @@ chunks, triangles, buffer uploads, memory, ball height).
 | Dirty-region remeshing (≤1 extract/chunk/frame, exact dirty set) | `loom-tests` |
 | PLANE save/load cell-exact + identical re-extraction | `loom-tests` |
 | `.manifold` asset round-trip cell-exact + identical re-extraction (manifold/ submodule reader + validator) | `loom --headless` checks |
-| Host integration: UI handles, brush-via-screen-pick, radio modes, ball contact, save/load, SDF slice, software render | `loom --headless` checks + `editor_headless.ppm` |
+| Host integration: UI handles, brush-via-screen-pick, radio modes, save/load, SDF slice, software render | `loom --headless` checks + `editor_headless.ppm` |
 | Timings (cold extract, dirty remesh, software raster, save) | `loom --bench` |
 
 The **GPU path** (mesh pipeline, shadows, overlay composite) is built on the
@@ -214,7 +216,7 @@ editor/meshsw.h     shared camera math + software raster + mesh picking
 editor/mesh_gpu.h   Vulkan mesh render path (Vulkan builds only)
 editor/viewport.h   viewport plugin: view transform, grid, SDF slice, hover
 editor/editor.h     host: world lifecycle, remesh scheduler, input, toolbar,
-                    ball physics, bench, headless suite
+                    terragen node, bench, headless suite
 editor/*.scm        UI + tuning (s7 content plane)
 shaders/mesh.*      mesh pipeline (lighting/shadow/debug modes)
 shaders/shadow.*    depth-only shadow pass

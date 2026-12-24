@@ -12,6 +12,7 @@
  |            the current mode shows in the dedicated label right of the button
  |            (tb-mode-uid; the host updates it via field_set_text_data)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
+ |   Terrain generation lives in the dedicated terragen node (terragen.scm).
  |#
 
 (define toolbar-id     #x200)
