@@ -96,6 +96,28 @@ the only sanctioned way for C to obtain widget handles. Per-frame widget
 updates go through the bindings (`set-text`) or direct `field_set_text_data`
 on the read-back handle — never per-frame Scheme evaluation.
 
+### Layout rules (no magic numbers)
+
+`editor/common.scm` defines the basic grid — `ui-unit` (2 px) and `ui-u`
+(n cells → pixels) — and every shared metric as a multiple of it:
+`ui-margin` (window↔panel), `ui-pad` (panel padding), `ui-gap` (between
+elements — 2 px, dense), `ui-text-h` (text height = the font's 8×8 glyph).
+The font must sit CENTRED in UI elements, so every element is one text
+line plus 1 px above and below: `ui-row-h` = `ui-text-h` + `ui-unit` = 10,
+and `ui-btn-h`, `ui-check` alias it. Text entities span the full row
+(`Top: row`, `Height: ui-row-h`) and the field core centres the 8 px glyph
+itself (`(height − 8)/2` = 1 px) — no manual text offset. `ui-row-pitch` =
+row height + gap. Placement helpers:
+`ui-row`, `ui-ctrl-x`, `ui-next-x`; composite controls:
+`ui-text`, `ui-check-label`, `ui-slider-at`, `ui-label-slider`, `ui-button`.
+Node scripts (`viewport.scm`, `toolbar.scm`, `terragen.scm`) derive every
+`Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
+name are content widths expressed as grid multiples (e.g.
+`(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the
+content grid (widest row + padding, button rows derived from panel width).
+`init.scm` places nodes with `ui-margin`. A raw number in a descriptor is a
+bug.
+
 ---
 
 ## 3. Repaint model (read this before debugging "the screen went blank")

@@ -4,6 +4,11 @@
  | Loaded by the host after common.scm, before init.scm.
  | Textboxes are TRANSPARENT so clicks pass through to whatever is below.
  |
+ | LAYOUT: every Left/Top/Width/Height derives from the layout rules in
+ | common.scm (ui-unit/ui-u grid, ui-pad, ui-row, ui-label-w, ui-slider-w,
+ | ui-btn-h, …) — the buttons' width is computed from the panel width, so
+ | no length is named here at all. No magic numbers.
+ |
  | Controls (the C host polls these; see editor/editor.h):
  |   MAX H    — max terrain height slider (cells; terrain spans ~2..MAX H)
  |   FEATURE  — noise feature size slider (cells; bigger = broader hills)
@@ -29,198 +34,41 @@
 (define tg-gen-cap-uid #x30c)
 (define tg-clear-uid   #x30d)
 (define tg-clear-cap-uid #x30e)
-(define terragen-width  250)
-(define terragen-height 160)
+
+;; Panel size from the rules: width = label column + gap + slider + side
+;; padding, height = 6 rows (title + 4 sliders + buttons) + bottom padding.
+(define terragen-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-pad))
+(define terragen-height (+ (ui-row 5) ui-btn-h ui-pad))
 (define terragen-anchors ANCHOR_NONE)
 
+(define tg-title-w (+ ui-label-w ui-gap ui-slider-w))
+;; The two buttons exactly fill the content row: (width - 2*pad - gap) / 2.
+(define tg-btn-w (/ (- terragen-width (* 2 ui-pad) ui-gap) 2))
+
+;; Button row x positions.
+(define tg-gen-x   ui-pad)
+(define tg-clear-x (ui-next-x tg-gen-x tg-btn-w))
+
 (define (terragen-descriptor)
-  (list
-    (sector
-      ID:      terragen-id
-      Width:   terragen-width
-      Height:  terragen-height
-      Type:    ST_NODE
-      Label:   "TERRAGEN"
-      Flags:   0
-    )
-    (sector
-      ID:       tg-title-uid
-      NodeID:   terragen-id
-      Left:     10
-      Top:      6
-      Width:    160
-      Height:   18
-      Type:     ST_TEXTBOX
-      Label:    "TERRAIN GEN"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:       tg-maxh-label-uid
-      NodeID:   terragen-id
-      Left:     10
-      Top:      32
-      Width:    64
-      Height:   18
-      Type:     ST_TEXTBOX
-      Label:    "MAX H"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:           tg-maxh-uid
-      NodeID:       terragen-id
-      Left:         78
-      Top:          30
-      Width:        160
-      Height:       20
-      Type:         ST_SLIDER
-      SubType:      SS_A
-      DefaultValue: 24
-      RangeMin:     4
-      RangeMax:     40
-      StepCoarse:   1
-      StepFine:     0.1
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    (sector
-      ID:       tg-feature-label-uid
-      NodeID:   terragen-id
-      Left:     10
-      Top:      56
-      Width:    64
-      Height:   18
-      Type:     ST_TEXTBOX
-      Label:    "FEATURE"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:           tg-feature-uid
-      NodeID:       terragen-id
-      Left:         78
-      Top:          54
-      Width:        160
-      Height:       20
-      Type:         ST_SLIDER
-      SubType:      SS_A
-      DefaultValue: 18
-      RangeMin:     8
-      RangeMax:     48
-      StepCoarse:   1
-      StepFine:     0.5
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    (sector
-      ID:       tg-seed-label-uid
-      NodeID:   terragen-id
-      Left:     10
-      Top:      80
-      Width:    64
-      Height:   18
-      Type:     ST_TEXTBOX
-      Label:    "SEED"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:           tg-seed-uid
-      NodeID:       terragen-id
-      Left:         78
-      Top:          78
-      Width:        160
-      Height:       20
-      Type:         ST_SLIDER
-      SubType:      SS_A
-      DefaultValue: 20260101
-      RangeMin:     1
-      RangeMax:     9999999
-      StepCoarse:   1
-      StepFine:     0
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    (sector
-      ID:       tg-rocks-label-uid
-      NodeID:   terragen-id
-      Left:     10
-      Top:      104
-      Width:    64
-      Height:   18
-      Type:     ST_TEXTBOX
-      Label:    "ROCKS"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:           tg-rocks-uid
-      NodeID:       terragen-id
-      Left:         78
-      Top:          102
-      Width:        160
-      Height:       20
-      Type:         ST_SLIDER
-      SubType:      SS_A
-      DefaultValue: 20
-      RangeMin:     0
-      RangeMax:     60
-      StepCoarse:   1
-      StepFine:     0
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    ;; GENERATE — clear + procedurally generate terrain from the sliders.
-    (sector
-      ID:           tg-gen-uid
-      NodeID:       terragen-id
-      Left:         10
-      Top:          130
-      Width:        112
-      Height:       22
-      Type:         ST_MOMENTARY
-      Label:        "GENERATE"
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    (sector
-      ID:           tg-clear-uid
-      NodeID:       terragen-id
-      Left:         130
-      Top:          130
-      Width:        108
-      Height:       22
-      Type:         ST_MOMENTARY
-      Label:        "CLEAR"
-      CoreType:     F_CT_CONTROL
-      Flags:        0
-    )
-    ;; Button captions — ST_MOMENTARY draws only the box, never the Label, so
-    ;; the caption is a TRANSPARENT textbox laid OVER the button (same
-    ;; pattern as the toolbar's VIEW/SAVE/LOAD).
-    (sector
-      ID:       tg-gen-cap-uid
-      NodeID:   terragen-id
-      Left:     18
-      Top:      130
-      Width:    96
-      Height:   22
-      Type:     ST_TEXTBOX
-      Label:    "GENERATE"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-    (sector
-      ID:       tg-clear-cap-uid
-      NodeID:   terragen-id
-      Left:     138
-      Top:      130
-      Width:    54
-      Height:   22
-      Type:     ST_TEXTBOX
-      Label:    "CLEAR"
-      CoreType: F_CT_STATIC
-      Flags:    TRANSPARENT
-    )
-  ))
+  (apply append
+    (list
+      (list
+        (sector
+          ID:      terragen-id
+          Width:   terragen-width
+          Height:  terragen-height
+          Type:    ST_NODE
+          Label:   "TERRAGEN"
+          Flags:   0
+        ))
+      (list (ui-text terragen-id tg-title-uid "TERRAIN GEN" ui-pad (ui-row 0) tg-title-w))
+      (ui-label-slider terragen-id tg-maxh-label-uid tg-maxh-uid "MAX H" (ui-row 1)
+                       ui-slider-w 24 4 40 1 0.1)
+      (ui-label-slider terragen-id tg-feature-label-uid tg-feature-uid "FEATURE" (ui-row 2)
+                       ui-slider-w 18 8 48 1 0.5)
+      (ui-label-slider terragen-id tg-seed-label-uid tg-seed-uid "SEED" (ui-row 3)
+                       ui-slider-w 20260101 1 9999999 1 0)
+      (ui-label-slider terragen-id tg-rocks-label-uid tg-rocks-uid "ROCKS" (ui-row 4)
+                       ui-slider-w 20 0 60 1 0)
+      (ui-button terragen-id tg-gen-uid tg-gen-cap-uid "GENERATE" tg-gen-x (ui-row 5) tg-btn-w)
+      (ui-button terragen-id tg-clear-uid tg-clear-cap-uid "CLEAR" tg-clear-x (ui-row 5) tg-btn-w))))

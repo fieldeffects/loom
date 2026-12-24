@@ -86,3 +86,91 @@
             )
          )
     `(create-sector-descriptor ,@(merge-defaults defaults pairs))))
+
+;;------------------------------------------------------------------------
+;; Layout rules — every length in a node script is an integer multiple of
+;; the basic grid unit ui-unit (via ui-u); positions come from ui-row /
+;; ui-next-x / ui-ctrl-x. No magic numbers in node files: sizes are the
+;; ui-* constants or expressions over them (a button row that must fill
+;; the panel is derived from the panel width, not named).
+;; Node placement in init.scm uses ui-margin.
+;;
+;; Dense grid: 2 px between elements (ui-gap). The font glyph is 8x8
+;; (ui-text-h); to CENTRE it inside UI elements, every element is one text
+;; line plus 1 px above and below (ui-row-h = 10): rows, sliders, buttons,
+;; checkboxes AND text lines all share that height. Text entities span the
+;; full row (Top: row, Height: ui-row-h) and the field core centres the
+;; 8 px glyph itself ((height - 8) / 2 = 1 px) — no manual text offset.
+;;------------------------------------------------------------------------
+
+(define ui-unit 2)                 ; basic grid size (pixels)
+(define (ui-u n) (* n ui-unit))    ; n grid cells -> pixels
+
+(define ui-margin  (ui-u 6))           ; 12 — window edge <-> docked panel
+(define ui-pad     (ui-u 1))           ; 2  — panel inner padding (content origin)
+(define ui-gap     (ui-u 1))           ; 2  — between elements
+(define ui-text-h  (ui-u 4))           ; 8  — font glyph height (8x8)
+(define ui-row-h   (+ ui-text-h ui-unit))  ; 10 — ELEMENT height = text + 1 px above/below
+(define ui-btn-h   ui-row-h)            ; button height
+(define ui-check   ui-row-h)             ; checkbox edge (square)
+(define ui-row-pitch (+ ui-row-h ui-gap))  ; 12 — top-to-top pitch of content rows
+(define ui-label-w  (ui-u 32))        ; 64 — label column width
+(define ui-slider-w (ui-u 80))        ; 160 — default slider width
+
+;; Top of content row n.
+(define (ui-row n) (+ ui-pad (* n ui-row-pitch)))
+;; x of the control column (right of the label column).
+(define ui-ctrl-x (+ ui-pad ui-label-w ui-gap))
+;; x just right of a control at x with width w (one gap later).
+(define (ui-next-x x w) (+ x w ui-gap))
+
+;; --- shared composite controls (each returns a list of sectors) -----------
+
+;; A transparent text line at (x, row) with width w.
+(define (ui-text node uid text x row w)
+  (sector ID: uid NodeID: node
+          Left: x Top: row Width: w Height: ui-row-h
+          Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT))
+
+;; A radio checkbox at (x, row) with its caption textbox right of it.
+(define (ui-check-label node check-uid label-uid text x row radio dv)
+  (list
+    (sector ID: check-uid NodeID: node
+            Left: x Top: row Width: ui-check Height: ui-check
+            Type: ST_CHECKBOX DefaultValue: dv RadioID: radio
+            CoreType: F_CT_CONTROL Flags: RADIO)
+    (sector ID: label-uid NodeID: node
+            Left: (ui-next-x x ui-check) Top: row
+            Width: ui-label-w Height: ui-row-h
+            Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
+
+;; A slider at (x, row) with width w.
+(define (ui-slider-at node uid x row w dv mn mx sc sf)
+  (sector ID: uid NodeID: node
+          Left: x Top: row Width: w Height: ui-row-h
+          Type: ST_SLIDER SubType: SS_A
+          DefaultValue: dv RangeMin: mn RangeMax: mx StepCoarse: sc StepFine: sf
+          CoreType: F_CT_CONTROL Flags: 0))
+
+;; Label column + slider: label at (ui-pad, text line of row), slider in
+;; the control column (ui-ctrl-x).
+(define (ui-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
+  (list
+    (sector ID: label-uid NodeID: node
+            Left: ui-pad Top: row Width: ui-label-w Height: ui-row-h
+            Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)
+    (ui-slider-at node slider-uid ui-ctrl-x row slider-w dv mn mx sc sf)))
+
+;; A momentary button at (x, row) with width w, plus its caption as a
+;; TRANSPARENT textbox laid over it (the core draws only the box, never
+;; the Label — the caption lands on TL and shows on top; TRANSPARENT keeps
+;; hit-testing on the button).
+(define (ui-button node btn-uid cap-uid text x row w)
+  (list
+    (sector ID: btn-uid NodeID: node
+            Left: x Top: row Width: w Height: ui-btn-h
+            Type: ST_MOMENTARY Label: text CoreType: F_CT_CONTROL Flags: 0)
+    (sector ID: cap-uid NodeID: node
+            Left: (+ x ui-gap) Top: row
+            Width: (- w (* 2 ui-gap)) Height: ui-row-h
+            Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))

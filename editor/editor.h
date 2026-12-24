@@ -950,7 +950,9 @@ static int editor_run(uint32_t w, uint32_t h) {
     editor_build_ui(&ed, w, h);
     fprintf(stderr, "[editor] build_ui returned\n");
     editor_world_init(&ed, false);   /* empty grid; the terragen node generates */
-    fprintf(stderr, "[editor] world ready\n");
+    /* scale the ground grid so the whole workspace fits the window at start */
+    const float fit_zoom = field_viewport_fit_grid(ed.viewport);
+    fprintf(stderr, "[editor] world ready (grid fit zoom %.3f)\n", fit_zoom);
     printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d) — empty grid, TERRAIN panel generates\n",
            ed.world.chunk_count, ed.world.chunk, ed.world.bmin.x, ed.world.bmax.x);
 
@@ -1357,6 +1359,70 @@ static int editor_headless(uint32_t w, uint32_t h) {
     editor_meshes_sync(&ed);
     CHECK(ed.viewport && ed.add_box && ed.stats_box, "init.scm published all handles");
 
+    /* Layout rules (editor/common.scm): read the grid back from s7 and pin
+     * the derived geometry — dense grid (ui-gap=2, all heights == ui-text-h),
+     * panels docked with ui-margin, rows on ui-row-pitch, buttons filling the
+     * content row. Rule-driven, so grid tweaks in common.scm don't break it. */
+    {
+        const uint32_t m     = editor_s7_uid(&ed, "ui-margin");
+        const uint32_t pad   = editor_s7_uid(&ed, "ui-pad");
+        const uint32_t gap   = editor_s7_uid(&ed, "ui-gap");
+        const uint32_t unit  = editor_s7_uid(&ed, "ui-unit");
+        const uint32_t texth = editor_s7_uid(&ed, "ui-text-h");
+        const uint32_t rowh  = editor_s7_uid(&ed, "ui-row-h");
+        const uint32_t btnh  = editor_s7_uid(&ed, "ui-btn-h");
+        const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+        const uint32_t labelw = editor_s7_uid(&ed, "ui-label-w");
+        const Node* tb = ed.stats_box ? ed.stats_box->parent : nullptr;
+        const Node* tg = ed.tg_gen   ? ed.tg_gen->parent   : nullptr;
+        CHECK(gap == 2 && texth == 8 && rowh == texth + unit && btnh == rowh &&
+              pitch == rowh + gap,
+              "dense centred grid: unit=%u gap=%u text-h=%u row-h=%u btn-h=%u pitch=%u"
+              " (want 2/2/8/10/10/12)",
+              unit, gap, texth, rowh, btnh, pitch);
+        /* a text line spans its full element row (core centres the glyph) */
+        CHECK(tb && ed.mode_box &&
+              ed.mode_box->bounds.b - ed.mode_box->bounds.t == (int32_t)rowh &&
+              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 2 * pitch),
+              "text line spans its element row (h=%d want %u, t-off=%d want %u)",
+              ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
+              ed.mode_box && tb ? (int)(ed.mode_box->bounds.t - tb->at[0].bounds.t) : -1,
+              pad + 2 * pitch);
+        CHECK(tb && tb->at[0].bounds.l == (int32_t)m && tb->at[0].bounds.t == (int32_t)m &&
+              tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
+              tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
+              "toolbar docked at (margin,margin)=(%u,%u), frame matches node %ux%u",
+              m, m, tb ? tb->width : 0, tb ? tb->height : 0);
+        CHECK(tg && tg->at[0].bounds.t == (int32_t)m &&
+              tg->at[0].bounds.r == (int32_t)w - (int32_t)m &&
+              tg->at[0].bounds.r - tg->at[0].bounds.l == (int32_t)tg->width,
+              "terragen docked top-right: r=%d want w-margin=%d, frame w=%u",
+              tg ? (int)tg->at[0].bounds.r : -1, (int)w - (int)m,
+              tg ? tg->width : 0);
+        /* slider rows on the pitch grid, in the control column, text height */
+        CHECK(ed.tg_maxh && ed.tg_feature && tg &&
+              ed.tg_maxh->bounds.t - tg->at[0].bounds.t == (int32_t)(pad + pitch) &&
+              ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t == (int32_t)pitch &&
+              ed.tg_maxh->bounds.l == tg->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
+              ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t == (int32_t)rowh,
+              "terragen slider rows on the grid (maxh t-off=%d want %u, pitch=%d want %u, l-off=%d want %u, h=%d want %u)",
+              ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.t - tg->at[0].bounds.t) : -1, pad + pitch,
+              ed.tg_maxh && ed.tg_feature ? (int)(ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t) : -1, pitch,
+              ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.l - tg->at[0].bounds.l) : -1, pad + labelw + gap,
+              ed.tg_maxh ? (int)(ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t) : -1, rowh);
+        /* the GENERATE/CLEAR button row exactly fills the content row */
+        CHECK(ed.tg_gen && ed.tg_clear && tg &&
+              ed.tg_gen->bounds.l == tg->at[0].bounds.l + (int32_t)pad &&
+              ed.tg_clear->bounds.l - ed.tg_gen->bounds.r == (int32_t)gap &&
+              ed.tg_clear->bounds.r == tg->at[0].bounds.r - (int32_t)pad &&
+              ed.tg_gen->bounds.b - ed.tg_gen->bounds.t == (int32_t)btnh,
+              "button row fills the panel (gen l-off=%d, gap=%d want %u, clear r-off=%d want %u, h=%d want %u)",
+              ed.tg_gen && tg ? (int)(ed.tg_gen->bounds.l - tg->at[0].bounds.l) : -1,
+              ed.tg_gen && ed.tg_clear ? (int)(ed.tg_clear->bounds.l - ed.tg_gen->bounds.r) : -1, gap,
+              ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
+              ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
+    }
+
     /* tuning table actually drove the host values */
     CHECK(fabsf(ed.materials[1].r - 0.88f) < 0.01f && ed.light.ambient > 0.2f,
           "tuning.scm drove materials + light (mat1 r=%.2f amb=%.2f)",
@@ -1516,6 +1582,35 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         ed.field->repaint = true;
         field_draw_scene(ed.field);
+        /* glyph vertical centering, measured on the rendered TL layer: the
+         * mode label ("LIT", 8px text line) must sit centred in its 10px row
+         * (the VIEW button's row) — ink gaps above/below within 1 px */
+        {
+            const Entity* btn = ed.view_btn;
+            const Entity* lbl = ed.mode_box;
+            const int32_t row_t = (int32_t)btn->bounds.t;
+            const int32_t row_b = (int32_t)btn->bounds.b;   /* exclusive */
+            int32_t ink_top = -1, ink_bot = -1;
+            const Frame* tl = ed.field->layer[TL];
+            for (uint32_t y = (uint32_t)row_t; y < (uint32_t)row_b; ++y)
+                for (uint32_t x = lbl->bounds.l; x < lbl->bounds.r; ++x) {
+                    const uint32_t px = field_frame_get(tl, x, y);
+                    if ((px & 0xFFFFFF00u) == 0x607D8B00u) {
+                        if (ink_top < 0) ink_top = (int32_t)y;
+                        ink_bot = (int32_t)y;
+                    }
+                }
+            const int32_t gap_top = ink_top - row_t;
+            const int32_t gap_bot = (row_b - 1) - ink_bot;
+            const int32_t cell_off = (int32_t)((btn->bounds.b - btn->bounds.t) - 8) / 2;
+            /* the 8px glyph cell must sit centred in the element row:
+             * core draws it at row_t + (row_h - 8)/2 */
+            CHECK(ink_top >= 0 && gap_top == cell_off &&
+                  gap_top - gap_bot >= -1 && gap_top - gap_bot <= 1,
+                  "glyph cell centred in its element row (ink rows %d..%d, element rows %d..%d,"
+                  " gaps top=%d bot=%d, want cell off %d)",
+                  ink_top, ink_bot, row_t, row_b - 1, gap_top, gap_bot, cell_off);
+        }
         Frame out;
         field_frame_init(&out, w, h);
         field_composite(ed.field, &out, 0, 0);
@@ -1544,6 +1639,27 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(fabsf(wx - 5.5f) < 1.0f && fabsf(wy + 2.5f) < 1.0f,
               "view transform round-trip: (%.1f,%.1f) -> (%.1f,%.1f)", 5.5f, -2.5f, wx, wy);
         ext->rot = 0; ext->zoom = 1; ext->pan_x = 0; ext->pan_y = 0;
+    }
+
+    /* grid fit-to-window: the fit zoom must shrink (grid is bigger than the
+     * window at zoom 1) and all four workspace corners must land inside */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        const float saved_zoom = ext->zoom;
+        const float z = field_viewport_fit_grid(ed.viewport);
+        CHECK(z > 0.0f && z < 1.0f, "fit zoom shrinks for %ux%u (%.3f)", w, h, z);
+        bool inside = true;
+        const float xs[2] = { (float)ext->bx0, (float)ext->bx1 };
+        const float ys[2] = { (float)ext->by0, (float)ext->by1 };
+        for (int i = 0; i < 2 && inside; ++i)
+            for (int j = 0; j < 2 && inside; ++j) {
+                float sx, sy;
+                field_viewport_project(ed.viewport, xs[i], ys[j], 0.0f, &sx, &sy);
+                if (sx < 0.0f || sy < 0.0f || sx >= (float)w || sy >= (float)h)
+                    inside = false;
+            }
+        CHECK(inside, "all workspace grid corners inside the window after fit");
+        ext->zoom = saved_zoom;   /* restore */
     }
 
     /* TERRAIN GEN node: set the parameter sliders, press GENERATE through

@@ -165,6 +165,43 @@ static inline void field_viewport_project(const Entity* restrict e,
     field_viewport_project_t(&t, wx, wy, wz, sx, sy);
 }
 
+/** @brief Fraction of the viewport kept as border when fit-to-grid zooming. */
+#define VP_FIT_MARGIN 0.9f
+
+/**
+ * @brief Set ext->zoom so the whole workspace grid (the z = 0 plane over
+ *        bx0..bx1 x by0..by1) fits inside the viewport bounds, with
+ *        VP_FIT_MARGIN of border. Computed from the projected AABB of the four
+ *        workspace corners at the current yaw (zoom 1). Never zooms in past
+ *        1 (pixel-crisp); only shrinks. Call once at startup. Returns zoom.
+ */
+static inline float field_viewport_fit_grid(Entity* restrict e) {
+    auto ext = (Viewport*)e->extension;
+    const float c = cosf(ext->rot), s = sinf(ext->rot);
+    const float xs[2] = { (float)ext->bx0, (float)ext->bx1 };
+    const float ys[2] = { (float)ext->by0, (float)ext->by1 };
+    float minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) {
+            const float rx = xs[i] * c - ys[j] * s;      /* zoom 1 */
+            const float ry = xs[i] * s + ys[j] * c;
+            const float sx = (rx - ry) * VP_HS;
+            const float sy = (rx + ry) * VP_VS;         /* z = 0 */
+            if (sx < minx) minx = sx;
+            if (sx > maxx) maxx = sx;
+            if (sy < miny) miny = sy;
+            if (sy > maxy) maxy = sy;
+        }
+    const float gw = maxx - minx, gh = maxy - miny;
+    float z = 1.0f;
+    if (gw > 1e-6f && gh > 1e-6f && e->width > 0 && e->height > 0)
+        z = fminf((float)e->width / gw, (float)e->height / gh) * VP_FIT_MARGIN;
+    if (z > 1.0f) z = 1.0f;
+    if (z < 0.01f) z = 0.01f;
+    ext->zoom = z;
+    return z;
+}
+
 /* --- sector handlers ------------------------------------------------------- */
 
 static void* field_viewport_create(Entity* restrict entity, const SectorDescriptor* d) {

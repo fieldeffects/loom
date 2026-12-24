@@ -15,13 +15,15 @@
 (define editor-viewport-node (load-module "viewport"))
 (place-node editor-viewport-node 0 0)
 
+;; Panels are docked with the shared layout margin (common.scm); the
+;; terragen panel hugs the right edge (clamped so it stays on screen).
 (define editor-toolbar-node (load-module "toolbar"))
-(place-node editor-toolbar-node 12 12)
+(place-node editor-toolbar-node ui-margin ui-margin)
 
-;; Terrain generator panel, docked to the right edge (stays on screen on
-;; narrow windows via the max clamp).
 (define editor-terragen-node (load-module "terragen"))
-(place-node editor-terragen-node (max 12 (- *editor-width* terragen-width 12)) 12)
+(place-node editor-terragen-node
+            (max ui-margin (- *editor-width* terragen-width ui-margin))
+            ui-margin)
 
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
