@@ -1028,8 +1028,12 @@ static int editor_run(uint32_t w, uint32_t h) {
             const char* ev = getenv("LOOM_TEST_EDIT");
             if (ev) {
                 int cx = 0, cy = 0;
-                if (sscanf(ev, "%d,%d", &cx, &cy) == 2)
+                if (sscanf(ev, "%d,%d", &cx, &cy) == 2) {
                     editor_brush_press(&ed, cx, cy);
+                    /* the hook fires after this frame's remesh; keep the mesh
+                     * array covering the new chunks before the draw reads it */
+                    editor_meshes_sync(&ed);
+                }
             }
         }
         /* LOOM_TEST_VIEW=mode — force a debug view, frame 2. */

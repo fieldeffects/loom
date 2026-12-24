@@ -93,12 +93,15 @@ typedef struct Viewport {
     float   slice_z;
 
     /* Scene signature of the last FULL NG draw (background + grid + slice).
-     * Unchanged view + unchanged mode => skip the NG rebuild entirely. */
+     * Unchanged view + unchanged mode + unchanged volume => skip the NG
+     * rebuild entirely (the volume revision is part of the signature so a
+     * brush edit forces the software mesh overlay to redraw). */
     bool     sig_valid;
     uint32_t sig_w, sig_h;
     float    sig_rot, sig_zoom, sig_pan_x, sig_pan_y;
     int32_t  sig_mode;
     float    sig_slice_z;
+    uint64_t sig_rev;
 } Viewport;
 
 /** @brief The registered sector type id. */
@@ -371,11 +374,13 @@ static void field_viewport_draw(Entity* restrict entity) {
     ViewTrig vt;
     field_viewport_trig(entity, &vt);
 
+    const uint64_t vol_rev = field_viewport_volume ? field_viewport_volume->revision : 0;
     const bool full = !ext->sig_valid ||
                       ext->sig_w != entity->width || ext->sig_h != entity->height ||
                       ext->sig_rot != ext->rot || ext->sig_zoom != ext->zoom ||
                       ext->sig_pan_x != ext->pan_x || ext->sig_pan_y != ext->pan_y ||
-                      ext->sig_mode != ext->mode || ext->sig_slice_z != ext->slice_z;
+                      ext->sig_mode != ext->mode || ext->sig_slice_z != ext->slice_z ||
+                      ext->sig_rev != vol_rev;
 
     if (full) {
         ext->sig_valid  = true;
@@ -387,6 +392,7 @@ static void field_viewport_draw(Entity* restrict entity) {
         ext->sig_pan_y  = ext->pan_y;
         ext->sig_mode   = ext->mode;
         ext->sig_slice_z = ext->slice_z;
+        ext->sig_rev    = vol_rev;
 
         { LOOM_ZONE("vp:bg_grid");
         field_viewport_fill_rect(layer, b, VP_BACKGROUND);

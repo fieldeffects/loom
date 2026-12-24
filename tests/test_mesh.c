@@ -538,6 +538,96 @@ static void test_terrain(void) {
     sfield_free(&d);
 }
 
+/* Edge census over ALL chunk meshes (also after partial remeshes): a closed
+ * surface has exactly 2 triangles per edge everywhere. Cracks -> 1; dups -> >2.
+ * Returns the crack count; *dups gets the duplicate-edge count. */
+static uint32_t census_open_edges(const SField* f, const MeshStore* s, uint32_t* dups) {
+    uint32_t* counts = calloc(EDGE_HASH_SIZE, sizeof(uint32_t));
+    uint64_t* keys = malloc((size_t)EDGE_HASH_SIZE * sizeof(uint64_t));
+    float (*mid)[3] = malloc((size_t)EDGE_HASH_SIZE * sizeof(*mid));
+    uint32_t bad1 = 0, bad3 = 0;
+    for (uint32_t ci = 0; ci < f->chunk_count; ++ci) {
+        const SNMesh* m = &s->m[ci];
+        for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
+            for (int e = 0; e < 3; ++e) {
+                const SNVertex* a = &m->v[i + e];
+                const SNVertex* b = &m->v[i + (e + 1) % 3];
+                const uint64_t h = edge_hash(qkey(a->px), qkey(a->py), qkey(a->pz),
+                                              qkey(b->px), qkey(b->py), qkey(b->pz));
+                uint32_t j = (uint32_t)(h & (EDGE_HASH_SIZE - 1));
+                for (;;) {
+                    if (counts[j] == 0) {
+                        counts[j] = 1; keys[j] = h;
+                        mid[j][0] = (a->px + b->px) * 0.5f;
+                        mid[j][1] = (a->py + b->py) * 0.5f;
+                        mid[j][2] = (a->pz + b->pz) * 0.5f;
+                        break;
+                    }
+                    if (keys[j] == h) { ++counts[j]; break; }
+                    j = (j + 1) & (EDGE_HASH_SIZE - 1);
+                }
+            }
+        }
+    }
+    for (uint32_t j = 0; j < EDGE_HASH_SIZE; ++j) {
+        if (counts[j] == 0) continue;
+        if (counts[j] == 1) {
+            ++bad1;
+            if (bad1 <= 8)   /* print first few crack edges for diagnosis */
+                printf("    crack #%u edge midpoint (%.3f %.3f %.3f)\n",
+                       bad1, mid[j][0], mid[j][1], mid[j][2]);
+        } else if (counts[j] > 2) ++bad3;
+    }
+    free(mid);
+    free(counts);
+    free(keys);
+    *dups = bad3;
+    return bad1;
+}
+
+/* The reported glitch: after drawing (edit + partial dirty remesh), holes
+ * appear at the border of the remeshed region. Reproduce at data level:
+ * watertight census must stay at zero cracks after every partial remesh. */
+static void test_edit_border_cracks(void) {
+    printf("[snets] edits crossing chunk borders + partial remesh stay watertight\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);  /* corner sphere */
+    /* slab kept clear of the workspace bounds (an open boundary at bmin/bmax
+     * is legitimately not watertight — edges there have no owner chunk) */
+    sfield_brush_box(&f, (SFCoord){ 0, 0, 6 }, 40.0f, 40.0f, 4.0f, 1.0f, 2, SFIELD_UNION);
+    MeshStore s;
+    mstore_init(&s, f.chunk);
+    remesh_all(&f, &s);
+    uint32_t dups = 0;
+    uint32_t cracks = census_open_edges(&f, &s, &dups);
+    /* dups baseline: the slab's flat faces make distinct dual vertices coincide,
+     * which the quantised census counts as >2; that is not a crack and must not
+     * change when edits happen — only open edges (cracks) are the bug signal */
+    const uint32_t dups0 = dups;
+    CHECK(cracks == 0, "fresh scene watertight (%u cracks, %u flat-face dups)", cracks, dups);
+
+    /* stamps at increasing distance from the x=32 border, UNION then SUBTRACT */
+    static const int32_t cx[5] = { 32, 33, 34, 36, 40 };   /* AABBs cross/touch/near the border */
+    for (int k = 0; k < 5; ++k) {
+        sfield_brush_sphere(&f, (SFCoord){ cx[k], 8, 12 }, 4.0f, 1, SFIELD_UNION);
+        remesh_dirty(&f, &s);
+        cracks = census_open_edges(&f, &s, &dups);
+        CHECK(cracks == 0 && dups == dups0,
+              "UNION at x=%d + partial remesh: no new cracks (%u cracks, %u dups vs %u)",
+              cx[k], cracks, dups, dups0);
+        sfield_brush_sphere(&f, (SFCoord){ cx[k], 8, 12 }, 2.5f, 0, SFIELD_SUBTRACT);
+        remesh_dirty(&f, &s);
+        cracks = census_open_edges(&f, &s, &dups);
+        CHECK(cracks == 0 && dups == dups0,
+              "SUBTRACT at x=%d + partial remesh: no new cracks (%u cracks, %u dups vs %u)",
+              cx[k], cracks, dups, dups0);
+    }
+
+    mstore_free(&s);
+    sfield_free(&f);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);   /* crash bisect: never lose output */
     test_volume_basic();
@@ -547,6 +637,7 @@ int main(void) {
     test_determinism_and_dirty();
     test_plane_roundtrip();
     test_terrain();
+    test_edit_border_cracks();
     printf("[loom-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail > 100 ? 100 : g_fail;
 }

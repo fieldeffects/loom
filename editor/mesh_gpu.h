@@ -84,13 +84,19 @@ typedef struct {
     float mats[8][4];    /* rgb albedo + a roughness, per material id */
 } MeshUBO;
 
-/** @brief One persistent host-visible vertex buffer (per chunk / extra mesh). */
+/** @brief One host-visible vertex buffer per chunk / extra mesh, with one
+ *         slot PER FRAME IN FLIGHT. renderer_begin_frame waits on the frame's
+ *         fence before we re-record it, so by the time mesh_gpu_frame uploads
+ *         into slot f, the GPU has finished the frame that last read slot f —
+ *         a plain memcpy into a single shared buffer would race with that
+ *         in-flight draw (torn vertices = glitchy holes at dirty-chunk
+ *         borders). Same per-frame pattern as the layer staging buffers. */
 typedef struct {
-    VkBuffer       buf;
-    VkDeviceMemory mem;
-    void*          map;
+    VkBuffer       buf[VK_MAX_FRAMES_IN_FLIGHT];
+    VkDeviceMemory mem[VK_MAX_FRAMES_IN_FLIGHT];
+    void*          map[VK_MAX_FRAMES_IN_FLIGHT];
     VkDeviceSize   cap;
-    uint32_t       rev;   ///< mesh revision last copied into the buffer
+    uint32_t       rev[VK_MAX_FRAMES_IN_FLIGHT];  ///< mesh revision last copied into each slot
     float          flash; ///< dirty-view flash (1 = remeshed this frame)
 } MeshBuf;
 
@@ -202,27 +208,44 @@ static bool mesh_gpu_buffer(RendererContext* restrict ctx, VkDeviceSize size,
     return true;
 }
 
-/** @brief Grow a mesh buffer: allocate a bigger one, retire the old for
- *         VK_MAX_FRAMES_IN_FLIGHT frames (it may still be bound in flight). */
+/** @brief Grow a mesh buffer: allocate a bigger buffer for EVERY frame slot,
+ *         retiring the old slots (they may still be bound in flight). */
 static bool mesh_gpu_grow(RendererContext* restrict ctx, MeshGpu* restrict g,
                           MeshBuf* restrict b, VkDeviceSize need) {
-    if (g->retired_count < 16 && b->buf) {
-        RetiredBuf* r = &g->retired[g->retired_count++];
-        r->buf = b->buf;
-        r->mem = b->mem;
-        r->map = b->map;
-        r->frames_left = VK_MAX_FRAMES_IN_FLIGHT + 1;
-        b->buf = VK_NULL_HANDLE;
-        b->mem = VK_NULL_HANDLE;
-        b->map = nullptr;
-    } else if (b->mem) {
-        vkDeviceWaitIdle(ctx->device);
-        void* dummy = nullptr;
-        mesh_gpu_buffer(ctx, 0, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &b->buf, &b->mem, &dummy);
+    for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
+        if (!b->mem[f]) continue;
+        if (g->retired_count < 16) {
+            RetiredBuf* r = &g->retired[g->retired_count++];
+            r->buf = b->buf[f];
+            r->mem = b->mem[f];
+            r->map = b->map[f];
+            r->frames_left = VK_MAX_FRAMES_IN_FLIGHT + 1;
+        } else {
+            vkDeviceWaitIdle(ctx->device);
+            if (b->map[f]) vkUnmapMemory(ctx->device, b->mem[f]);
+            vkDestroyBuffer(ctx->device, b->buf[f], nullptr);
+            vkFreeMemory(ctx->device, b->mem[f], nullptr);
+        }
+        b->buf[f] = VK_NULL_HANDLE;
+        b->mem[f] = VK_NULL_HANDLE;
+        b->map[f] = nullptr;
+        b->rev[f] = 0;
     }
-    b->cap = need * 2;
-    return mesh_gpu_buffer(ctx, b->cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                           &b->buf, &b->mem, &b->map);
+    const VkDeviceSize new_cap = need * 2;
+    for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f)
+        if (!mesh_gpu_buffer(ctx, new_cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                             &b->buf[f], &b->mem[f], &b->map[f])) {
+            /* roll back the slots we managed to allocate */
+            for (int k = 0; k < f; ++k) {
+                if (b->map[k]) vkUnmapMemory(ctx->device, b->mem[k]);
+                vkDestroyBuffer(ctx->device, b->buf[k], nullptr);
+                vkFreeMemory(ctx->device, b->mem[k], nullptr);
+                b->buf[k] = VK_NULL_HANDLE; b->mem[k] = VK_NULL_HANDLE; b->map[k] = nullptr;
+            }
+            return false;
+        }
+    b->cap = new_cap;
+    return true;
 }
 
 /** @brief Tick the retire ring (called once per frame). */
@@ -816,10 +839,13 @@ static bool mesh_gpu_init(MeshGpu* restrict g, RendererContext* restrict ctx,
     if (!mesh_gpu_create_pipelines(g, ctx)) return false;
     mesh_gpu_write_overlay(g, ctx);   /* the set exists now */
     g->extra_count = 1;
-    for (uint32_t i = 0; i < g->extra_count; ++i)
-        if (!mesh_gpu_buffer(ctx, 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                             &g->extra[i].buf, &g->extra[i].mem, &g->extra[i].map))
-            return false;
+    for (uint32_t i = 0; i < g->extra_count; ++i) {
+        g->extra[i].cap = 64;
+        for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f)
+            if (!mesh_gpu_buffer(ctx, 64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                 &g->extra[i].buf[f], &g->extra[i].mem[f], &g->extra[i].map[f]))
+                return false;
+    }
     g->ok = true;
     fprintf(stderr, "[mesh] GPU path ready: offscreen %ux%u MSAA x%u, shadow %u^2\n",
             w, h, (unsigned)ctx->msaa_samples, g->shadow_size);
@@ -829,16 +855,17 @@ static bool mesh_gpu_init(MeshGpu* restrict g, RendererContext* restrict ctx,
 /** @brief Upload one mesh into its buffer if its revision moved.
  * @return 1 when a copy happened (buffer-upload metric). */
 static uint32_t mesh_gpu_upload(RendererContext* restrict ctx, MeshGpu* restrict g,
-                                MeshBuf* restrict b, const SNMesh* restrict m) {
+                                MeshBuf* restrict b, const SNMesh* restrict m, uint32_t f) {
     if (m->vert_count == 0) return 0;
     const VkDeviceSize need = (VkDeviceSize)m->vert_count * sizeof(SNVertex);
     if (b->cap < need) {
         if (!mesh_gpu_grow(ctx, g, b, need)) return 0;
-        b->rev = 0;   /* force re-copy into the fresh buffer */
     }
-    if (b->rev == m->revision && b->cap >= need) return 0;
-    memcpy(b->map, m->v, (size_t)need);
-    b->rev = m->revision;
+    /* slot f is safe to write: renderer_begin_frame waited on frame f's fence,
+     * so the GPU is done with the frame that last read this slot */
+    if (b->rev[f] == m->revision && b->cap >= need) return 0;
+    memcpy(b->map[f], m->v, (size_t)need);
+    b->rev[f] = m->revision;
     b->flash = 1.0f;
     return 1;
 }
@@ -991,12 +1018,12 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     }
     uint32_t uploads = 0;
     for (uint32_t i = 0; i < chunk_count; ++i) {
-        uploads += mesh_gpu_upload(ctx, g, &g->bufs[i], &chunks[i]);
+        uploads += mesh_gpu_upload(ctx, g, &g->bufs[i], &chunks[i], f);
         g->bufs[i].flash *= 0.85f;
     }
     const uint32_t ec = extra_count_in < 2 ? extra_count_in : 2;
     for (uint32_t i = 0; i < ec; ++i) {
-        uploads += mesh_gpu_upload(ctx, g, &g->extra[i], extra[i]);
+        uploads += mesh_gpu_upload(ctx, g, &g->extra[i], extra[i], f);
         g->extra[i].flash *= 0.85f;
     }
 
@@ -1032,13 +1059,13 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     for (uint32_t i = 0; i < chunk_count; ++i) {
         if (chunks[i].vert_count == 0 || g->bufs[i].cap == 0) continue;
         const VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g->bufs[i].buf, &off);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g->bufs[i].buf[f], &off);
         vkCmdDraw(cmd, chunks[i].vert_count, 1, 0, 0);
     }
     for (uint32_t i = 0; i < ec; ++i) {
         if (extra[i]->vert_count == 0 || g->extra[i].cap == 0) continue;
         const VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g->extra[i].buf, &off);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g->extra[i].buf[f], &off);
         vkCmdDraw(cmd, extra[i]->vert_count, 1, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
@@ -1116,7 +1143,7 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
         vkCmdPushConstants(cmd, g->mesh_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof pc, pc);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g->bufs[i].buf, &off);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g->bufs[i].buf[f], &off);
         vkCmdDraw(cmd, chunks[i].vert_count, 1, 0, 0);
     }
     for (uint32_t i = 0; i < ec; ++i) {
@@ -1125,7 +1152,7 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
         vkCmdPushConstants(cmd, g->mesh_layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof pc, pc);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &g->extra[i].buf, &off);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &g->extra[i].buf[f], &off);
         vkCmdDraw(cmd, extra[i]->vert_count, 1, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
@@ -1185,17 +1212,19 @@ static void mesh_gpu_destroy(MeshGpu* restrict g, RendererContext* restrict ctx)
     if (!g->ok) return;
     vkDeviceWaitIdle(ctx->device);
     VkDevice dev = ctx->device;
-    for (uint32_t i = 0; i < g->buf_cap; ++i) {
-        if (g->bufs[i].map) vkUnmapMemory(dev, g->bufs[i].mem);
-        vkDestroyBuffer(dev, g->bufs[i].buf, nullptr);
-        vkFreeMemory(dev, g->bufs[i].mem, nullptr);
-    }
+    for (uint32_t i = 0; i < g->buf_cap; ++i)
+        for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
+            if (g->bufs[i].map[f]) vkUnmapMemory(dev, g->bufs[i].mem[f]);
+            vkDestroyBuffer(dev, g->bufs[i].buf[f], nullptr);
+            vkFreeMemory(dev, g->bufs[i].mem[f], nullptr);
+        }
     free(g->bufs);
-    for (uint32_t i = 0; i < 2; ++i) {
-        if (g->extra[i].map) vkUnmapMemory(dev, g->extra[i].mem);
-        vkDestroyBuffer(dev, g->extra[i].buf, nullptr);
-        vkFreeMemory(dev, g->extra[i].mem, nullptr);
-    }
+    for (uint32_t i = 0; i < 2; ++i)
+        for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
+            if (g->extra[i].map[f]) vkUnmapMemory(dev, g->extra[i].mem[f]);
+            vkDestroyBuffer(dev, g->extra[i].buf[f], nullptr);
+            vkFreeMemory(dev, g->extra[i].mem[f], nullptr);
+        }
     for (uint32_t i = 0; i < g->retired_count; ++i) {
         if (g->retired[i].map) vkUnmapMemory(dev, g->retired[i].mem);
         vkDestroyBuffer(dev, g->retired[i].buf, nullptr);
