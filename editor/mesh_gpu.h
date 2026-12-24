@@ -289,9 +289,25 @@ static bool mesh_gpu_create_targets(MeshGpu* restrict g, RendererContext* restri
     const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
     const VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT;
     g->samples = ctx->msaa_samples;
+    /* framebufferDepthSampleCounts is the OR over all depth formats; the
+     * concrete D32_SFLOAT image may support fewer sample counts (Mesa/ANV
+     * rejects 4x depth with VK_ERROR_FORMAT_NOT_SUPPORTED). Query the exact
+     * image params and clamp the depth attachment — attachments in one render
+     * pass may legally have different sample counts. */
+    VkSampleCountFlagBits depth_ok = VK_SAMPLE_COUNT_1_BIT;
+    {
+        VkImageFormatProperties ifp;
+        if (vkGetPhysicalDeviceImageFormatProperties(ctx->physical_device, depth_fmt,
+                                                     VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+                                                     &ifp) == VK_SUCCESS)
+            depth_ok = ifp.sampleCounts;
+    }
+    VkSampleCountFlagBits depth_samples = VK_SAMPLE_COUNT_1_BIT;
+    for (VkSampleCountFlagBits s = VK_SAMPLE_COUNT_8_BIT; s > VK_SAMPLE_COUNT_1_BIT; s >>= 1)
+        if ((g->samples & s) && (depth_ok & s)) { depth_samples = s; break; }
     for (int i = 0; i < 3; ++i) {
         const bool depth = i == 1;
-        const VkSampleCountFlagBits samples = depth ? g->samples : VK_SAMPLE_COUNT_1_BIT;
         VkImageCreateInfo ii = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .imageType = VK_IMAGE_TYPE_2D,
@@ -299,15 +315,18 @@ static bool mesh_gpu_create_targets(MeshGpu* restrict g, RendererContext* restri
             .extent = { w, h, 1 },
             .mipLevels = 1,
             .arrayLayers = 1,
-            .samples = depth ? g->samples : (i == 0 ? g->samples : VK_SAMPLE_COUNT_1_BIT),
+            .samples = depth ? depth_samples : (i == 0 ? g->samples : VK_SAMPLE_COUNT_1_BIT),
             .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                     (i == 2 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0) |
-                     (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : 0),
+            /* per-attachment usage: D32_SFLOAT does not support
+             * COLOR_ATTACHMENT, so OR-ing it into every image makes strict
+             * drivers (Mesa/ANV) reject the depth image with
+             * VK_ERROR_FORMAT_NOT_SUPPORTED */
+            .usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                           : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              (i == 2 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0)),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         };
-        (void)samples;
         if (vkCreateImage(dev, &ii, nullptr, imgs[i].img) != VK_SUCCESS) return false;
         VkMemoryRequirements mr;
         vkGetImageMemoryRequirements(dev, *imgs[i].img, &mr);
@@ -349,9 +368,9 @@ static bool mesh_gpu_create_targets(MeshGpu* restrict g, RendererContext* restri
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         },
-        {   /* 2: msaa depth */
+        {   /* 2: msaa depth (clamped to what the depth format supports) */
             .format = depth_fmt,
-            .samples = g->samples,
+            .samples = depth_samples,
             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
             .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,

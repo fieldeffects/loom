@@ -103,17 +103,45 @@ elseif(LOOM_RENDERER STREQUAL "vulkan")
     add_subdirectory(third_party/Vulkan-Headers)
 
     # Vulkan-Loader — provides the `vulkan` library (Vulkan::Loader alias).
-    # Disable tests and unneeded WSI surfaces (we use SDL3 for windowing,
-    # not the loader's WSI).
+    # SDL3 creates the window, but still creates the VkSurfaceKHR through the
+    # loader, so on Linux the loader MUST build the platform WSI surface
+    # extensions (VK_KHR_wayland_surface / VK_KHR_xcb_surface /
+    # VK_KHR_xlib_surface) — without them SDL_CreateWindow fails with
+    # "Installed Vulkan doesn't implement the VK_KHR_wayland_surface extension".
     loom_require_submodule("third_party/Vulkan-Loader")
     set(BUILD_TESTS                 OFF CACHE BOOL "" FORCE)
     set(LOADER_CODEGEN              OFF CACHE BOOL "" FORCE)
     set(VULKAN_HEADERS_INSTALL_DIR  "" CACHE PATH "" FORCE)
-    set(BUILD_WSI_XCB_SUPPORT       OFF CACHE BOOL "" FORCE)
-    set(BUILD_WSI_XLIB_SUPPORT      OFF CACHE BOOL "" FORCE)
-    set(BUILD_WSI_XLIB_XRANDR_SUPPORT OFF CACHE BOOL "" FORCE)
-    set(BUILD_WSI_WAYLAND_SUPPORT    OFF CACHE BOOL "" FORCE)
-    set(BUILD_WSI_DIRECTFB_SUPPORT   OFF CACHE BOOL "" FORCE)
+    set(BUILD_WSI_DIRECTFB_SUPPORT  OFF CACHE BOOL "" FORCE)
+    if(WIN32)
+        # The win32 surface stays enabled (loader default); the rest is unneeded.
+        set(BUILD_WSI_XCB_SUPPORT       OFF CACHE BOOL "" FORCE)
+        set(BUILD_WSI_XLIB_SUPPORT      OFF CACHE BOOL "" FORCE)
+        set(BUILD_WSI_XLIB_XRANDR_SUPPORT OFF CACHE BOOL "" FORCE)
+        set(BUILD_WSI_WAYLAND_SUPPORT    OFF CACHE BOOL "" FORCE)
+    else()
+        # Wayland WSI has no build-time dependency (vulkan_wayland.h only
+        # forward-declares wl_* structs; the loader dlopens libwayland-client
+        # at runtime), so always build it. XCB/Xlib WSI need their dev
+        # packages at build time — enable only when pkg-config finds them.
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LOOM_WSI_XCB QUIET xcb)
+            pkg_check_modules(LOOM_WSI_X11 QUIET x11)
+        endif()
+        set(BUILD_WSI_WAYLAND_SUPPORT ON CACHE BOOL "" FORCE)
+        if(LOOM_WSI_XCB_FOUND)
+            set(BUILD_WSI_XCB_SUPPORT ON CACHE BOOL "" FORCE)
+        else()
+            set(BUILD_WSI_XCB_SUPPORT OFF CACHE BOOL "" FORCE)
+        endif()
+        if(LOOM_WSI_X11_FOUND)
+            set(BUILD_WSI_XLIB_SUPPORT ON CACHE BOOL "" FORCE)
+        else()
+            set(BUILD_WSI_XLIB_SUPPORT OFF CACHE BOOL "" FORCE)
+        endif()
+        set(BUILD_WSI_XLIB_XRANDR_SUPPORT OFF CACHE BOOL "" FORCE)
+    endif()
     add_subdirectory(third_party/Vulkan-Loader)
 
     # glslang — provides the glslang-standalone executable (glslangValidator)
@@ -212,10 +240,11 @@ if(LOOM_TRACY)
     target_link_libraries(loom Tracy::TracyClient)
 endif()
 
-if(LOOM_RENDERER STREQUAL "vulkan")
+if(LOOM_RENDERER STREQUAL "vulkan" AND WIN32)
     # The loader target is SHARED: loom.exe imports vulkan-1.dll at load time.
     # Copy it next to the exe so the script-built binary also runs on machines
     # without a system-wide Vulkan runtime (System32 vulkan-1.dll).
+    # (On Linux the loader links against the system library path instead.)
     add_custom_command(TARGET loom POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:vulkan> $<TARGET_FILE_DIR:loom>
         COMMENT "Copying vulkan-1.dll next to loom.exe")

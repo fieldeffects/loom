@@ -52,3 +52,12 @@ target_sources(s7 INTERFACE "${LOOM_S7_PATCH_DIR}/s7/s7.c")
 # header in every TU that links s7: s7.h has a classic S7_H include guard, so
 # the later "s7/s7.h" include becomes a no-op and all TUs see the patched copy.
 target_compile_options(s7 INTERFACE "-include" "${LOOM_S7_PATCH_DIR}/s7/s7.h")
+
+# On glibc, the force-included patched s7.h pulls in <stdint.h> (and thus
+# features.h) before s7.c's own `#define _GNU_SOURCE` at line ~367 takes
+# effect, so <stdlib.h> never declares qsort_r and s7.c fails with "use of
+# undeclared identifier 'qsort_r'". Define it on the command line instead —
+# before any header is included in any TU that links s7. No-op on Windows.
+if(NOT WIN32)
+    target_compile_definitions(s7 INTERFACE _GNU_SOURCE)
+endif()

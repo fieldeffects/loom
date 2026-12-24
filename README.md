@@ -160,10 +160,32 @@ cd build\windows-clang-Release
 .\loom.exe --bench                 # extraction / remesh / raster timings
 ```
 
+On **Linux** (clang + ninja + python3; all deps still build from source, no
+system SDK needed):
+
+```bash
+git submodule update --init --recursive
+./build-linux.sh                    # Vulkan + Tracy, clang, Release -> build/linux-Release
+./build-linux.sh --renderer opengl  # software-mesh build (needs system OpenGL dev libs)
+./build/linux-Release/loom          # interactive editor (needs a display + Vulkan)
+./build/linux-Release/loom-tests    # data-level tests (tests/test_mesh.c)
+./build/linux-Release/loom --headless   # host-integration tests + PPM capture
+./build/linux-Release/loom --bench      # extraction / remesh / raster timings
+```
+
+The windowed run needs a Vulkan driver and a Wayland or X11 session: the
+Vulkan-Loader submodule is built with the platform WSI surface extensions on
+Linux (Wayland always — it dlopens `libwayland-client` at runtime; XCB/Xlib
+only when pkg-config finds `xcb`/`x11` dev packages), because SDL3 creates the
+`VkSurfaceKHR` through the loader.
+
 `s7/` is pinned at `c0c59cb` (fieldeffects/s7), the commit the former vendored
 copy came from. That upstream pin predates C23-on-MSVC-clang, so the build
 compiles a configure-time patched copy from the build dir instead of touching
-the submodule — see `cmake/s7.cmake`. `glfw/` (tag 3.4) is the reference host
+the submodule — see `cmake/s7.cmake`. On glibc the force-included patched
+`s7.h` would otherwise pull in `features.h` before `s7.c`'s own
+`#define _GNU_SOURCE`, leaving `qsort_r` undeclared, so `cmake/s7.cmake` also
+passes `-D_GNU_SOURCE` on non-Windows. `glfw/` (tag 3.4) is the reference host
 for `field/backend/field_glfw.h`; nothing links it yet.
 
 A fresh window opens on an **empty grid** (no chunks) — terrain is

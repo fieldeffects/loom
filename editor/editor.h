@@ -306,7 +306,8 @@ static bool editor_s7_vec3(s7_scheme* s7, const char* name, float out[3]) {
 static void editor_read_palette(Editor* restrict ed) {
     field_viewport_set_palette(
         editor_s7_color(ed->s7, "pal-editor-bg",            vp_col_background),
-        editor_s7_color(ed->s7, "pal-grid",                 vp_col_grid),   /* grid lines: visible but muted on pal-editor-bg */
+        editor_s7_color(ed->s7, "pal-grid",                 vp_col_grid),   /* major grid lines: visible but muted on pal-editor-bg */
+        editor_s7_color(ed->s7, "pal-minor",                vp_col_grid_minor), /* unit (1-cell) grid lines: subtler */
         editor_s7_color(ed->s7, "pal-green",                vp_col_highlight),
         editor_s7_color(ed->s7, "pal-red",                  vp_col_slice_solid),  /* solid side stays warm */
         editor_s7_color(ed->s7, "pal-cyan",                 vp_col_slice_empty),
@@ -590,13 +591,17 @@ static void editor_brush_press(Editor* restrict ed, int x, int y) {
         ed->paint_cell = (SFCoord){ (int32_t)floorf(bx), (int32_t)floorf(by), (int32_t)floorf(bz) };
         field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
     } else {
-        /* no mesh hit: stamp on the ground plane (old editor UX) */
+        /* no mesh hit: stamp on the ground plane (old editor UX). Centre the
+         * brush at z = radius so the blob RESTS on the z=0 plane — stamping
+         * at z=0 would bury the lower half below the workspace floor and leave
+         * a flat, z-less pancake at the minimum radius (1 cell thick). */
         float wx, wy;
         field_viewport_pick_plane(ed->viewport, x, y, 0, &wx, &wy);
-        editor_apply_brush_at(ed, wx, wy, 0.0f);
-        ed->paint_z = 0.0f;
-        ed->paint_cell = (SFCoord){ (int32_t)floorf(wx), (int32_t)floorf(wy), 0 };
-        field_viewport_set_hover(ed->viewport, true, wx, wy, 0.0f);
+        const float gz = ed->brush_radius;
+        editor_apply_brush_at(ed, wx, wy, gz);
+        ed->paint_z = gz;
+        ed->paint_cell = (SFCoord){ (int32_t)floorf(wx), (int32_t)floorf(wy), (int32_t)floorf(gz) };
+        field_viewport_set_hover(ed->viewport, true, wx, wy, gz);
     }
 }
 
@@ -2026,12 +2031,13 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(all, "palette.scm: all %zu colours read back and match the library palette enum",
               sizeof(pal) / sizeof(pal[0]));
         CHECK(vp_col_background == 0x141A1FFFu && vp_col_grid == 0x2E3C43FFu &&
+              vp_col_grid_minor == (uint32_t)MINOR &&
               vp_col_highlight == (uint32_t)GREEN && vp_col_slice_solid == (uint32_t)RED &&
               vp_col_slice_empty == (uint32_t)CYAN &&
               vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND &&
               vp_col_marker == (uint32_t)ACCENT,
-              "viewport colours applied from palette.scm (bg=%08x grid=%08x hl=%08x)",
-              vp_col_background, vp_col_grid, vp_col_highlight);
+              "viewport colours applied from palette.scm (bg=%08x grid=%08x grid-minor=%08x hl=%08x)",
+              vp_col_background, vp_col_grid, vp_col_grid_minor, vp_col_highlight);
     }
 
     /* full extract once */
@@ -2056,6 +2062,38 @@ static int editor_headless(uint32_t w, uint32_t h) {
               (unsigned long long)before, (unsigned long long)ed.tri_count);
         CHECK(sfield_sample(&ed.world, 0.5f, 0.5f, 15.5f) > 0.0f,
               "carve actually removed the hill-top cells at the pick point");
+    }
+
+    /* ground-plane press (no mesh under the cursor): the brush must rest ON
+     * the z=0 plane, so even the minimum radius (1) stamps real z extent —
+     * stamping at z=0 would clip the lower half below the workspace floor and
+     * leave a flat pancake (z extent 0..0) */
+    {
+        sfield_clear(&ed.world);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count == 0, "cleared world renders no geometry");
+        ed.brush_op = SFIELD_UNION;
+        ed.brush_radius = EDITOR_BRUSH_RADIUS_MIN;
+        editor_brush_press(&ed, (int)(ed.field->width / 2), (int)(ed.field->height / 2));
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 0, "min-radius ground-plane press stamped geometry (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        int32_t minz = INT32_MAX, maxz = -1;
+        for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x; ++x)
+                    if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f) {
+                        if (z < minz) minz = z;
+                        if (z > maxz) maxz = z;
+                    }
+        CHECK(maxz > minz, "min-radius ground stamp has z extent (z %d..%d)", minz, maxz);
+        /* restore the demo scene for the remaining checks */
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored (%llu tris)",
+              (unsigned long long)ed.tri_count);
     }
 
     /* z-locked paint drags: press locks paint_z; drag motions must stamp on

@@ -55,11 +55,12 @@
 
 ;; editor canvas + viewport grid (editor-side only, not in the library enum)
 (define pal-editor-bg            #x141A1FFF)  ; editor canvas background — darker than pal-contrast
-(define pal-grid                 #x2E3C43FF)  ; viewport ground grid lines
+(define pal-grid                 #x2E3C43FF)  ; viewport ground grid MAJOR lines (every 4 cells)
 ;; light markers (point lights + sun gizmo): pal-green = selected, pal-accent = non-selected
 
-;; canvas grid lines (field library palette entries, used by the viewport grid)
-(define pal-minor                #x232935FF)  ; minor grid lines
+;; canvas grid lines (field library palette entries; pal-minor is also the
+;; viewport ground grid's UNIT lines — one line per cell, the basic unit)
+(define pal-minor                #x232935FF)  ; minor grid lines / viewport unit grid
 (define pal-major                #x162228FF)  ; major grid lines
 
 ;; node socket colours (field library palette entries)

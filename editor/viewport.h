@@ -45,7 +45,8 @@
  * The initialisers mirror palette.scm so a missing script still looks right.
  * Never hardcode a UI hex here — extend palette.scm instead. */
 static uint32_t vp_col_background   = 0x141A1FFF;  /* pal-editor-bg */
-static uint32_t vp_col_grid         = 0x2E3C43FF;  /* pal-grid (grid lines) */
+static uint32_t vp_col_grid         = 0x2E3C43FF;  /* pal-grid (major grid lines) */
+static uint32_t vp_col_grid_minor   = 0x232935FF;  /* pal-minor (unit grid lines) */
 static uint32_t vp_col_highlight    = 0xC3E88DFF;  /* pal-green (hover marker) */
 static uint32_t vp_col_slice_solid  = 0xF07178FF;  /* pal-red (SDF slice, solid = warm) */
 static uint32_t vp_col_slice_empty  = 0x89DDFFFF;  /* pal-cyan (SDF slice, empty) */
@@ -54,11 +55,12 @@ static uint32_t vp_col_marker       = 0x009688FF;  /* pal-accent (non-selected l
 
 /** @brief Apply the palette (values read from editor/palette.scm). */
 static inline void field_viewport_set_palette(uint32_t background, uint32_t grid,
-                                               uint32_t highlight,
+                                               uint32_t grid_minor, uint32_t highlight,
                                                uint32_t slice_solid, uint32_t slice_empty,
                                                uint32_t selection_fg, uint32_t marker) {
     vp_col_background   = background;
     vp_col_grid         = grid;
+    vp_col_grid_minor   = grid_minor;
     vp_col_highlight    = highlight;
     vp_col_slice_solid  = slice_solid;
     vp_col_slice_empty  = slice_empty;
@@ -416,19 +418,23 @@ static void field_viewport_draw(Entity* restrict entity) {
         { LOOM_ZONE("vp:bg_grid");
         field_viewport_fill_rect(layer, b, vp_col_background);
 
-        /* Ground grid on the z = 0 plane (no picking). */
+        /* Ground grid on the z = 0 plane (no picking). One line per world
+         * unit — the basic unit is one cell — with every 4th line drawn as
+         * a major line in the stronger grid colour. */
         if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
-            for (int32_t gx = ext->bx0; gx <= ext->bx1; gx += 4) {
+            for (int32_t gx = ext->bx0; gx <= ext->bx1; ++gx) {
+                const uint32_t col = (gx % 4 == 0) ? vp_col_grid : vp_col_grid_minor;
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, col);
             }
-            for (int32_t gy = ext->by0; gy <= ext->by1; gy += 4) {
+            for (int32_t gy = ext->by0; gy <= ext->by1; ++gy) {
+                const uint32_t col = (gy % 4 == 0) ? vp_col_grid : vp_col_grid_minor;
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, col);
             }
         }
         LOOM_ZONE_END(); }
