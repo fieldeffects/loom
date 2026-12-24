@@ -152,7 +152,8 @@ typedef struct {
     bool        lt_add_was, lt_del_was;
     EditorPointLight points[EDITOR_MAX_POINT_LIGHTS];  ///< active point lights
     uint32_t    point_count;         ///< how many of points[] are active
-    int         light_sel;           ///< scene-selected point light (-1 = none)
+    int         light_sel;           ///< scene-selected light: -1 = the sun (default), >=0 = point index
+    float       lt_sel_last;          ///< last PT SEL slider value (edge-detect panel changes)
 
     /** @brief Blender-like transform of the selected light (G/S/R). */
     enum {
@@ -165,8 +166,8 @@ typedef struct {
     int         xform_axis;          ///< -1 = free, else 0/1/2 = constrain to X/Y/Z
     EditorPointLight xform_saved;   ///< pre-transform state (cancel restores)
     int         xform_mx, xform_my; ///< mouse position when the xform began
-    ltrb32u     marker_rects[EDITOR_MAX_POINT_LIGHTS];  ///< last FG marker stamps
-    bool        marker_valid[EDITOR_MAX_POINT_LIGHTS];
+    ltrb32u     marker_rects[EDITOR_MAX_POINT_LIGHTS + 1];  ///< last FG marker stamps (last slot = sun gizmo)
+    bool        marker_valid[EDITOR_MAX_POINT_LIGHTS + 1];
 
     /* the authoritative world + derived render caches */
     SField      world;
@@ -303,7 +304,8 @@ static void editor_read_palette(Editor* restrict ed) {
         editor_s7_color(ed->s7, "pal-green",                vp_col_highlight),
         editor_s7_color(ed->s7, "pal-red",                  vp_col_slice_solid),  /* solid side stays warm */
         editor_s7_color(ed->s7, "pal-cyan",                 vp_col_slice_empty),
-        editor_s7_color(ed->s7, "pal-selection-foreground", vp_col_selection_fg));
+        editor_s7_color(ed->s7, "pal-selection-foreground", vp_col_selection_fg),
+        editor_s7_color(ed->s7, "pal-sun",                  vp_col_sun));
 }
 
 /**
@@ -436,6 +438,9 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     if (ed->lt_sunz) { ed->lt_sunz->value[CP_COARSE] = ed->light.dz; ed->lt_sunz->value[CP_FINE] = 0.0f; }
     if (ed->lt_amb)  { ed->lt_amb->value[CP_COARSE]  = ed->light.ambient; ed->lt_amb->value[CP_FINE] = 0.0f; }
     if (ed->lt_sunint){ ed->lt_sunint->value[CP_COARSE] = ed->light.intensity; ed->lt_sunint->value[CP_FINE] = 0.0f; }
+    /* with no point lights yet, the sun is the selected light (light_sel = -1) */
+    ed->light_sel = -1;
+    ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->add_box || !ed->sub_box || !ed->paint_box || !ed->brush_slider ||
         !ed->mat_slider || !ed->view_btn || !ed->mode_box ||
@@ -786,14 +791,33 @@ static void editor_poll_lights(Editor* restrict ed) {
         }
         ed->lt_del_was = down;
     }
-    /* keep the scene selection in sync with the panel's PT SEL */
-    ed->light_sel = ed->point_count > 0 ? (int)sel : -1;
+    /* Keep the scene selection in sync with the panel's PT SEL — but only on a
+     * panel change: clicking the sun gizmo in the scene (light_sel = -1) must
+     * survive the poll. With no point lights, the sun is the selection. */
+    const float selv = editor_slider_val(ed->lt_sel);
+    if (ed->point_count == 0 || fabsf(selv - ed->lt_sel_last) > 1e-6f) {
+        ed->light_sel = ed->point_count > 0 ? (int)sel : -1;
+        ed->lt_sel_last = selv;
+    }
 }
 
 /* --- scene light selection + Blender-like G/S/R transform ------------------------- */
 
-/** @brief Marker hit radius on screen (px). */
-#define LIGHT_MARKER_RADIUS 6
+/** @brief Marker pick hit radius on screen (px) — covers the 60 px gizmo. */
+#define LIGHT_MARKER_RADIUS 32
+/** @brief Light-marker diamond radius (px): 60 px across, selected and unselected alike. */
+#define LIGHT_MARKER_R     30
+/** @brief Unselected-marker opacity: 30% (alpha 76/255), premultiplied rgb. */
+#define LIGHT_MARKER_DIM_ALPHA 76u
+
+/** @brief 30%-opacity variant of a 0xRRGGBBAA colour, premultiplied (rgb * 76/255,
+ *         a = 76) so the GPU's premultiplied-alpha blend composites it at 30%. */
+[[nodiscard]] static inline uint32_t editor_col_dim30(uint32_t c) {
+    const uint32_t r = ((c >> 24) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
+    const uint32_t g = ((c >> 16) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
+    const uint32_t b = ((c >>  8) & 0xFFu) * LIGHT_MARKER_DIM_ALPHA / 255u;
+    return (r << 24) | (g << 16) | (b << 8) | LIGHT_MARKER_DIM_ALPHA;
+}
 
 /** @brief Pick a point-light marker at field coords (fx, fy); -1 = none. */
 [[nodiscard]] static int editor_pick_light_marker(Editor* restrict ed, int fx, int fy) {
@@ -820,20 +844,59 @@ static void editor_light_select(Editor* restrict ed, int i) {
                i, ed->points[i].x, ed->points[i].y, ed->points[i].z);
 }
 
-/** @brief Begin a Blender-like transform of the selected light (G/S/R). */
+/** @brief World position of the sun gizmo tip: workspace centre + sun dir * SUN_GIZMO_LEN. */
+#define SUN_GIZMO_LEN 12.0f
+static void editor_sun_tip(const Editor* restrict ed, float* restrict wx,
+                           float* restrict wy, float* restrict wz) {
+    const SField* w = &ed->world;
+    const float cx = (float)(w->bmin.x + w->bmax.x) * 0.5f;
+    const float cy = (float)(w->bmin.y + w->bmax.y) * 0.5f;
+    const float cz = (float)(w->bmin.z + w->bmax.z) * 0.5f;
+    *wx = cx + ed->light.dx * SUN_GIZMO_LEN;
+    *wy = cy + ed->light.dy * SUN_GIZMO_LEN;
+    *wz = cz + ed->light.dz * SUN_GIZMO_LEN;
+}
+
+/** @brief Pick the sun gizmo (tip diamond) at field coords (fx, fy). */
+[[nodiscard]] static bool editor_pick_sun_gizmo(const Editor* restrict ed, int fx, int fy) {
+    float wx, wy, wz;
+    editor_sun_tip(ed, &wx, &wy, &wz);
+    float sx, sy;
+    field_viewport_project(ed->viewport, wx, wy, wz, &sx, &sy);
+    const int dx = (int)sx - fx, dy = (int)sy - fy;
+    return dx * dx + dy * dy < LIGHT_MARKER_RADIUS * LIGHT_MARKER_RADIUS + 1;
+}
+
+/** @brief Select the sun (the default light) as the transform target. */
+static void editor_sun_select(Editor* restrict ed) {
+    ed->light_sel = -1;   /* PT SEL slider untouched: it edits point lights */
+    printf("[editor] light: selected the sun (dir %.2f %.2f %.2f)\n",
+           ed->light.dx, ed->light.dy, ed->light.dz);
+}
+
+/** @brief Begin a Blender-like transform of the selected light (G/S/R).
+ *         light_sel = -1 means the sun: G/R rotate its direction, S scales intensity. */
 static void editor_xform_begin(Editor* restrict ed, int mode) {
-    if (ed->light_sel < 0 || (uint32_t)ed->light_sel >= ed->point_count) {
+    if (ed->light_sel >= 0 && (uint32_t)ed->light_sel >= ed->point_count) {
         fprintf(stderr, "[editor] xform: select a light in the scene first (click its marker)\n");
         return;
     }
     ed->xform_mode = mode;
     ed->xform_axis = -1;
-    ed->xform_saved = ed->points[ed->light_sel];
+    if (ed->light_sel >= 0)
+        ed->xform_saved = ed->points[ed->light_sel];
+    else   /* the sun: pack direction + intensity into the saved slot */
+        ed->xform_saved = (EditorPointLight){ ed->light.dx, ed->light.dy, ed->light.dz,
+                                              0.0f, 0.0f, 0.0f, ed->light.intensity };
     ed->xform_mx = ed->mouse_fx;
     ed->xform_my = ed->mouse_fy;
     static const char* names[] = { "", "grab", "scale", "rotate" };
-    fprintf(stderr, "[editor] xform: %s light %d (X/Y/Z constrain, LMB/Enter confirm, RMB/Esc cancel)\n",
-            names[mode & 3], ed->light_sel);
+    if (ed->light_sel >= 0)
+        fprintf(stderr, "[editor] xform: %s light %d (X/Y/Z constrain, LMB/Enter confirm, RMB/Esc cancel)\n",
+                names[mode & 3], ed->light_sel);
+    else
+        fprintf(stderr, "[editor] xform: %s the sun (X/Y/Z constrain, LMB/Enter confirm, RMB/Esc cancel)\n",
+                names[mode & 3]);
 }
 
 /** @brief Constrain the active transform to a world axis (X/Y/Z keys). */
@@ -845,10 +908,51 @@ static void editor_xform_axis(Editor* restrict ed, int axis) {
 /** @brief Mouse motion during a transform: apply it to the selected light. */
 static void editor_xform_motion(Editor* restrict ed, int fx, int fy) {
     const int sel = ed->light_sel;
-    if (ed->xform_mode == XFORM_NONE || sel < 0 || (uint32_t)sel >= ed->point_count) return;
+    if (ed->xform_mode == XFORM_NONE) return;
+    const int dx = fx - ed->xform_mx, dy = fy - ed->xform_my;
+    if (sel < 0) {
+        /* the sun: G and R swing the direction, S scales the intensity */
+        const EditorPointLight* sv = &ed->xform_saved;
+        if (ed->xform_mode == XFORM_SCALE) {
+            float v = sv->intensity + (float)dx * 0.05f;
+            ed->light.intensity = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+        } else {   /* GRAB and ROTATE both rotate the direction vector */
+            float vx = sv->x, vy = sv->y, vz = sv->z;
+            const float a = (ed->xform_axis >= 0 ? (float)(dx - dy) : (float)dx) * 0.01f;
+            if (ed->xform_axis == 0) {          /* around X: y,z rotate */
+                const float c = cosf(a), s = sinf(a);
+                const float y = vy * c - vz * s; vz = vy * s + vz * c; vy = y;
+            } else if (ed->xform_axis == 1) {   /* around Y: x,z rotate */
+                const float c = cosf(a), s = sinf(a);
+                const float x = vx * c + vz * s; vz = -vx * s + vz * c; vx = x;
+            } else if (ed->xform_axis == 2) {   /* around Z: x,y rotate */
+                const float c = cosf(a), s = sinf(a);
+                const float x = vx * c - vy * s; vy = vx * s + vy * c; vx = x;
+            } else {                            /* free: around Z by dx, then X by -dy */
+                const float az = (float)dx * 0.01f, ax = -(float)dy * 0.01f;
+                const float cz = cosf(az), sz = sinf(az);
+                const float x = vx * cz - vy * sz; vy = vx * sz + vy * cz; vx = x;
+                const float cx = cosf(ax), sx = sinf(ax);
+                const float y = vy * cx - vz * sx; vz = vy * sx + vz * cx; vy = y;
+            }
+            const float l = sqrtf(vx * vx + vy * vy + vz * vz);
+            if (l > 1e-6f) {
+                ed->light.dx = vx / l;
+                ed->light.dy = vy / l;
+                ed->light.dz = vz / l;
+            }
+        }
+        /* keep the LIGHTS panel sliders in sync with the transformed sun */
+        editor_set_slider(ed->lt_sunx, ed->light.dx);
+        editor_set_slider(ed->lt_suny, ed->light.dy);
+        editor_set_slider(ed->lt_sunz, ed->light.dz);
+        editor_set_slider(ed->lt_sunint, ed->light.intensity);
+        ed->field->repaint = true;
+        return;
+    }
+    if ((uint32_t)sel >= ed->point_count) return;
     EditorPointLight* pl = &ed->points[sel];
     const EditorPointLight* sv = &ed->xform_saved;
-    const int dx = fx - ed->xform_mx, dy = fy - ed->xform_my;
     switch (ed->xform_mode) {
         case XFORM_GRAB: {
             /* free = slide on the horizontal plane at the light's z;
@@ -905,7 +1009,18 @@ static void editor_xform_confirm(Editor* restrict ed) {
 static void editor_xform_cancel(Editor* restrict ed) {
     if (ed->xform_mode == XFORM_NONE) return;
     const int sel = ed->light_sel;
-    if (sel >= 0 && (uint32_t)sel < ed->point_count) {
+    if (sel < 0) {
+        /* restore the sun's pre-transform direction + intensity */
+        ed->light.dx = ed->xform_saved.x;
+        ed->light.dy = ed->xform_saved.y;
+        ed->light.dz = ed->xform_saved.z;
+        ed->light.intensity = ed->xform_saved.intensity;
+        editor_set_slider(ed->lt_sunx, ed->light.dx);
+        editor_set_slider(ed->lt_suny, ed->light.dy);
+        editor_set_slider(ed->lt_sunz, ed->light.dz);
+        editor_set_slider(ed->lt_sunint, ed->light.intensity);
+        ed->field->repaint = true;
+    } else if (sel >= 0 && (uint32_t)sel < ed->point_count) {
         ed->points[sel] = ed->xform_saved;
         editor_lights_show_point(ed, (uint32_t)sel);
         ed->field->repaint = true;
@@ -940,7 +1055,7 @@ static bool editor_xform_key(Editor* restrict ed, uint32_t key) {
 /** @brief Clear the last frame's light-marker stamps from FG. */
 static void editor_markers_clear(Editor* restrict ed) {
     Frame* fg = ed->field->layer[FG];
-    for (uint32_t i = 0; i < EDITOR_MAX_POINT_LIGHTS; ++i) {
+    for (uint32_t i = 0; i <= EDITOR_MAX_POINT_LIGHTS; ++i) {   /* last slot = sun gizmo */
         if (ed->marker_valid[i]) {
             field_draw_ltrb_f(fg, &ed->marker_rects[i], 0);
             ed->marker_valid[i] = false;
@@ -955,35 +1070,71 @@ static void editor_draw_light_marker(Editor* restrict ed, uint32_t i, Frame* res
     float sx, sy;
     field_viewport_project(ed->viewport, pl->x, pl->y, pl->z, &sx, &sy);
     const int32_t cx = (int32_t)sx, cy = (int32_t)sy;
-    if (cx < 4 || cy < 4 ||
-        cx >= (int32_t)fg->width - 4 || cy >= (int32_t)fg->height - 4) return;
+    if (cx < LIGHT_MARKER_R + 1 || cy < LIGHT_MARKER_R + 1 ||
+        cx >= (int32_t)fg->width - LIGHT_MARKER_R - 1 ||
+        cy >= (int32_t)fg->height - LIGHT_MARKER_R - 1) return;
     const uint32_t col = 0xFFu |
         ((uint32_t)(pl->b * 255.0f) << 8) |
         ((uint32_t)(pl->g * 255.0f) << 16) |
         ((uint32_t)(pl->r * 255.0f) << 24);
     const bool sel = (int)i == ed->light_sel;
-    const int32_t r = sel ? 4 : 3;
+    const int32_t r = LIGHT_MARKER_R;
     ed->marker_rects[i] = (ltrb32u){ (uint32_t)(cx - r - 1), (uint32_t)(cy - r - 1),
                                       (uint32_t)(cx + r + 1), (uint32_t)(cy + r + 1) };
-    if (sel)   /* white ring for the selected light */
-        field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cx - 4), (uint32_t)(cy - 4),
-                                           (uint32_t)(cx + 4), (uint32_t)(cy + 4) },
-                          vp_col_selection_fg);
+    /* selected = the marker's normal solid look; unselected = 30% transparent */
+    const uint32_t mcol = sel ? col : editor_col_dim30(col);
     /* diamond outline via 4 segments */
-    field_draw_segment_aa(fg, (float)cx, (float)(cy - r), (float)(cx + r), (float)cy, 0.5f, col);
-    field_draw_segment_aa(fg, (float)(cx + r), (float)cy, (float)cx, (float)(cy + r), 0.5f, col);
-    field_draw_segment_aa(fg, (float)cx, (float)(cy + r), (float)(cx - r), (float)cy, 0.5f, col);
-    field_draw_segment_aa(fg, (float)(cx - r), (float)cy, (float)cx, (float)(cy - r), 0.5f, col);
+    field_draw_segment_aa(fg, (float)cx, (float)(cy - r), (float)(cx + r), (float)cy, 0.5f, mcol);
+    field_draw_segment_aa(fg, (float)(cx + r), (float)cy, (float)cx, (float)(cy + r), 0.5f, mcol);
+    field_draw_segment_aa(fg, (float)cx, (float)(cy + r), (float)(cx - r), (float)cy, 0.5f, mcol);
+    field_draw_segment_aa(fg, (float)(cx - r), (float)cy, (float)cx, (float)(cy - r), 0.5f, mcol);
     field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cx - 1), (uint32_t)(cy - 1),
-                                       (uint32_t)(cx + 1), (uint32_t)(cy + 1) }, col);
+                                       (uint32_t)(cx + 1), (uint32_t)(cy + 1) }, mcol);
     ed->marker_valid[i] = true;
 }
 
-/** @brief Redraw all point-light markers into FG (call after field_draw_scene). */
+/** @brief Draw the sun gizmo: an arrow from the workspace centre toward the
+ *         sun, with a diamond at the tip; white ring while the sun is the
+ *         selected transform target. Records the stamp rect (slot MAX). */
+static void editor_draw_sun_gizmo(Editor* restrict ed, Frame* restrict fg) {
+    const SField* w = &ed->world;
+    const float cx = (float)(w->bmin.x + w->bmax.x) * 0.5f;
+    const float cy = (float)(w->bmin.y + w->bmax.y) * 0.5f;
+    const float cz = (float)(w->bmin.z + w->bmax.z) * 0.5f;
+    float x0, y0, x1, y1;
+    field_viewport_project(ed->viewport, cx, cy, cz, &x0, &y0);
+    float tx, ty, tz;
+    editor_sun_tip(ed, &tx, &ty, &tz);
+    field_viewport_project(ed->viewport, tx, ty, tz, &x1, &y1);
+    const bool sel = ed->light_sel < 0;
+    /* selected = the gizmo's normal solid look; unselected = 30% transparent */
+    const uint32_t gcol = sel ? vp_col_sun : editor_col_dim30(vp_col_sun);
+    field_draw_segment_aa(fg, x0, y0, x1, y1, 0.5f, gcol);
+    const int32_t cxp = (int32_t)x1, cyp = (int32_t)y1;
+    if (cxp < LIGHT_MARKER_R + 1 || cyp < LIGHT_MARKER_R + 1 ||
+        cxp >= (int32_t)fg->width - LIGHT_MARKER_R - 1 ||
+        cyp >= (int32_t)fg->height - LIGHT_MARKER_R - 1) return;
+    const int32_t r = LIGHT_MARKER_R;
+    /* stamp rect covers the whole arrow so clear() removes it fully */
+    const int32_t l = (int32_t)fminf(x0, x1) - r - 1, t = (int32_t)fminf(y0, y1) - r - 1;
+    const int32_t rr = (int32_t)fmaxf(x0, x1) + r + 1, b = (int32_t)fmaxf(y0, y1) + r + 1;
+    ed->marker_rects[EDITOR_MAX_POINT_LIGHTS] = (ltrb32u){ (uint32_t)l, (uint32_t)t,
+                                                            (uint32_t)rr, (uint32_t)b };
+    field_draw_segment_aa(fg, (float)cxp, (float)(cyp - r), (float)(cxp + r), (float)cyp, 0.5f, gcol);
+    field_draw_segment_aa(fg, (float)(cxp + r), (float)cyp, (float)cxp, (float)(cyp + r), 0.5f, gcol);
+    field_draw_segment_aa(fg, (float)cxp, (float)(cyp + r), (float)(cxp - r), (float)cyp, 0.5f, gcol);
+    field_draw_segment_aa(fg, (float)(cxp - r), (float)cyp, (float)cxp, (float)(cyp - r), 0.5f, gcol);
+    field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cxp - 1), (uint32_t)(cyp - 1),
+                                       (uint32_t)(cxp + 1), (uint32_t)(cyp + 1) }, gcol);
+    ed->marker_valid[EDITOR_MAX_POINT_LIGHTS] = true;
+}
+
+/** @brief Redraw all light markers (points + sun gizmo) into FG (call after field_draw_scene). */
 static void editor_markers_draw(Editor* restrict ed) {
     Frame* fg = ed->field->layer[FG];
     for (uint32_t i = 0; i < ed->point_count; ++i)
         editor_draw_light_marker(ed, i, fg);
+    editor_draw_sun_gizmo(ed, fg);
 }
 
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
@@ -1125,6 +1276,11 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Key
             /* clicked a light marker with LMB or RMB (Blender-style select):
              * select it instead of painting */
             editor_light_select(ed, marker);
+            ed->drag_mode = DRAG_NONE;
+        } else if ((bm == LMB || bm == RMB) && !(mods & (SDL_KMOD_ALT | SDL_KMOD_SHIFT)) &&
+                   editor_pick_sun_gizmo(ed, x, y)) {
+            /* clicked the sun gizmo tip: select the sun (default light) */
+            editor_sun_select(ed);
             ed->drag_mode = DRAG_NONE;
         }
         else if (bm == MMB)                                          ed->drag_mode = DRAG_PAN;
@@ -1868,6 +2024,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
             { "pal-socket-in", SOCKET_IN }, { "pal-socket-out", SOCKET_OUT },
             { "pal-tree", 0x546E7A70u },   /* editor-side only (has alpha) */
             { "pal-editor-bg", 0x141A1FFFu }, { "pal-grid", 0x2E3C43FFu },  /* editor-side only */
+            { "pal-sun", 0xFFCB6BFFu },
         };
         bool all = true;
         for (size_t i = 0; i < sizeof(pal) / sizeof(pal[0]); ++i) {
@@ -1885,7 +2042,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(vp_col_background == 0x141A1FFFu && vp_col_grid == 0x2E3C43FFu &&
               vp_col_highlight == (uint32_t)GREEN && vp_col_slice_solid == (uint32_t)RED &&
               vp_col_slice_empty == (uint32_t)CYAN &&
-              vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND,
+              vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND &&
+              vp_col_sun == 0xFFCB6BFFu,
               "viewport colours applied from palette.scm (bg=%08x grid=%08x hl=%08x)",
               vp_col_background, vp_col_grid, vp_col_highlight);
     }
@@ -2243,6 +2401,22 @@ static int editor_headless(uint32_t w, uint32_t h) {
             editor_light_select(&ed, 0);
             CHECK(ed.light_sel == 0 && fabsf(editor_slider_val(ed.lt_sel)) < 1e-4f,
                   "selecting sets light_sel and the PT SEL slider");
+            /* the selected marker renders solid (full alpha) at LIGHT_MARKER_R px */
+            {
+                editor_markers_clear(&ed);
+                ed.field->repaint = true;
+                field_draw_scene(ed.field);
+                editor_markers_draw(&ed);
+                Frame* fg = ed.field->layer[FG];
+                const uint32_t cxp = (uint32_t)sx, cyp = (uint32_t)sy;
+                CHECK(fg->data[cyp * fg->width + cxp] == 0xFF00FFFFu,
+                      "selected marker centre is the solid light colour (got %08x)",
+                      fg->data[cyp * fg->width + cxp]);
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
+                      "marker top vertex at r=%d", LIGHT_MARKER_R);
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + cxp] == 0,
+                      "nothing drawn beyond the marker (no white selection rect)");
+            }
             /* G grab: free move slides on the light's z plane */
             ed.last_fx = (int)sx; ed.last_fy = (int)sy;
             ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;
@@ -2278,6 +2452,73 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   (fabsf(ed.points[0].x - px0) > 0.1f || fabsf(ed.points[0].y - py0) > 0.1f),
                   "rotate orbited the light, radius preserved (%.2f -> %.2f)", r0, r1);
             editor_xform_confirm(&ed);
+        }
+
+        /* the sun is a first-class transform target: gizmo pick + select,
+         * R rotates its direction (stays normalised), S scales intensity */
+        {
+            float tx, ty, tz;
+            editor_sun_tip(&ed, &tx, &ty, &tz);
+            float gsx, gsy;
+            field_viewport_project(ed.viewport, tx, ty, tz, &gsx, &gsy);
+            CHECK(editor_pick_sun_gizmo(&ed, (int)gsx, (int)gsy),
+                  "sun gizmo picks at its tip");
+            CHECK(!editor_pick_sun_gizmo(&ed, (int)gsx + 200, (int)gsy + 200),
+                  "far from the sun gizmo picks nothing");
+            editor_sun_select(&ed);
+            CHECK(ed.light_sel == -1, "selecting the sun sets light_sel = -1");
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == -1, "panel poll keeps the sun selected (PT SEL unchanged)");
+            /* with the sun selected, the point marker renders at 30% opacity */
+            {
+                editor_markers_clear(&ed);
+                ed.field->repaint = true;
+                field_draw_scene(ed.field);
+                editor_markers_draw(&ed);
+                Frame* fg = ed.field->layer[FG];
+                float psx, psy;
+                field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
+                                       ed.points[0].z, &psx, &psy);
+                const uint32_t cxp = (uint32_t)psx, cyp = (uint32_t)psy;
+                CHECK(fg->data[cyp * fg->width + cxp] == 0x4C004C4Cu,
+                      "unselected marker centre is the light colour at 30%% (got %08x)",
+                      fg->data[cyp * fg->width + cxp]);
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
+                      "unselected marker top vertex at r=%d", LIGHT_MARKER_R);
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + cxp] == 0,
+                      "nothing drawn beyond the unselected marker");
+            }
+            const float dx0 = ed.light.dx, dy0 = ed.light.dy, dz0 = ed.light.dz;
+            const float di0 = ed.light.intensity;
+            ed.mouse_fx = (int)gsx; ed.mouse_fy = (int)gsy;
+            editor_xform_begin(&ed, XFORM_ROTATE);
+            CHECK(ed.xform_mode == XFORM_ROTATE, "R begins a sun rotate");
+            editor_xform_motion(&ed, (int)gsx + 60, (int)gsy - 20);
+            const float l1 = sqrtf(ed.light.dx * ed.light.dx + ed.light.dy * ed.light.dy +
+                                   ed.light.dz * ed.light.dz);
+            CHECK(fabsf(l1 - 1.0f) < 1e-3f, "rotated sun direction stays normalised (%.4f)", l1);
+            CHECK(fabsf(ed.light.dx - dx0) > 1e-3f || fabsf(ed.light.dy - dy0) > 1e-3f ||
+                  fabsf(ed.light.dz - dz0) > 1e-3f,
+                  "R rotated the sun (%.2f,%.2f,%.2f -> %.2f,%.2f,%.2f)",
+                  dx0, dy0, dz0, ed.light.dx, ed.light.dy, ed.light.dz);
+            CHECK(fabsf(editor_slider_val(ed.lt_sunx) - ed.light.dx) < 1e-4f,
+                  "SUN X slider synced to the rotated direction");
+            editor_xform_cancel(&ed);
+            CHECK(fabsf(ed.light.dx - dx0) < 1e-4f && fabsf(ed.light.dz - dz0) < 1e-4f,
+                  "cancel restores the sun direction");
+            editor_xform_begin(&ed, XFORM_SCALE);
+            editor_xform_motion(&ed, (int)gsx + 20, (int)gsy);
+            CHECK(fabsf(ed.light.intensity - (di0 + 20 * 0.05f)) < 1e-3f,
+                  "S scales the sun intensity (%.2f)", ed.light.intensity);
+            editor_xform_confirm(&ed);
+            CHECK(ed.xform_mode == XFORM_NONE, "confirm ends the sun xform");
+            /* restore the panel state for the later checks */
+            editor_set_slider(ed.lt_sunx, dx0);
+            editor_set_slider(ed.lt_suny, dy0);
+            editor_set_slider(ed.lt_sunz, dz0);
+            editor_set_slider(ed.lt_sunint, di0);
+            editor_poll_lights(&ed);
+            editor_light_select(&ed, 0);
         }
 
         /* view drags (regression: cursor_at must not zero the drag deltas)
