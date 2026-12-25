@@ -40,8 +40,12 @@ layout(push_constant) uniform PC {
 layout(location = 0) out vec4 outColor;
 
 float shadow_pcf(vec3 ndc) {
-    vec3 proj = ndc * 0.5 + 0.5;
-    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0)
+    /* light_vp already maps depth to [0,1] (Vulkan NDC z, near = 0) — only
+     * x/y need the [-1,1] -> [0,1] remap for texture sampling. Applying the
+     * remap to z as well halved the compared depth and shadowed everything. */
+    vec3 proj = vec3(ndc.xy * 0.5 + 0.5, ndc.z);
+    if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 ||
+        proj.z < 0.0 || proj.z > 1.0)
         return 1.0;
     /* slope-scaled bias keeps smooth SDF silhouettes acne-free */
     float slope = 1.0 - clamp(dot(normalize(vNormal), normalize(ubo.sun.xyz)), 0.0, 1.0);
