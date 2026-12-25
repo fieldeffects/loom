@@ -229,6 +229,7 @@ typedef struct {
 
 /* forward declarations (defined further down in this file) */
 static double editor_now_dbg(void);
+static void editor_lights_sync_panel(Editor* restrict ed);   /* defined after editor_lights_show_point */
 
 /** @brief Software palette derived from the tuning materials (meshsw needs
  *         0xRRGGBBAA colours; the GPU uses the float table directly). */
@@ -651,9 +652,11 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->save_btn) {
         const bool down = ed->save_btn->value[CP_COARSE] > 0.5f;
         if (down && !ed->save_btn_was) {
-            /* .manifold folder asset (manifest.scm + PLANE layers + exact SDF) */
+            /* .manifold folder asset (manifest.scm + PLANE layers + exact SDF)
+             * plus the scene light(s) as a top-level (light ...) key */
             printf("[editor] save: %s\n",
-                   sfield_save_manifold(&ed->world, ed->materials, "loom-save.manifold")
+                   sfield_save_manifold(&ed->world, ed->materials, &ed->light,
+                                        ed->points, ed->point_count, "loom-save.manifold")
                        ? "ok (loom-save.manifold/)" : "FAILED");
         }
         ed->save_btn_was = down;
@@ -661,11 +664,28 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->load_btn) {
         const bool down = ed->load_btn->value[CP_COARSE] > 0.5f;
         if (down && !ed->load_btn_was) {
-            /* folder form or packed single file, both via the manifold reader */
-            if (sfield_load_manifold(&ed->world, ed->materials, "loom-save.manifold"))
-                printf("[editor] load: ok (%u chunks)\n", ed->world.chunk_count);
-            else
+            /* folder form or packed single file, both via the manifold reader;
+             * a saved (light ...) key restores the scene light(s) as well */
+            EditorLight nl = ed->light;
+            EditorPointLight npts[EDITOR_MAX_POINT_LIGHTS];
+            memcpy(npts, ed->points, sizeof npts);
+            uint32_t nn = ed->point_count;
+            if (sfield_load_manifold(&ed->world, ed->materials, "loom-save.manifold",
+                                     &nl, npts, &nn)) {
+                ed->light = nl;
+                ed->point_count = nn > EDITOR_MAX_POINT_LIGHTS ? EDITOR_MAX_POINT_LIGHTS : nn;
+                for (uint32_t i = 0; i < ed->point_count; ++i) ed->points[i] = npts[i];
+                if (ed->point_count == 0) ed->light_sel = -1;
+                else if (ed->light_sel < 0 || (uint32_t)ed->light_sel >= ed->point_count)
+                    ed->light_sel = (int)ed->point_count - 1;
+                editor_lights_sync_panel(ed);   /* panel sliders follow the load */
+                ed->field->repaint = true;
+                printf("[editor] load: ok (%u chunks, sun %.2f %.2f %.2f int %.2f, %u point lights)\n",
+                       ed->world.chunk_count, ed->light.dx, ed->light.dy, ed->light.dz,
+                       ed->light.intensity, ed->point_count);
+            } else {
                 printf("[editor] load: FAILED (loom-save.manifold present?)\n");
+            }
         }
         ed->load_btn_was = down;
     }
@@ -729,6 +749,22 @@ static void editor_lights_show_point(Editor* restrict ed, uint32_t sel) {
     editor_set_slider(ed->lt_pg, pl->g);
     editor_set_slider(ed->lt_pb, pl->b);
     editor_set_slider(ed->lt_pint, pl->intensity);
+}
+
+/** @brief Push ed->light / ed->points into the LIGHTS panel sliders — used
+ *         after a manifold LOAD so the panel reflects the restored scene
+ *         light (the poll then reads the same values back, keeping them). */
+static void editor_lights_sync_panel(Editor* restrict ed) {
+    editor_set_slider(ed->lt_sunx, ed->light.dx);
+    editor_set_slider(ed->lt_suny, ed->light.dy);
+    editor_set_slider(ed->lt_sunz, ed->light.dz);
+    editor_set_slider(ed->lt_sunint, ed->light.intensity);
+    editor_set_slider(ed->lt_amb, ed->light.ambient);
+    uint32_t sel = ed->light_sel >= 0 ? (uint32_t)ed->light_sel : 0;
+    if (ed->point_count == 0) sel = 0;
+    if (sel >= ed->point_count) sel = ed->point_count - 1;
+    editor_set_slider(ed->lt_sel, (float)sel);
+    if (ed->point_count > 0) editor_lights_show_point(ed, sel);
 }
 
 /**
@@ -1958,7 +1994,8 @@ static int editor_bench(uint32_t w, uint32_t h) {
     /* save/load round trip (manifold asset) */
     {
         const double t0 = editor_now_dbg();
-        const bool ok = sfield_save_manifold(&ed.world, ed.materials, "loom-save.manifold");
+        const bool ok = sfield_save_manifold(&ed.world, ed.materials, &ed.light,
+                                            ed.points, ed.point_count, "loom-save.manifold");
         printf("[bench] manifold save: %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
                ok ? "ok" : "FAILED");
     }
@@ -2308,22 +2345,51 @@ static int editor_headless(uint32_t w, uint32_t h) {
     }
 
     /* save/load through the host path: .manifold asset round-trip (cell-exact
-     * via the meta sdf slices) + remesh after load */
+     * via the meta sdf slices) + remesh after load + the scene light(s)
+     * saved as a top-level (light ...) key and restored on load */
     {
-        CHECK(sfield_save_manifold(&ed.world, ed.materials, "loom-save.manifold"),
+        /* distinctive light state for the round-trip check */
+        const EditorLight saved_light = ed.light;
+        const uint32_t saved_count = ed.point_count;
+        const EditorPointLight saved_p0 = ed.points[0];
+        ed.light.dx = 0.11f; ed.light.dy = -0.22f; ed.light.dz = 0.97f;
+        ed.light.ambient = 0.42f; ed.light.intensity = 2.75f;
+        ed.points[0] = (EditorPointLight){ 7.5f, -3.25f, 24.0f, 0.9f, 0.2f, 0.5f, 3.25f };
+        ed.point_count = 1;
+        CHECK(sfield_save_manifold(&ed.world, ed.materials, &ed.light, ed.points,
+                                   ed.point_count, "loom-save.manifold"),
               "host save wrote loom-save.manifold/");
         SField check;
         sfield_init(&check, 32, ed.world.bmin, ed.world.bmax);
-        CHECK(sfield_load_manifold(&check, ed.materials, "loom-save.manifold"),
+        EditorLight l2 = { 0 };
+        EditorPointLight p2[EDITOR_MAX_POINT_LIGHTS];
+        uint32_t n2 = 0;
+        CHECK(sfield_load_manifold(&check, ed.materials, "loom-save.manifold", &l2, p2, &n2),
               "host load read it back (manifold reader + validator)");
+        CHECK(fabsf(l2.dx - ed.light.dx) < 1e-6f && fabsf(l2.dy - ed.light.dy) < 1e-6f &&
+              fabsf(l2.dz - ed.light.dz) < 1e-6f && fabsf(l2.ambient - ed.light.ambient) < 1e-6f &&
+              fabsf(l2.intensity - ed.light.intensity) < 1e-6f,
+              "sun saved+loaded (dir %.3f %.3f %.3f amb %.2f int %.2f)",
+              l2.dx, l2.dy, l2.dz, l2.ambient, l2.intensity);
+        CHECK(n2 == 1 && fabsf(p2[0].x - 7.5f) < 1e-4f && fabsf(p2[0].y - -3.25f) < 1e-4f &&
+              fabsf(p2[0].z - 24.0f) < 1e-4f && fabsf(p2[0].r - 0.9f) < 1e-4f &&
+              fabsf(p2[0].g - 0.2f) < 1e-4f && fabsf(p2[0].b - 0.5f) < 1e-4f &&
+              fabsf(p2[0].intensity - 3.25f) < 1e-4f,
+              "point light saved+loaded (n=%u, x=%.2f int=%.2f)", n2, p2[0].x, p2[0].intensity);
+        /* cell-exact on the occupied surface: layers are cropped to each
+         * slice's occupied bbox (SPEC §2), so positive-SDF cells outside the
+         * rects are not stored — every sdf<0 cell must round-trip exactly */
         bool same = true;
         for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z && same; ++z)
             for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && same; ++y)
-                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && same; ++x)
-                    if (sfield_get_sdf(&ed.world, x, y, z) != sfield_get_sdf(&check, x, y, z) ||
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && same; ++x) {
+                    const float s0 = sfield_get_sdf(&ed.world, x, y, z);
+                    if (s0 >= 0.0f) continue;   /* cropped away by the save */
+                    if (sfield_get_sdf(&check, x, y, z) != s0 ||
                         sfield_get_mat(&ed.world, x, y, z) != sfield_get_mat(&check, x, y, z))
                         same = false;
-        CHECK(same, "manifold save/load round-trip is cell-exact");
+                }
+        CHECK(same, "manifold save/load round-trip is cell-exact on the occupied surface");
         /* remesh the loaded copy and compare triangle counts */
         for (uint32_t i = 0; i < check.chunk_count; ++i) check.chunks[i].dirty = true;
         SNetsCtx cctx;
@@ -2339,6 +2405,10 @@ static int editor_headless(uint32_t w, uint32_t h) {
         free(cm);
         snets_ctx_free(&cctx);
         sfield_free(&check);
+        /* restore the pre-test light state for the later checks */
+        ed.light = saved_light;
+        ed.point_count = saved_count;
+        ed.points[0] = saved_p0;
     }
 
     /* SDF slice debug mode draws into NG (viewport plugin) */

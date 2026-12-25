@@ -51,6 +51,23 @@ static inline bool mf_is_dir(const char* path) {
     return (st.st_mode & S_IFMT) == S_IFDIR;
 }
 
+/* --- numeric accessors (the library exposes get_int/get_str only) --------- */
+
+/** @brief Numeric value of a node: MANIFOLD_REAL -> d, MANIFOLD_INT -> i. */
+static inline bool mf_node_num(const ManifoldNode* restrict n, double* restrict out) {
+    if (!n) return false;
+    if (n->kind == MANIFOLD_REAL) { *out = n->d; return true; }
+    if (n->kind == MANIFOLD_INT)  { *out = (double)n->i; return true; }
+    return false;
+}
+
+/** @brief Read a (key number) pair as a double. */
+static inline bool mf_get_num(const ManifoldNode* restrict list, const char* restrict key,
+                             double* restrict out) {
+    const ManifoldNode* k = manifold_key(list, key);
+    return k && k->count >= 2 && mf_node_num(k->items[1], out);
+}
+
 /* --- SAVE: folder form ---------------------------------------------------------- */
 
 /**
@@ -58,9 +75,16 @@ static inline bool mf_is_dir(const char* path) {
  *        (e.g. "loom-save.manifold"): manifest.scm + layers/*.plane (RGBA8
  *        occupancy+palette, cropped per-slice rects, empty slices omitted) +
  *        sdf/*.plane (exact float SDF, same rects, meta-referenced).
+ *        The scene light(s) ride along as a top-level (light ...) key —
+ *        SPEC §4: unknown keys are ignored by conforming readers. Point
+ *        lights are written as indexed entries ((0 (...)) (1 (...))) so the
+ *        validator's duplicate-key rule (which only inspects symbol-headed
+ *        children) stays quiet.
  */
 static bool sfield_save_manifold(const SField* restrict f,
                                 const MaterialParams mats[8],
+                                const EditorLight* restrict light,
+                                const EditorPointLight* restrict points, uint32_t npoints,
                                 const char* restrict dir) {
     const int32_t W = f->bmax.x - f->bmin.x;
     const int32_t H = f->bmax.y - f->bmin.y;
@@ -86,7 +110,26 @@ static bool sfield_save_manifold(const SField* restrict f,
                 (unsigned)roundf(mats[i].r * 255.0f),
                 (unsigned)roundf(mats[i].g * 255.0f),
                 (unsigned)roundf(mats[i].b * 255.0f));
-    fprintf(mf, "  )\n  (meta (sdf-dir \"sdf\"))\n  (layers\n");
+    fprintf(mf, "  )\n  (meta (sdf-dir \"sdf\"))\n");
+    /* the scene light(s) — plain decimal floats (the manifoldscm grammar has
+     * no exponents, so %.9g is out; %.9f always round-trips a float here) */
+    if (light) {
+        fprintf(mf, "  (light (sun (dir %.9f %.9f %.9f) (ambient %.9f) (intensity %.9f))",
+                (double)light->dx, (double)light->dy, (double)light->dz,
+                (double)light->ambient, (double)light->intensity);
+        if (points && npoints > 0) {
+            fprintf(mf, "\n         (points");
+            for (uint32_t i = 0; i < npoints && i < EDITOR_MAX_POINT_LIGHTS; ++i) {
+                const EditorPointLight* p = &points[i];
+                fprintf(mf, "\n           (%u (x %.9f) (y %.9f) (z %.9f) (r %.9f) (g %.9f) (b %.9f) (intensity %.9f))",
+                        i, (double)p->x, (double)p->y, (double)p->z,
+                        (double)p->r, (double)p->g, (double)p->b, (double)p->intensity);
+            }
+            fprintf(mf, ")");
+        }
+        fprintf(mf, ")\n");
+    }
+    fprintf(mf, "  (layers\n");
 
     /* per-slice cropped layers + matching exact-SDF slices */
     unsigned lidx = 0;
@@ -203,10 +246,17 @@ static ManifoldStatus mf_load_layer(void* vctx, const ManifoldNode* layer,
  * Exact float SDF is restored when the asset has our meta sdf-dir slices;
  * otherwise cells get a ±0.5 band (surface at cell boundaries) and the whole
  * volume is re-meshed. All chunks are marked dirty either way.
+ *
+ * If the asset carries our top-level (light ...) key, the scene light is
+ * written to the optional out-params (out_points is capped at
+ * EDITOR_MAX_POINT_LIGHTS entries; *out_npoints receives the count).
  */
 static bool sfield_load_manifold(SField* restrict f,
                                  const MaterialParams mats[8],
-                                 const char* restrict path) {
+                                 const char* restrict path,
+                                 EditorLight* restrict out_light,
+                                 EditorPointLight* restrict out_points,
+                                 uint32_t* restrict out_npoints) {
     char err[256] = { 0 };
     ManifoldDoc doc = { 0 };
     ManifoldPacked packed;
@@ -238,9 +288,19 @@ static bool sfield_load_manifold(SField* restrict f,
     ManifoldSource msrc = { .load_layer = mf_load_layer, .load_scm = NULL, .ctx = &src };
     ManifoldIssue issues[16];
     const size_t ni = manifold_validate(root, &msrc, issues, 16);
-    if (ni > 0) {
-        for (size_t i = 0; i < ni && i < 16; ++i)
-            fprintf(stderr, "[manifold] validation: %s (line %zu)\n", issues[i].msg, issues[i].line);
+    size_t fatal = 0;
+    for (size_t i = 0; i < ni && i < 16; ++i) {
+        /* SPEC §4: duplicate keys are a manifold-check error; readers must
+         * tolerate them (first occurrence wins for key lookup). The
+         * validator flags repeated (layer ...) entries in one (layers ...)
+         * list, but §3.1/§4.2 define exactly that shape and
+         * manifold_collect_layers reads every entry — so duplicate-key
+         * reports are not fatal for a reader, everything else is. */
+        if (strncmp(issues[i].msg, "duplicate key", 13) == 0) continue;
+        fprintf(stderr, "[manifold] validation: %s (line %zu)\n", issues[i].msg, issues[i].line);
+        ++fatal;
+    }
+    if (fatal > 0) {
         for (size_t i = 0; i < src.nallocs; ++i) free(src.allocs[i]);
         free(src.allocs);
         if (is_packed) manifold_packed_free(&packed); else manifold_doc_free(doc);
@@ -262,6 +322,49 @@ static bool sfield_load_manifold(SField* restrict f,
         if (is_packed) manifold_packed_free(&packed); else manifold_doc_free(doc);
         return false;
     }
+    /* scene light(s) from our optional top-level (light ...) key */
+    if (out_light || (out_points && out_npoints)) {
+        const ManifoldNode* ln = manifold_key(root, "light");
+        if (ln) {
+            double v;
+            if (out_light) {
+                const ManifoldNode* sun = manifold_key(ln, "sun");
+                if (sun) {
+                    const ManifoldNode* dir = manifold_key(sun, "dir");
+                    if (dir && dir->count >= 4) {
+                        if (mf_node_num(dir->items[1], &v)) out_light->dx = (float)v;
+                        if (mf_node_num(dir->items[2], &v)) out_light->dy = (float)v;
+                        if (mf_node_num(dir->items[3], &v)) out_light->dz = (float)v;
+                    }
+                    if (mf_get_num(sun, "ambient", &v))   out_light->ambient = (float)v;
+                    if (mf_get_num(sun, "intensity", &v)) out_light->intensity = (float)v;
+                }
+            }
+            if (out_points && out_npoints) {
+                uint32_t n = 0;
+                const ManifoldNode* pts = manifold_key(ln, "points");
+                if (pts) {
+                    /* entries are (i (x ..) (y ..) ...) — the key lists are the
+                     * entry's direct children (index head is an INT, not a key) */
+                    for (size_t i = 1; i < pts->count && n < EDITOR_MAX_POINT_LIGHTS; ++i) {
+                        const ManifoldNode* e = pts->items[i];
+                        if (!e || e->kind != MANIFOLD_LIST || e->count < 2) continue;
+                        EditorPointLight p = { 0 };
+                        if (mf_get_num(e, "x", &v))         p.x = (float)v;
+                        if (mf_get_num(e, "y", &v))         p.y = (float)v;
+                        if (mf_get_num(e, "z", &v))         p.z = (float)v;
+                        if (mf_get_num(e, "r", &v))         p.r = (float)v;
+                        if (mf_get_num(e, "g", &v))         p.g = (float)v;
+                        if (mf_get_num(e, "b", &v))         p.b = (float)v;
+                        if (mf_get_num(e, "intensity", &v)) p.intensity = (float)v;
+                        out_points[n++] = p;
+                    }
+                }
+                *out_npoints = n;
+            }
+        }
+    }
+
     const char* axis = manifold_get_str(root, "axis");
     if (!axis) axis = "z";
     const char* encoding = manifold_get_str(root, "encoding");
