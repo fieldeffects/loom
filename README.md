@@ -216,7 +216,11 @@ confirms, **RMB/Esc** cancels. Controls: **LMB** brush
 (mode per toolbar; drags are z-locked at press),
 **RMB** never draws — it only selects (click a light marker or the sun gizmo),
 **ALT+LMB** rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc**
-quit. Toolbar: ADD/SUB brush radio, BRUSH radius, VIEW
+quit. The **wheel** over a slider adjusts it by its fine step (the readout
+and grip follow); over the viewport it scrolls the SDF slice in SDF mode.
+Every slider (toolbar, terragen, lights) is narrow and followed by a
+value readout field. Toolbar: ADD/SUB brush radio, BRUSH radius, NORM slider
+(surface-nets normal gradient step h, in cells), VIEW
 debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
 stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).
 

@@ -142,6 +142,7 @@ typedef struct {
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
     Entity*     brush_slider;
+    Entity*     norm_slider;                ///< surface-nets gradient step h slider
     Entity*     view_btn, *save_btn, *load_btn;
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
     bool        view_btn_was, save_btn_was, load_btn_was;
@@ -188,6 +189,8 @@ typedef struct {
     float       brush_radius;
     uint8_t     brush_material;
     SFieldOp    brush_op;
+    float       snets_iso;      ///< iso level slider value (solid = sdf < iso)
+    float       snets_h;        ///< normal gradient step slider value
 
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
@@ -419,6 +422,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->add_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-add-uid"));
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
+    ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
     ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
@@ -455,12 +459,35 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->light_sel = -1;
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
-        !ed->add_box || !ed->sub_box || !ed->brush_slider ||
+        !ed->add_box || !ed->sub_box || !ed->brush_slider || !ed->norm_slider ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
         !ed->tg_gen || !ed->tg_clear)
         fprintf(stderr, "[editor] init.scm did not publish the expected handles\n");
+
+    /* Fold each slider's fine fraction into the coarse value at startup:
+     * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
+     * but field_draw_slider positions the grip from the coarse value ONLY —
+     * a fractional default with a non-zero minimum (NORM: dv 0.5, min 0.1)
+     * draws the grip beyond the left border until the first drag. Drags
+     * write the total into coarse (fine is never touched after creation),
+     * so folding once here is sufficient. Clamp into the slider's range. */
+    for (uint32_t n = 0; n < f->nodes; ++n) {
+        Node* node = &f->node[n];
+        for (uint32_t i = 0; i < node->entities; ++i) {
+            Entity* e = &node->at[i];
+            if (e->type != ST_SLIDER) continue;
+            auto sl = (Slider*)e->extension;
+            float v = e->value[CP_COARSE] + e->value[CP_FINE];
+            if (sl) {
+                if (v < sl->range[0]) v = sl->range[0];
+                if (v > sl->range[1]) v = sl->range[1];
+            }
+            e->value[CP_COARSE] = v;
+            e->value[CP_FINE] = 0.0f;
+        }
+    }
 
     /* Normalise the viewport entity's bounds r/b (inclusive) — see viewport.h. */
     if (ed->viewport) field_viewport_set_size(ed->viewport, w, h);
@@ -482,6 +509,9 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
         fprintf(stderr, "[editor] extraction scratch alloc failed\n");
         exit(1);
     }
+    /* surface-nets tunable defaults (match the toolbar sliders' dv) */
+    ed->snets_iso = 0.0f;
+    ed->snets_h   = 0.5f;
     if (seed_demo) sfield_scene_demo(&ed->world, 20260101u);
     ed->field->repaint = true;   /* draw the freshly built scene without input */
 }
@@ -534,6 +564,9 @@ static void editor_meshes_sync(Editor* restrict ed) {
  */
 static void editor_remesh_dirty(Editor* restrict ed) {
     editor_meshes_sync(ed);
+    /* push the toolbar tunables into the extraction scratch */
+    ed->snctx.iso = ed->snets_iso;
+    ed->snctx.h   = ed->snets_h;
     uint32_t dirty = 0;
     double t0 = editor_now_dbg();
     for (uint32_t i = 0; i < ed->world.chunk_count; ++i) {
@@ -627,6 +660,8 @@ static void editor_set_view_mode(Editor* restrict ed, int32_t mode) {
     if (ed->mode_box) field_set_text_data(ed->mode_box, EDITOR_VIEW_NAMES[ext->mode]);
 }
 
+static void editor_sync_readouts(const Node* restrict node);   /* defined with the slider helpers below */
+
 /** @brief Poll the toolbar controls: radio modes, sliders, buttons. */
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
@@ -635,6 +670,10 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
         ed->brush_radius = v < EDITOR_BRUSH_RADIUS_MIN ? EDITOR_BRUSH_RADIUS_MIN : v;
+    }
+    if (ed->norm_slider) {
+        const float v = ed->norm_slider->value[CP_COARSE] + ed->norm_slider->value[CP_FINE];
+        ed->snets_h = v < 0.1f ? 0.1f : (v > 2.0f ? 2.0f : v);       /* cells */
     }
     auto ext = (Viewport*)ed->viewport->extension;
     if (ed->view_btn) {
@@ -689,6 +728,7 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         }
         ed->load_btn_was = down;
     }
+    editor_sync_readouts(ed->stats_box ? ed->stats_box->parent : nullptr);
 }
 
 /**
@@ -724,6 +764,7 @@ static void editor_poll_terragen(Editor* restrict ed) {
             editor_clear_world(ed);
         ed->tg_clear_was = down;
     }
+    editor_sync_readouts(ed->tg_gen ? ed->tg_gen->parent : nullptr);
 }
 
 /* --- lights panel polling ---------------------------------------------------------- */
@@ -736,6 +777,69 @@ static void editor_poll_terragen(Editor* restrict ed) {
 /** @brief Write a control slider (coarse only, fine cleared). */
 static inline void editor_set_slider(Entity* restrict e, float v) {
     if (e) { e->value[CP_COARSE] = v; e->value[CP_FINE] = 0.0f; }
+}
+
+/** @brief Find a slider's value readout: the TRANSPARENT text line in the
+ *         same node on the slider's row, immediately right of it (the
+ *         ui-label-slider layout in common.scm). */
+[[nodiscard]] static Entity* editor_find_readout(Entity* restrict slider) {
+    if (!slider || slider->type != ST_SLIDER || !slider->parent) return nullptr;
+    Entity* best = nullptr;
+    const Node* node = slider->parent;
+    for (uint32_t i = 0; i < node->entities; ++i) {
+        Entity* e = &node->at[i];
+        if (e == slider || e->type != ST_TEXTBOX) continue;
+        if (e->bounds.t != slider->bounds.t || e->bounds.l <= slider->bounds.l) continue;
+        if (!best || e->bounds.l < best->bounds.l) best = e;
+    }
+    return best;
+}
+
+/** @brief Push a slider's current value into its readout textbox (only when
+ *         the text changed, so an unchanged panel costs no repaint).
+ *         Sliders with a zero fine step (SEED, ROCKS, PT SEL) print as
+ *         integers, the rest with two decimals. */
+static void editor_slider_readout(Entity* restrict slider) {
+    Entity* ro = editor_find_readout(slider);
+    if (!ro) return;
+    const float v = editor_slider_val(slider);
+    const auto sl = (const Slider*)slider->extension;
+    char buf[24];
+    if (sl && sl->step[CP_FINE] == 0.0f) snprintf(buf, sizeof buf, "%.0f", (double)v);
+    else snprintf(buf, sizeof buf, "%.2f", (double)v);
+    auto tb = (Textbox*)ro->extension;
+    if (tb && strcmp(tb->text, buf) != 0) field_set_text_data(ro, buf);
+}
+
+/** @brief Refresh every slider's value readout in a panel node. Also folds
+ *         the fine fraction into coarse each poll: wheel scrolls accumulate
+ *         in CP_FINE (field_scroll_slider), but the grip is drawn from the
+ *         coarse value only — folding keeps the grip tracking the wheel. */
+static void editor_sync_readouts(const Node* restrict node) {
+    if (!node) return;
+    for (uint32_t i = 0; i < node->entities; ++i) {
+        Entity* e = &node->at[i];
+        if (e->type != ST_SLIDER) continue;
+        if (e->value[CP_FINE] != 0.0f) {
+            e->value[CP_COARSE] += e->value[CP_FINE];
+            e->value[CP_FINE] = 0.0f;
+        }
+        editor_slider_readout(e);
+    }
+}
+
+/** @brief Find a button's caption textbox: the textbox on the button's row
+ *         whose bounds lie INSIDE the button (the centred caption layout of
+ *         ui-button in common.scm). */
+[[nodiscard]] static Entity* editor_find_caption(Entity* restrict btn) {
+    if (!btn || !btn->parent) return nullptr;
+    for (uint32_t i = 0; i < btn->parent->entities; ++i) {
+        Entity* e = &btn->parent->at[i];
+        if (e == btn || e->type != ST_TEXTBOX) continue;
+        if (e->bounds.t != btn->bounds.t) continue;
+        if (e->bounds.l >= btn->bounds.l && e->bounds.r <= btn->bounds.r) return e;
+    }
+    return nullptr;
 }
 
 /** @brief Push the selected point light's values into the panel sliders. */
@@ -847,6 +951,7 @@ static void editor_poll_lights(Editor* restrict ed) {
         ed->light_sel = ed->point_count > 0 ? (int)sel : -1;
         ed->lt_sel_last = selv;
     }
+    editor_sync_readouts(ed->lt_sunx ? ed->lt_sunx->parent : nullptr);
 }
 
 /* --- scene light selection + Blender-like G/S/R transform ------------------------- */
@@ -1486,7 +1591,11 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             if (!ed->field) break;
             ed->input_dirty = true;
             int fx, fy;
-            editor_window_to_field(ed, ed->window, e->wheel.x, e->wheel.y, &fx, &fy);
+            /* the wheel event carries the cursor position in mouse_x/mouse_y;
+             * x/y are the scroll DELTAS — passing them as the hit position sent
+             * every scroll to the top-left corner, so sliders never scrolled
+             * (and the stray hover change repainted the background grey) */
+            editor_window_to_field(ed, ed->window, e->wheel.mouse_x, e->wheel.mouse_y, &fx, &fy);
             field_scroll(ed->field, fx, fy, (int)e->wheel.x, (int)e->wheel.y);
             break;
         }
@@ -2041,6 +2150,17 @@ static int editor_write_ppm(const Frame* restrict f, const char* path) {
 /** @brief The software overlay the viewport hook calls in headless/OpenGL.
  *         (defined near the top of this file: editor_sw_overlay) */
 
+/** @brief FNV-1a hash of a chunk mesh's vertex soup (test helper). */
+static uint64_t editor_mesh_hash(const SNMesh* restrict m) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* p = (const uint8_t*)m->v;
+    for (uint32_t i = 0; i < m->vert_count * (uint32_t)sizeof(SNVertex); ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
 /**
  * @brief Headless mode: no window/GPU. Builds the UI through the s7 layout,
  *        seeds the demo scene, extracts it, runs the host-integration checks
@@ -2136,7 +2256,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
               ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
         /* the toolbar's SAVE/LOAD button row fills its content row the same
-         * way (vertical toolbar, toolbar.scm row 9) */
+         * way (vertical toolbar, toolbar.scm row 10) */
         CHECK(ed.save_btn && ed.load_btn && tb &&
               ed.save_btn->bounds.l == tb->at[0].bounds.l + (int32_t)pad &&
               ed.load_btn->bounds.l - ed.save_btn->bounds.r == (int32_t)gap &&
@@ -2147,6 +2267,27 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.save_btn && ed.load_btn ? (int)(ed.load_btn->bounds.l - ed.save_btn->bounds.r) : -1, gap,
               ed.load_btn && tb ? (int)(tb->at[0].bounds.r - ed.load_btn->bounds.r) : -1, pad,
               ed.save_btn ? (int)(ed.save_btn->bounds.b - ed.save_btn->bounds.t) : -1, btnh);
+        /* button captions are CENTRED: the caption box is sized to the text
+         * (8px per glyph) and sits at the button's horizontal centre */
+        {
+            Entity* cap = editor_find_caption(ed.save_btn);
+            CHECK(cap && cap->width == 4 * texth &&
+                  (int)(cap->bounds.l - ed.save_btn->bounds.l) ==
+                      (int)((ed.save_btn->width - cap->width) / 2),
+                  "SAVE caption centred over the button (cap w=%u want %u, l-off=%d want %d)",
+                  cap ? cap->width : 0, 4 * texth,
+                  cap ? (int)(cap->bounds.l - ed.save_btn->bounds.l) : -1,
+                  cap ? (int)((ed.save_btn->width - cap->width) / 2) : -1);
+        }
+        /* slider grips start INSIDE their range: the fine fraction of the
+         * default value is folded into coarse at startup (NORM dv=0.5 with
+         * min=0.1 would otherwise draw the grip beyond the left border) */
+        CHECK(ed.norm_slider && ed.norm_slider->value[CP_FINE] == 0.0f &&
+              fabsf(editor_slider_val(ed.norm_slider) - 0.5f) < 1e-6f,
+              "NORM slider initial value folded into coarse (v=%.2f fine=%.2f)",
+              editor_slider_val(ed.norm_slider), ed.norm_slider->value[CP_FINE]);
+        CHECK(ed.brush_slider && fabsf(editor_slider_val(ed.brush_slider) - 2.5f) < 1e-6f,
+              "BRUSH slider initial value folded (%.2f)", editor_slider_val(ed.brush_slider));
         /* the toolbar's BRUSH slider sits in the control column on the grid */
         CHECK(ed.brush_slider && tb &&
               ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
@@ -2158,6 +2299,17 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.l - tb->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.brush_slider ? (int)(ed.brush_slider->bounds.b - ed.brush_slider->bounds.t) : -1, rowh);
+        /* the NORM slider sits on ui-row 9 in the same control column */
+        CHECK(ed.norm_slider && tb &&
+              ed.norm_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 9 * pitch) &&
+              ed.norm_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
+              ed.norm_slider->bounds.b - ed.norm_slider->bounds.t == (int32_t)rowh,
+              "toolbar NORM slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
+              ed.norm_slider && tb ? (int)(ed.norm_slider->bounds.t - tb->at[0].bounds.t) : -1,
+              pad + 9 * pitch,
+              ed.norm_slider ? (int)(ed.norm_slider->bounds.l - tb->at[0].bounds.l) : -1,
+              pad + labelw + gap,
+              ed.norm_slider ? (int)(ed.norm_slider->bounds.b - ed.norm_slider->bounds.t) : -1, rowh);
     }
 
     /* tuning table actually drove the host values */
@@ -2329,6 +2481,55 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.brush_radius);
     }
 
+    /* the NORM slider drives the surface-nets gradient step h (SNetsCtx):
+     * h changes the vertex normals (positions stay) -> mesh hash differs */
+    {
+        editor_set_slider(ed.norm_slider, 0.5f);
+        editor_poll_toolbar(&ed);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        const uint64_t base_hash = editor_mesh_hash(&ed.meshes[0]);
+        CHECK(fabsf(ed.snctx.h - 0.5f) < 1e-6f,
+              "snets scratch carries the slider default (h=%.2f)", ed.snctx.h);
+        editor_set_slider(ed.norm_slider, 2.0f);
+        editor_poll_toolbar(&ed);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(fabsf(ed.snctx.h - 2.0f) < 1e-6f && editor_mesh_hash(&ed.meshes[0]) != base_hash,
+              "NORM slider changes the gradient step h and the vertex normals");
+        editor_set_slider(ed.norm_slider, 0.5f);
+        editor_poll_toolbar(&ed);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(editor_mesh_hash(&ed.meshes[0]) == base_hash,
+              "h back to 0.5 restores the exact mesh");
+    }
+
+    /* every slider has a value readout immediately right of it, showing the
+     * current value (floats as %.2f, integral values as %.0f) */
+    {
+        editor_set_slider(ed.brush_slider, 3.0f);
+        editor_set_slider(ed.tg_seed, 424242.0f);
+        editor_poll_toolbar(&ed);
+        editor_poll_terragen(&ed);
+        const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+        Entity* ro = editor_find_readout(ed.brush_slider);
+        CHECK(ro && strcmp(((Textbox*)ro->extension)->text, "3.00") == 0,
+              "BRUSH slider readout shows the value (%s)",
+              ro ? ((Textbox*)ro->extension)->text : "(none)");
+        CHECK(ro && (uint32_t)(ro->bounds.l - ed.brush_slider->bounds.l) ==
+                    ed.brush_slider->width + gap,
+              "readout sits immediately right of the slider (off=%d want %u)",
+              ro ? (int)(ro->bounds.l - ed.brush_slider->bounds.l) : -1,
+              ed.brush_slider->width + gap);
+        ro = editor_find_readout(ed.tg_seed);
+        CHECK(ro && strcmp(((Textbox*)ro->extension)->text, "424242") == 0,
+              "SEED slider readout shows the integral value (%s)",
+              ro ? ((Textbox*)ro->extension)->text : "(none)");
+        editor_set_slider(ed.tg_seed, 20260101.0f);
+        editor_poll_terragen(&ed);
+    }
+
     /* VIEW button: one cycle per click (press fires, release must NOT —
      * the core's momentary toggles on press AND back on release) */
     {
@@ -2479,6 +2680,24 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ext->slice_z == 22.0f, "wheel does nothing outside SDF mode (%.1f)", ext->slice_z);
         ext->slice_z = 8.0f;
         ed.field->repaint = true;
+    }
+
+    /* wheel over a slider adjusts it: the hit test uses the cursor position,
+     * and the fine-step delta lands in CP_FINE, folded into coarse by the
+     * next poll so the grip tracks the wheel */
+    {
+        const int32_t sx = (ed.brush_slider->bounds.l + ed.brush_slider->bounds.r) / 2;
+        const int32_t sy = (ed.brush_slider->bounds.t + ed.brush_slider->bounds.b) / 2;
+        editor_set_slider(ed.brush_slider, 3.0f);
+        editor_poll_toolbar(&ed);
+        field_scroll(ed.field, sx, sy, 0, 2);   /* wheel up over the BRUSH slider */
+        editor_poll_toolbar(&ed);
+        CHECK(fabsf(editor_slider_val(ed.brush_slider) - 3.10f) < 1e-4f &&
+              ed.brush_slider->value[CP_FINE] == 0.0f,
+              "wheel over the BRUSH slider adjusts it (%.2f, fine folded into coarse)",
+              editor_slider_val(ed.brush_slider));
+        editor_set_slider(ed.brush_slider, 2.5f);
+        editor_poll_toolbar(&ed);
     }
 
     /* the visual capture: full scene through the software path -> PPM */

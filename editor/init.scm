@@ -39,6 +39,7 @@
 (define editor-brush-uid     tb-brush-uid)
 (define editor-view-uid      tb-view-uid)
 (define editor-mode-uid      tb-mode-uid)
+(define editor-norm-uid      tb-norm-uid)
 (define editor-save-uid      tb-save-uid)
 (define editor-load-uid      tb-load-uid)
 (define editor-stats-uid     tb-stats-uid)

@@ -52,14 +52,14 @@
 (define lt-pb-label-uid   #x42b)
 (define lt-pint-label-uid #x42c)
 
-;; Panel size from the rules: width = label column + gap + slider + side
-;; padding, height = 15 rows (title + 5 sun + 8 point sliders + buttons) +
-;; bottom padding.
-(define lights-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-pad))
+;; Panel size from the rules: width = label column + gap + slider + gap +
+;; value readout + side padding, height = 15 rows (title + 5 sun + 8 point
+;; sliders + buttons) + bottom padding.
+(define lights-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
 (define lights-height (+ (ui-row 17) ui-btn-h ui-pad))
 (define lights-anchors ANCHOR_NONE)
 
-(define lt-title-w (+ ui-label-w ui-gap ui-slider-w))
+(define lt-title-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
 ;; The two buttons exactly fill the content row: (width - 2*pad - gap) / 2.
 (define lt-btn-w (/ (- lights-width (* 2 ui-pad) ui-gap) 2))
 (define lt-add-x ui-pad)

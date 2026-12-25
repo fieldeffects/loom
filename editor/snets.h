@@ -48,6 +48,11 @@
  * solid), never from triangle faces — smooth on smooth fields, exact at
  * sharp field discontinuities.
  *
+ * TUNABLES: the iso level (solid = sdf < ctx->iso, default 0) and the
+ * gradient step ctx->h (default 0.5) live in SNetsCtx so the host can drive
+ * them (editor toolbar ISO / NORM sliders); snets_ctx_init sets the classic
+ * defaults, so existing callers are unaffected.
+ *
  * Header-only, single-translation-unit style like the rest of editor/.
  */
 #pragma once
@@ -82,11 +87,16 @@ typedef struct {
     float*    sdf;           ///< (n+4)^3 halo samples
     uint8_t*  mat;           ///< (n+4)^3 halo materials
     int32_t*  vmap;          ///< (n+3)^3 dual-cell -> vertex index (-1 = none)
+    /* tunables (host-driven, e.g. toolbar sliders; defaults = classic snets) */
+    float     iso;           ///< iso level: solid = sdf < iso (default 0.0)
+    float     h;             ///< normal gradient central-difference step (default 0.5)
 } SNetsCtx;
 
 static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
     memset(c, 0, sizeof(*c));
     c->n = n;
+    c->iso = 0.0f;
+    c->h = 0.5f;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
     c->mat  = malloc((size_t)g * g * g);
@@ -151,6 +161,7 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
     const uint32_t prev_count = mesh->vert_count;
     { LOOM_ZONE("snets:extract");
     const uint32_t n = f->chunk;
+    const float iso = ctx->iso;   /* solid = sdf < iso (tunable, default 0) */
     const SFCoord c0 = f->ccoord[ci];
     SFieldChunk* ch = &f->chunks[ci];
     const uint32_t g = n + 4;
@@ -181,7 +192,7 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                         row[lx] = sfield_get_sdf(f, wx, wy, wz);
                         mrow[lx] = sfield_get_mat(f, wx, wy, wz);
                     }
-                    if (row[lx] < 0.0f) has_neg = true; else has_pos = true;
+                    if (row[lx] < iso) has_neg = true; else has_pos = true;
                 }
             }
         LOOM_ZONE_END();
@@ -210,10 +221,10 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     const float s101 = ctx->sdf[sn_grid_index(n, dx + 1, dy,     dz + 1)];
                     const float s011 = ctx->sdf[sn_grid_index(n, dx,     dy + 1, dz + 1)];
                     const float s111 = ctx->sdf[sn_grid_index(n, dx + 1, dy + 1, dz + 1)];
-                    const bool neg = s000 < 0.0f || s100 < 0.0f || s010 < 0.0f || s110 < 0.0f ||
-                                    s001 < 0.0f || s101 < 0.0f || s011 < 0.0f || s111 < 0.0f;
-                    const bool pos = s000 >= 0.0f || s100 >= 0.0f || s010 >= 0.0f || s110 >= 0.0f ||
-                                     s001 >= 0.0f || s101 >= 0.0f || s011 >= 0.0f || s111 >= 0.0f;
+                    const bool neg = s000 < iso || s100 < iso || s010 < iso || s110 < iso ||
+                                    s001 < iso || s101 < iso || s011 < iso || s111 < iso;
+                    const bool pos = s000 >= iso || s100 >= iso || s010 >= iso || s110 >= iso ||
+                                     s001 >= iso || s101 >= iso || s011 >= iso || s111 >= iso;
                     if (!(neg && pos)) continue;
 
                     /* average of the edge crossings inside this block.
@@ -232,8 +243,8 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     for (int e = 0; e < 12; ++e) {
                         const float sa = s8[SN_EDGES[e][0]];
                         const float sb = s8[SN_EDGES[e][1]];
-                        if ((sa < 0.0f) == (sb < 0.0f)) continue;
-                        const float t = sa / (sa - sb);
+                        if ((sa < iso) == (sb < iso)) continue;
+                        const float t = (sa - iso) / (sa - sb);   /* iso cancels in the denominator */
                         const int32_t oa = SN_EDGES[e][0];
                         const int32_t ob = SN_EDGES[e][1];
                         const float cx = (float)(oa & 1), cy = (float)((oa >> 1) & 1), cz = (float)((oa >> 2) & 1);
@@ -255,7 +266,7 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     const float lgx = vx - (float)(c0.x - 2) - 0.5f;
                     const float lgy = vy - (float)(c0.y - 2) - 0.5f;
                     const float lgz = vz - (float)(c0.z - 2) - 0.5f;
-                    const float h = 0.5f;
+                    const float h = ctx->h;   /* tunable gradient step (default 0.5) */
                     float gx = sn_grid_sample(ctx, lgx + h, lgy, lgz) - sn_grid_sample(ctx, lgx - h, lgy, lgz);
                     float gy = sn_grid_sample(ctx, lgx, lgy + h, lgz) - sn_grid_sample(ctx, lgx, lgy - h, lgz);
                     float gz = sn_grid_sample(ctx, lgx, lgy, lgz + h) - sn_grid_sample(ctx, lgx, lgy, lgz - h);
@@ -309,7 +320,7 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                         const uint32_t ib = sn_grid_index(n, lx + ex, ly + ey, lz + ez);
                         const float s0 = ctx->sdf[ia];
                         const float s1 = ctx->sdf[ib];
-                        if ((s0 < 0.0f) == (s1 < 0.0f)) continue;
+                        if ((s0 < iso) == (s1 < iso)) continue;
 
                         const int32_t qx[4] = { lx - p1x - p2x, lx - p2x, lx,             lx - p1x };
                         const int32_t qy[4] = { ly - p1y - p2y, ly - p2y, ly,             ly - p1y };
@@ -323,10 +334,10 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                         if (!all) continue;   /* degenerate guard (cannot happen) */
 
                         /* material: the SOLID cell of the bracketing pair */
-                        const uint32_t m = (s0 < 0.0f) ? ctx->mat[ia] : ctx->mat[ib];
+                        const uint32_t m = (s0 < iso) ? ctx->mat[ia] : ctx->mat[ib];
 
                         /* winding by the sign of the first sample */
-                        const int32_t* o = s0 < 0.0f
+                        const int32_t* o = s0 < iso
                             ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
                             : (const int32_t*)&(const int32_t[4]){ 0, 3, 2, 1 };
 

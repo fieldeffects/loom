@@ -115,7 +115,8 @@
 (define ui-check   ui-row-h)                        ; checkbox edge (square)
 (define ui-row-pitch (+ ui-row-h ui-gap))           ; 12 — top-to-top pitch of content rows
 (define ui-label-w  (ui-u 32))                      ; 64 — label column width
-(define ui-slider-w (ui-u 80))                      ; 160 — default slider width
+(define ui-slider-w (ui-u 56))                      ; 112 — slider width (narrower; a value readout follows)
+(define ui-val-w   (ui-u 32))                      ; 64 — value readout width (8 glyphs, e.g. 20260101)
 
 ;; Top of content row n.
 (define (ui-row n) (+ ui-pad (* n ui-row-pitch)))
@@ -152,25 +153,42 @@
           DefaultValue: dv RangeMin: mn RangeMax: mx StepCoarse: sc StepFine: sf
           CoreType: F_CT_CONTROL Flags: 0))
 
-;; Label column + slider: label at (ui-pad, text line of row), slider in
-;; the control column (ui-ctrl-x).
+;; Label column + slider + VALUE READOUT: label at (ui-pad, text line of
+;; row), slider in the control column (ui-ctrl-x), and a transparent text
+;; line right after the slider showing the current value. The host updates
+;; the readout through field_set_text_data; its uid is slider-uid + #x1000
+;; (the uid's parameter-type byte bumped — all control uids live below
+;; #x1000 per module, so the readout uids are collision-free by construction).
 (define (ui-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
   (list
     (sector ID: label-uid NodeID: node
             Left: ui-pad Top: row Width: ui-label-w Height: ui-row-h
             Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)
-    (ui-slider-at node slider-uid ui-ctrl-x row slider-w dv mn mx sc sf)))
+    (ui-slider-at node slider-uid ui-ctrl-x row slider-w dv mn mx sc sf)
+    (sector ID: (+ slider-uid #x1000) NodeID: node
+            Left: (ui-next-x ui-ctrl-x slider-w) Top: row
+            Width: ui-val-w Height: ui-row-h
+            Type: ST_TEXTBOX Label: "" CoreType: F_CT_STATIC Flags: TRANSPARENT)))
+
+;; Text pixel width: one 8px glyph advance per character.
+(define (text-w s) (* (string-length s) ui-text-h))
 
 ;; A momentary button at (x, row) with width w, plus its caption as a
-;; TRANSPARENT textbox laid over it (the core draws only the box, never
+;; TRANSPARENT textbox CENTRED over it: the core draws text left-aligned at
+;; the textbox's left edge, so the caption box is sized to the text itself
+;; and placed at the horizontal centre of the button (clamped to the button
+;; minus one gap on each side). The core draws only the button box, never
 ;; the Label — the caption lands on TL and shows on top; TRANSPARENT keeps
-;; hit-testing on the button).
+;; hit-testing on the button.
 (define (ui-button node btn-uid cap-uid text x row w)
-  (list
-    (sector ID: btn-uid NodeID: node
-            Left: x Top: row Width: w Height: ui-btn-h
-            Type: ST_MOMENTARY Label: text CoreType: F_CT_CONTROL Flags: 0)
-    (sector ID: cap-uid NodeID: node
-            Left: (+ x ui-gap) Top: row
-            Width: (- w (* 2 ui-gap)) Height: ui-row-h
-            Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
+  (let* ((tw (text-w text))
+         (cw (if (< tw (- w (* 2 ui-gap))) tw (- w (* 2 ui-gap))))
+         (cx (+ x (/ (- w cw) 2))))
+    (list
+      (sector ID: btn-uid NodeID: node
+              Left: x Top: row Width: w Height: ui-btn-h
+              Type: ST_MOMENTARY Label: text CoreType: F_CT_CONTROL Flags: 0)
+      (sector ID: cap-uid NodeID: node
+              Left: cx Top: row
+              Width: cw Height: ui-row-h
+              Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT))))

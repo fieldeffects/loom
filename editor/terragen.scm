@@ -35,13 +35,14 @@
 (define tg-clear-uid   #x30d)
 (define tg-clear-cap-uid #x30e)
 
-;; Panel size from the rules: width = label column + gap + slider + side
-;; padding, height = 6 rows (title + 4 sliders + buttons) + bottom padding.
-(define terragen-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-pad))
+;; Panel size from the rules: width = label column + gap + slider + gap +
+;; value readout + side padding, height = 6 rows (title + 4 sliders +
+;; buttons) + bottom padding.
+(define terragen-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-gap ui-val-w ui-pad))
 (define terragen-height (+ (ui-row 7) ui-btn-h ui-pad))
 (define terragen-anchors ANCHOR_NONE)
 
-(define tg-title-w (+ ui-label-w ui-gap ui-slider-w))
+(define tg-title-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
 ;; The two buttons exactly fill the content row: (width - 2*pad - gap) / 2.
 (define tg-btn-w (/ (- terragen-width (* 2 ui-pad) ui-gap) 2))
 

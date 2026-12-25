@@ -9,12 +9,12 @@
  | ui-row, ui-gap, ui-btn-h, ui-next-x, …). Unlike the slider panels, the
  | toolbar's widest row is a TEXT line: FPS / stats show up to TEXTBOX_SIZE-1
  | glyphs at ui-text-h (8px) each, so the panel width is
- |   max(text line, label+gap+slider) + side padding
+ |   max(text line, label+gap+slider+gap+value-readout) + side padding
  | with the text line named as a grid multiple — the only named length.
  | Button rows exactly fill the content width. No magic numbers.
  |
  | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..6 ADD/SUB radio,
- | 8 VIEW + mode label, 9 SAVE/LOAD buttons.
+ | 8 VIEW + mode label, 9 NORM slider, 10 SAVE/LOAD buttons.
  |
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB — radio group 1: the active brush (draw / carve)
@@ -23,6 +23,7 @@
  |            modes); the current mode shows in the text right of the
  |            button: tb-mode-uid (the host updates it via
  |            field_set_text_data)
+ |   NORM   — surface-nets normal gradient step h slider (cells)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
  |   FPS / STATS — per-frame readout lines (the host sets them via
  |            field_set_text_data)
@@ -30,6 +31,8 @@
  |#
 
 (define toolbar-id     #x200)
+(define tb-norm-uid      #x203)
+(define tb-norm-label-uid #x207)
 (define tb-fps-uid     #x204)
 (define tb-add-uid     #x205)
 (define tb-sub-uid     #x206)
@@ -49,12 +52,12 @@
 ;; Widest text line: TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px) = 248px,
 ;; named as a grid multiple (ui-u 124).
 (define tb-line-w    (ui-u 124))
-;; Content width = widest of the text lines and the label+slider column.
-(define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w)))
+;; Content width = widest of the text lines and the label+slider+readout column.
+(define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w)))
 ;; Panel size from the rules: content width + side padding; height = top of
-;; the last row (SAVE/LOAD on ui-row 9) + button height + bottom padding.
+;; the last row (SAVE/LOAD on ui-row 10) + button height + bottom padding.
 (define toolbar-width  (+ ui-pad tb-content-w ui-pad))
-(define toolbar-height (+ (ui-row 9) ui-btn-h ui-pad))
+(define toolbar-height (+ (ui-row 10) ui-btn-h ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
 ;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
@@ -91,6 +94,11 @@
       ;; Row 8 — VIEW button + the current mode label, filling the content row.
       (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 8) tb-btn-w)
       (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 8) tb-btn-w))
-      ;; Row 9 — SAVE / LOAD, filling the content row.
-      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 9) tb-btn-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 9) tb-btn-w))))
+      ;; Row 9 — NORM: the surface-nets normal gradient step h (cells; label
+      ;; column + control column, like BRUSH). The host copies it into the
+      ;; extraction scratch (SNetsCtx) on every remesh.
+      (ui-label-slider toolbar-id tb-norm-label-uid tb-norm-uid "NORM" (ui-row 9)
+                       ui-slider-w 0.5 0.1 2.0 0.05 0.01)
+      ;; Row 10 — SAVE / LOAD, filling the content row.
+      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 10) tb-btn-w)
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 10) tb-btn-w))))
