@@ -171,7 +171,8 @@ typedef struct {
     int         xform_mode;          ///< active XFORM_* (XFORM_NONE = idle)
     int         xform_axis;          ///< -1 = free, else 0/1/2 = constrain to X/Y/Z
     EditorPointLight xform_saved;   ///< pre-transform state (cancel restores)
-    int         xform_mx, xform_my; ///< mouse position when the xform began
+    EditorPointLight xform_ref;     ///< motion reference, re-based to the actual current state on each X/Y/Z press
+    int         xform_mx, xform_my; ///< mouse position at the last begin/axis press
     ltrb32u     marker_rects[EDITOR_MAX_POINT_LIGHTS + 2];  ///< FG marker stamps (slot MAX = sun gizmo, MAX+1 = axis triad)
     bool        marker_valid[EDITOR_MAX_POINT_LIGHTS + 2];
 
@@ -894,21 +895,35 @@ static void editor_xform_begin(Editor* restrict ed, int mode) {
     else   /* the sun: pack direction + intensity into the saved slot */
         ed->xform_saved = (EditorPointLight){ ed->light.dx, ed->light.dy, ed->light.dz,
                                               0.0f, 0.0f, 0.0f, ed->light.intensity };
+    ed->xform_ref = ed->xform_saved;
     ed->xform_mx = ed->mouse_fx;
     ed->xform_my = ed->mouse_fy;
     static const char* names[] = { "", "grab", "scale", "rotate" };
     if (ed->light_sel >= 0)
-        fprintf(stderr, "[editor] xform: %s light %d (X/Y/Z constrain, LMB/Enter confirm, RMB/Esc cancel)\n",
+        fprintf(stderr, "[editor] xform: %s light %d (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
                 names[mode & 3], ed->light_sel);
     else
-        fprintf(stderr, "[editor] xform: %s the sun (X/Y/Z constrain, LMB/Enter confirm, RMB/Esc cancel)\n",
+        fprintf(stderr, "[editor] xform: %s the sun (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
                 names[mode & 3]);
 }
 
-/** @brief Constrain the active transform to a world axis (X/Y/Z keys). */
+/** @brief Select a world axis for the active transform (X/Y/Z keys): the
+ *         G/R/S operation then runs as a dedicated per-axis operation.
+ *         The motion reference is re-based to the ACTUAL current state and
+ *         the mouse anchor to the current cursor, so switching axis mid-
+ *         transform continues from where the light is now — no jump back to
+ *         the pre-transform position. xform_saved is kept for cancel. */
 static void editor_xform_axis(Editor* restrict ed, int axis) {
     if (ed->xform_mode == XFORM_NONE) return;
     ed->xform_axis = axis;
+    if (ed->light_sel >= 0 && (uint32_t)ed->light_sel < ed->point_count)
+        ed->xform_ref = ed->points[ed->light_sel];
+    else if (ed->light_sel < 0)
+        ed->xform_ref = (EditorPointLight){ ed->light.dx, ed->light.dy, ed->light.dz,
+                                             0.0f, 0.0f, 0.0f, ed->light.intensity };
+    ed->xform_mx = ed->mouse_fx;
+    ed->xform_my = ed->mouse_fy;
+    fprintf(stderr, "[editor] xform: dedicated %c-axis operation\n", "XYZ"[axis]);
 }
 
 /** @brief Mouse motion during a transform: apply it to the selected light. */
@@ -918,10 +933,27 @@ static void editor_xform_motion(Editor* restrict ed, int fx, int fy) {
     const int dx = fx - ed->xform_mx, dy = fy - ed->xform_my;
     if (sel < 0) {
         /* the sun: G and R swing the direction, S scales the intensity */
-        const EditorPointLight* sv = &ed->xform_saved;
+        const EditorPointLight* sv = &ed->xform_ref;
         if (ed->xform_mode == XFORM_SCALE) {
-            float v = sv->intensity + (float)dx * 0.05f;
-            ed->light.intensity = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+            if (ed->xform_axis >= 0) {
+                /* S + X/Y/Z: dedicated scale along that axis — the direction
+                 * component on the axis follows the mouse dx, then renormalise */
+                float vx = sv->x, vy = sv->y, vz = sv->z;
+                const float f = 1.0f + (float)dx * 0.01f;
+                if (ed->xform_axis == 0) vx *= f;
+                else if (ed->xform_axis == 1) vy *= f;
+                else vz *= f;
+                const float l = sqrtf(vx * vx + vy * vy + vz * vz);
+                if (l > 1e-6f) {
+                    ed->light.dx = vx / l;
+                    ed->light.dy = vy / l;
+                    ed->light.dz = vz / l;
+                }
+            } else {
+                /* free S scales the intensity with the mouse dx */
+                float v = sv->intensity + (float)dx * 0.05f;
+                ed->light.intensity = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+            }
         } else {   /* GRAB and ROTATE both rotate the direction vector */
             float vx = sv->x, vy = sv->y, vz = sv->z;
             const float a = (ed->xform_axis >= 0 ? (float)(dx - dy) : (float)dx) * 0.01f;
@@ -958,7 +990,7 @@ static void editor_xform_motion(Editor* restrict ed, int fx, int fy) {
     }
     if ((uint32_t)sel >= ed->point_count) return;
     EditorPointLight* pl = &ed->points[sel];
-    const EditorPointLight* sv = &ed->xform_saved;
+    const EditorPointLight* sv = &ed->xform_ref;
     switch (ed->xform_mode) {
         case XFORM_GRAB: {
             /* free = slide on the horizontal plane at the light's z;
@@ -973,9 +1005,18 @@ static void editor_xform_motion(Editor* restrict ed, int fx, int fy) {
             break;
         }
         case XFORM_SCALE: {
-            /* S scales the light's intensity with the mouse dx */
-            float v = sv->intensity + (float)dx * 0.05f;
-            pl->intensity = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+            if (ed->xform_axis >= 0) {
+                /* S + X/Y/Z: dedicated scale along that axis — the position
+                 * component on the axis follows the mouse dx (factor 1+dx*0.01) */
+                const float f = 1.0f + (float)dx * 0.01f;
+                if (ed->xform_axis == 0) pl->x = sv->x * f;
+                else if (ed->xform_axis == 1) pl->y = sv->y * f;
+                else pl->z = sv->z * f;
+            } else {
+                /* free S scales the light's intensity with the mouse dx */
+                float v = sv->intensity + (float)dx * 0.05f;
+                pl->intensity = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+            }
             break;
         }
         case XFORM_ROTATE: {
@@ -2571,6 +2612,23 @@ static int editor_headless(uint32_t w, uint32_t h) {
             editor_xform_motion(&ed, (int)sx + 60, (int)sy - 50);
             CHECK(fabsf(ed.points[0].z - pz0) > 0.5f, "Z-constrained grab lifts z (%.1f -> %.1f)",
                   pz0, ed.points[0].z);
+            /* regression: switching axis mid-grab must re-base at the ACTUAL
+             * position — no jump back to the pre-grab spot */
+            {
+                const float gx = ed.points[0].x;
+                ed.mouse_fx = (int)sx + 60; ed.mouse_fy = (int)sy - 50;  /* the Y press happens here */
+                editor_xform_axis(&ed, 1);   /* Y */
+                editor_xform_motion(&ed, (int)sx + 60, (int)sy - 50);   /* zero delta */
+                CHECK(fabsf(ed.points[0].x - gx) < 1e-3f,
+                      "G then Y, zero delta: x stays at the moved value (%.2f), not the pre-grab %.2f",
+                      ed.points[0].x, px0);
+                const float gy2 = ed.points[0].y;
+                editor_xform_motion(&ed, (int)sx + 60, (int)sy - 90);
+                CHECK(fabsf(ed.points[0].x - gx) < 1e-3f && fabsf(ed.points[0].y - gy2) > 0.5f,
+                      "G then Y then move: x locked at %.2f, y follows the mouse (%.2f -> %.2f)",
+                      gx, gy2, ed.points[0].y);
+                ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;   /* restore the anchor for the next xform */
+            }
             editor_xform_cancel(&ed);     /* RMB/Esc: restore */
             CHECK(ed.xform_mode == XFORM_NONE && fabsf(ed.points[0].x - px0) < 1e-4f &&
                   fabsf(ed.points[0].z - pz0) < 1e-4f,
@@ -2592,6 +2650,49 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   (fabsf(ed.points[0].x - px0) > 0.1f || fabsf(ed.points[0].y - py0) > 0.1f),
                   "rotate orbited the light, radius preserved (%.2f -> %.2f)", r0, r1);
             editor_xform_confirm(&ed);
+            /* dedicated per-axis operations: R+X rotates about X (y,z only),
+             * S+Z scales the z component only, G+X moves x only */
+            {
+                const float ax0 = ed.points[0].x, ay0 = ed.points[0].y, az0 = ed.points[0].z;
+                const float ai0 = ed.points[0].intensity;
+                ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;
+                editor_xform_begin(&ed, XFORM_ROTATE);
+                editor_xform_motion(&ed, (int)sx + 30, (int)sy);   /* free orbit first */
+                const float rx = ed.points[0].x, ry = ed.points[0].y, rz = ed.points[0].z;
+                ed.mouse_fx = (int)sx + 30; ed.mouse_fy = (int)sy;
+                editor_xform_axis(&ed, 0);   /* X */
+                editor_xform_motion(&ed, (int)sx + 30, (int)sy);   /* zero delta: no jump */
+                CHECK(fabsf(ed.points[0].x - rx) < 1e-3f && fabsf(ed.points[0].y - ry) < 1e-3f &&
+                      fabsf(ed.points[0].z - rz) < 1e-3f,
+                      "R then X, zero delta: position unchanged (%.2f,%.2f,%.2f) — no jump",
+                      rx, ry, rz);
+                editor_xform_motion(&ed, (int)sx + 40, (int)sy);
+                CHECK(fabsf(ed.points[0].x - rx) < 1e-4f &&
+                      (fabsf(ed.points[0].y - ry) > 1e-3f || fabsf(ed.points[0].z - rz) > 1e-3f),
+                      "R+X rotates about X: x fixed (%.2f), y/z swung (%.2f, %.2f)",
+                      ed.points[0].x, ed.points[0].y, ed.points[0].z);
+                editor_xform_cancel(&ed);
+                CHECK(fabsf(ed.points[0].x - ax0) < 1e-4f && fabsf(ed.points[0].y - ay0) < 1e-4f &&
+                      fabsf(ed.points[0].z - az0) < 1e-4f, "cancel restores after R+X");
+                ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;
+                editor_xform_begin(&ed, XFORM_SCALE);
+                editor_xform_axis(&ed, 2);   /* Z */
+                editor_xform_motion(&ed, (int)sx + 50, (int)sy);
+                CHECK(fabsf(ed.points[0].z - az0 * 1.5f) < 1e-3f &&
+                      fabsf(ed.points[0].x - ax0) < 1e-4f && fabsf(ed.points[0].y - ay0) < 1e-4f &&
+                      fabsf(ed.points[0].intensity - ai0) < 1e-4f,
+                      "S+Z scales z only (%.2f -> %.2f), x/y/intensity unchanged",
+                      az0, ed.points[0].z);
+                editor_xform_cancel(&ed);
+                ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;
+                editor_xform_begin(&ed, XFORM_GRAB);
+                editor_xform_axis(&ed, 0);   /* X */
+                editor_xform_motion(&ed, (int)sx + 60, (int)sy + 20);
+                CHECK(fabsf(ed.points[0].x - ax0) > 0.5f &&
+                      fabsf(ed.points[0].y - ay0) < 1e-4f && fabsf(ed.points[0].z - az0) < 1e-4f,
+                      "G+X moves x only (%.2f -> %.2f), y/z locked", ax0, ed.points[0].x);
+                editor_xform_cancel(&ed);
+            }
         }
 
         /* the sun is a first-class transform target: gizmo pick + select,
@@ -2686,6 +2787,27 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   "S scales the sun intensity (%.2f)", ed.light.intensity);
             editor_xform_confirm(&ed);
             CHECK(ed.xform_mode == XFORM_NONE, "confirm ends the sun xform");
+            /* S+X on the sun: dedicated scale of the direction's x component
+             * (factor 1+dx*0.01), renormalised; intensity untouched */
+            {
+                ed.light.dx = 0.6f; ed.light.dy = 0.0f; ed.light.dz = 0.8f;   /* normalised */
+                const float sdx = ed.light.dx, sdy = ed.light.dy, sdz = ed.light.dz;
+                const float si0 = ed.light.intensity;
+                editor_xform_begin(&ed, XFORM_SCALE);
+                editor_xform_axis(&ed, 0);
+                editor_xform_motion(&ed, (int)gsx + 50, (int)gsy);
+                const float f = 1.5f;
+                const float l = sqrtf(sdx * sdx * f * f + sdy * sdy + sdz * sdz);
+                const float l1 = sqrtf(ed.light.dx * ed.light.dx + ed.light.dy * ed.light.dy +
+                                       ed.light.dz * ed.light.dz);
+                CHECK(fabsf(ed.light.dx - sdx * f / l) < 1e-4f && fabsf(l1 - 1.0f) < 1e-4f &&
+                      fabsf(ed.light.intensity - si0) < 1e-4f,
+                      "S+X scaled the sun direction x-component and renormalised (dx %.3f -> %.3f)",
+                      sdx, ed.light.dx);
+                editor_xform_cancel(&ed);
+                CHECK(fabsf(ed.light.dx - sdx) < 1e-4f && fabsf(ed.light.dz - sdz) < 1e-4f,
+                      "cancel restores the sun direction after S+X");
+            }
             /* restore the panel state for the later checks */
             editor_set_slider(ed.lt_sunx, dx0);
             editor_set_slider(ed.lt_suny, dy0);
