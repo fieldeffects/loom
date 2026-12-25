@@ -85,7 +85,7 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
 4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
    uploads are counted per frame in the stats line.
 
-Edits are driven from the toolbar (s7-declared): ADD/SUB/PAINT radio group,
+Edits are driven from the toolbar (s7-declared): ADD/SUB radio group,
 brush-radius and material sliders, applied at the picked surface point
 (orthographic ray vs the extracted triangles, Möller–Trumbore).
 
@@ -100,8 +100,10 @@ brush-radius and material sliders, applied at the picked surface point
   as such), one 2048² shadow map with 3×3 PCF and slope-scaled bias.
 - **Antialiasing**: the mesh pass renders at the backend's MSAA sample count
   (silhouette AA). No post-processing.
-- **Debug views** (toolbar `VIEW` cycles): lit / wireframe / normals /
-  material ids / SDF slice / dirty-chunk flash. The SDF slice shows the
+- **Render views** (toolbar `VIEW` cycles; also `LOOM_TEST_VIEW2=<mode>`):
+  lit surface-nets / raw voxel cells / wireframe / normals /
+  material ids / SDF slice / dirty-chunk flash.
+  The SDF slice shows the
   ±6-cell distance band on one z-plane; the wheel scrolls the plane while in
   that mode, and brush stamps move it only while the SDF view is active
   (clicking in other modes no longer jumps the layer you see later).
@@ -214,7 +216,7 @@ confirms, **RMB/Esc** cancels. Controls: **LMB** brush
 (mode per toolbar; drags are z-locked at press),
 **RMB** never draws — it only selects (click a light marker or the sun gizmo),
 **ALT+LMB** rotate, **SHIFT+LMB** zoom, **MMB** pan, **Esc**
-quit. Toolbar: ADD/SUB/PAINT radio, BRUSH radius, VIEW
+quit. Toolbar: ADD/SUB brush radio, BRUSH radius, VIEW
 debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
 stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).
 

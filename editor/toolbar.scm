@@ -13,14 +13,15 @@
  | with the text line named as a grid multiple — the only named length.
  | Button rows exactly fill the content width. No magic numbers.
  |
- | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..7 ADD/SUB/PAINT radio,
- | 9 VIEW + mode label, 10 SAVE/LOAD buttons.
+ | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..6 ADD/SUB radio,
+ | 8 VIEW + mode label, 9 SAVE/LOAD buttons.
  |
  | Controls (the C host polls these; see editor/editor.h):
- |   ADD / SUB / PAINT — radio group 1: the active brush
+ |   ADD / SUB — radio group 1: the active brush (draw / carve)
  |   BRUSH  — brush radius slider (world units)
- |   VIEW   — cycles the debug render modes (the current mode shows in the
- |            text right of the button: tb-mode-uid; the host updates it via
+ |   VIEW   — cycles the render views (surface nets / voxels / the debug
+ |            modes); the current mode shows in the text right of the
+ |            button: tb-mode-uid (the host updates it via
  |            field_set_text_data)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
  |   FPS / STATS — per-frame readout lines (the host sets them via
@@ -32,7 +33,6 @@
 (define tb-fps-uid     #x204)
 (define tb-add-uid     #x205)
 (define tb-sub-uid     #x206)
-(define tb-paint-uid   #x207)
 (define tb-brush-uid   #x208)
 (define tb-brush-label-uid #x209)
 (define tb-view-uid    #x20c)
@@ -41,7 +41,6 @@
 (define tb-stats-uid   #x20f)
 (define tb-add-label-uid  #x210)
 (define tb-sub-label-uid  #x211)
-(define tb-paint-label-uid #x212)
 (define tb-view-cap-uid  #x213)
 (define tb-save-cap-uid  #x214)
 (define tb-load-cap-uid  #x215)
@@ -53,9 +52,9 @@
 ;; Content width = widest of the text lines and the label+slider column.
 (define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w)))
 ;; Panel size from the rules: content width + side padding; height = top of
-;; the last row (SAVE/LOAD on ui-row 10) + button height + bottom padding.
+;; the last row (SAVE/LOAD on ui-row 9) + button height + bottom padding.
 (define toolbar-width  (+ ui-pad tb-content-w ui-pad))
-(define toolbar-height (+ (ui-row 10) ui-btn-h ui-pad))
+(define toolbar-height (+ (ui-row 9) ui-btn-h ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
 ;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
@@ -85,14 +84,13 @@
       ;; (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
       (ui-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 3)
                        ui-slider-w 2.5 1.0 8.0 0.25 0.05)
-      ;; Rows 5..7 — the brush-mode radio group 1 (the core enforces
+      ;; Rows 5..6 — the brush-mode radio group 1 (the core enforces
       ;; exclusivity).
-      (ui-check-label toolbar-id tb-add-uid   tb-add-label-uid   "ADD"   ui-pad (ui-row 5) 1 1)
-      (ui-check-label toolbar-id tb-sub-uid   tb-sub-label-uid   "SUB"   ui-pad (ui-row 6) 1 0)
-      (ui-check-label toolbar-id tb-paint-uid tb-paint-label-uid "PAINT" ui-pad (ui-row 7) 1 0)
-      ;; Row 9 — VIEW button + the current mode label, filling the content row.
-      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 9) tb-btn-w)
-      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 9) tb-btn-w))
-      ;; Row 10 — SAVE / LOAD, filling the content row.
-      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 10) tb-btn-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 10) tb-btn-w))))
+      (ui-check-label toolbar-id tb-add-uid tb-add-label-uid "ADD" ui-pad (ui-row 5) 1 1)
+      (ui-check-label toolbar-id tb-sub-uid tb-sub-label-uid "SUB" ui-pad (ui-row 6) 1 0)
+      ;; Row 8 — VIEW button + the current mode label, filling the content row.
+      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 8) tb-btn-w)
+      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 8) tb-btn-w))
+      ;; Row 9 — SAVE / LOAD, filling the content row.
+      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 9) tb-btn-w)
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 9) tb-btn-w))))

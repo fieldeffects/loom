@@ -15,7 +15,7 @@
  *     chunks, lazily allocated, min/max brush composition. Save/load goes
  *     through the .manifold asset format (editor/manifold_io.h +
  *     manifold/ submodule): manifest.scm + cropped PLANE layers.
- *   - Editing is brush stamps driven by the toolbar (ADD/SUB/PAINT radio,
+ *   - Editing is brush stamps driven by the toolbar (ADD/SUB radio,
  *     radius + material sliders) applied at the picked surface point.
  *   - Dirty chunks are re-extracted (CPU Naive Surface Nets,
  *     editor/snets.h) AT MOST ONCE PER FRAME per chunk; only changed mesh
@@ -140,7 +140,7 @@ typedef struct {
     /* toolbar controls (uids published by init.scm) */
     Entity*     fps_box;
     Entity*     stats_box;
-    Entity*     add_box, *sub_box, *paint_box;
+    Entity*     add_box, *sub_box;
     Entity*     brush_slider;
     Entity*     view_btn, *save_btn, *load_btn;
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
@@ -257,6 +257,8 @@ static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bou
                               const ViewTrig* restrict vt) {
     Editor* ed = g_sw_ed;
     if (!ed) return;
+    /* voxel mode: the viewport plugin draws raw cells into NG itself */
+    if (((Viewport*)ed->viewport->extension)->mode == VP_MODE_VOXELS) return;
     EditorCam cam;
     editor_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!g_sw_zbuf)
@@ -416,7 +418,6 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
     ed->add_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-add-uid"));
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
-    ed->paint_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-paint-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
@@ -454,7 +455,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->light_sel = -1;
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
-        !ed->add_box || !ed->sub_box || !ed->paint_box || !ed->brush_slider ||
+        !ed->add_box || !ed->sub_box || !ed->brush_slider ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
@@ -615,7 +616,7 @@ static void editor_brush_press(Editor* restrict ed, int x, int y) {
 
 /** @brief Debug-view names, indexed by VP_MODE_* (toolbar label + logs). */
 static const char* EDITOR_VIEW_NAMES[VP_MODE_LIMIT] = {
-    "LIT", "WIREFRAME", "NORMALS", "MATERIAL", "SDF", "DIRTY"
+    "LIT", "WIREFRAME", "NORMALS", "MATERIAL", "SDF", "DIRTY", "VOXELS"
 };
 
 /** @brief Set the debug view mode and update the toolbar's view label
@@ -630,7 +631,6 @@ static void editor_set_view_mode(Editor* restrict ed, int32_t mode) {
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
-    else if (ed->paint_box && ed->paint_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_PAINT;
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
@@ -1427,7 +1427,7 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Key
         else if (bm == LMB && (mods & SDL_KMOD_ALT))            ed->drag_mode = DRAG_ROTATE;
         else if (bm == LMB && (mods & SDL_KMOD_SHIFT))          ed->drag_mode = DRAG_SCALE;
         else if (bm == LMB) {
-            /* LMB paints with the toolbar's brush mode (ADD/SUB/PAINT radio).
+            /* LMB paints with the toolbar's brush mode (ADD/SUB radio).
              * RMB never draws — it is selection-only (marker/gizmo clicks
              * above); on empty viewport it starts no drag at all. */
             ed->drag_mode = DRAG_PAINT;
@@ -1681,11 +1681,13 @@ static int editor_run(uint32_t w, uint32_t h) {
     if (force_sw || !ed.mesh_gpu.ok) {
         g_sw_ed = &ed;
         field_viewport_mesh_sw = editor_sw_overlay;
+        field_viewport_mat_color = editor_sw_palette;
     }
 #else
     /* software path: the viewport plugin calls the raster hook per NG rebuild */
     g_sw_ed = &ed;
     field_viewport_mesh_sw = editor_sw_overlay;
+    field_viewport_mat_color = editor_sw_palette;
 #endif
 
     /* FPS + stats state. */
@@ -2065,6 +2067,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     editor_world_init(&ed, true);
     g_sw_ed = &ed;
     field_viewport_mesh_sw = editor_sw_overlay;   /* the software mesh path */
+    field_viewport_mat_color = editor_sw_palette; /* voxel debug-view colours */
     editor_meshes_sync(&ed);
     CHECK(ed.viewport && ed.add_box && ed.stats_box, "init.scm published all handles");
 
@@ -2090,15 +2093,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
               " (want 2/4/8/10/10/14)",
               unit, gap, texth, rowh, btnh, pitch);
         /* a text line spans its full element row (core centres the glyph);
-         * the toolbar's mode label (tb-mode-uid) sits on ui-row 9 of the
+         * the toolbar's mode label (tb-mode-uid) sits on ui-row 8 of the
          * vertical toolbar (toolbar.scm) */
         CHECK(tb && ed.mode_box &&
               ed.mode_box->bounds.b - ed.mode_box->bounds.t == (int32_t)rowh &&
-              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 9 * pitch),
+              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 8 * pitch),
               "text line spans its element row (h=%d want %u, t-off=%d want %u)",
               ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
               ed.mode_box && tb ? (int)(ed.mode_box->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 9 * pitch);
+              pad + 8 * pitch);
         CHECK(tb && tb->at[0].bounds.l == (int32_t)m && tb->at[0].bounds.t == (int32_t)m &&
               tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
               tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
@@ -2133,7 +2136,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
               ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
         /* the toolbar's SAVE/LOAD button row fills its content row the same
-         * way (vertical toolbar, toolbar.scm row 11) */
+         * way (vertical toolbar, toolbar.scm row 9) */
         CHECK(ed.save_btn && ed.load_btn && tb &&
               ed.save_btn->bounds.l == tb->at[0].bounds.l + (int32_t)pad &&
               ed.load_btn->bounds.l - ed.save_btn->bounds.r == (int32_t)gap &&
@@ -2425,6 +2428,35 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(warm > 500, "SDF-slice overlay rendered (%llu warm px)",
               (unsigned long long)warm);
         ext->mode = VP_MODE_LIT;
+        ed.field->repaint = true;
+    }
+
+    /* voxel debug mode: raw occupied cells drawn into NG in material colours
+     * (the mesh overlay is skipped in this mode) — checked at yaw 0 AND at
+     * yaw pi: the cells are sorted far-to-near by the view-depth key, so the
+     * unshaded +Z faces stay on top at any rotation (the old fixed loop
+     * order only worked at rot = 0 and looked wrong when rotating) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->mode = VP_MODE_VOXELS;
+        for (int pass = 0; pass < 2; ++pass) {
+            ext->rot = pass == 0 ? 0.0f : 3.14159265f;
+            ed.viewport->repaint = true;
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            Frame* ng = ed.field->layer[NG];
+            uint64_t vox = 0;
+            for (uint32_t i = 0; i < ng->width * ng->height; ++i) {
+                const uint32_t px = ng->data[i];
+                for (int m = 1; m < 8; ++m)
+                    if (px == editor_sw_palette((uint8_t)m)) { ++vox; break; }   /* top faces, unshaded */
+            }
+            CHECK(vox > 1000, "voxel view at rot=%s renders occupied cells in material colours (%llu px)",
+                  pass == 0 ? "0" : "pi", (unsigned long long)vox);
+        }
+        ext->rot = 0.0f;
+        ext->mode = VP_MODE_LIT;
+        ed.viewport->repaint = true;
         ed.field->repaint = true;
     }
 

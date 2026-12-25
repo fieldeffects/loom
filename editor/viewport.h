@@ -87,6 +87,7 @@ typedef enum {
     VP_MODE_MATERIAL,     ///< flat material ids
     VP_MODE_SDF,          ///< SDF slice overlay (software, this file)
     VP_MODE_DIRTY,        ///< flash remeshed chunks
+    VP_MODE_VOXELS,       ///< raw voxels (cube faces) instead of the extracted surface
     VP_MODE_LIMIT
 } VpDebugMode;
 
@@ -162,6 +163,10 @@ typedef struct {
  */
 static void (*field_viewport_mesh_sw)(Frame* restrict layer, const ltrb32u* restrict bounds,
                                       const ViewTrig* restrict vt);
+
+/** @brief Host hook: material id -> 0xRRGGBBAA colour (used by the voxel
+ *         debug view, VP_MODE_VOXELS). Null = fall back to vp_col_highlight. */
+static uint32_t (*field_viewport_mat_color)(uint8_t mat);
 
 static inline void field_viewport_trig(const Entity* restrict e, ViewTrig* restrict t) {
     const auto ext = (const Viewport*)e->extension;
@@ -307,7 +312,13 @@ static void field_viewport_draw_line(Frame* restrict frame, const ltrb32u* restr
 }
 
 /** @brief Fill one convex quad (4 screen points) with a flat colour — the
- *         SDF-slice overlay's cell squares. */
+ *         SDF-slice overlay's cell squares and the voxel-view cube faces.
+ *         Scanline and x ranges are rounded OUTWARD (floor/ceil): adjacent
+ *         quads sharing an edge then overlap by a pixel instead of leaving
+ *         the edge pixels uncovered — with inward rounding, the corner
+ *         where four voxel faces meet stayed background (a black dot).
+ *         The 1 px overdraw is harmless: callers paint far-to-near, so the
+ *         nearer quad wins. */
 static void field_viewport_fill_quad(Frame* restrict frame, const ltrb32u* restrict bounds,
                                     const float p[4][2], uint32_t colour) {
     float miny = p[0][1], maxy = p[0][1];
@@ -315,7 +326,7 @@ static void field_viewport_fill_quad(Frame* restrict frame, const ltrb32u* restr
         if (p[i][1] < miny) miny = p[i][1];
         if (p[i][1] > maxy) maxy = p[i][1];
     }
-    int y0 = (int)ceilf(miny), y1 = (int)floorf(maxy);
+    int y0 = (int)floorf(miny), y1 = (int)ceilf(maxy);
     if (y0 < (int)bounds->t) y0 = (int)bounds->t;
     if (y1 > (int)bounds->b) y1 = (int)bounds->b;
 
@@ -334,7 +345,7 @@ static void field_viewport_fill_quad(Frame* restrict frame, const ltrb32u* restr
             if (x > xmax) xmax = x;
         }
         if (xmax < xmin) continue;
-        int x0i = (int)ceilf(xmin), x1i = (int)floorf(xmax);
+        int x0i = (int)floorf(xmin), x1i = (int)ceilf(xmax);
         if (x0i < (int)bounds->l) x0i = (int)bounds->l;
         if (x1i > (int)bounds->r) x1i = (int)bounds->r;
         if (x0i > x1i) continue;
@@ -376,6 +387,114 @@ static void field_viewport_draw_slice(Viewport* restrict ext, Frame* restrict la
                 field_viewport_project_t(vt, wx,     wy + 1, wz, &p[3][0], &p[3][1]);
                 field_viewport_fill_quad(layer, b, p, col);
             }
+    }
+}
+
+/** @brief One occupied cell queued for the voxel view: world cell + the
+ *         view-depth key used to sort far-to-near. */
+typedef struct { float d; int32_t x, y, z; uint8_t mat; } VxCell;
+
+static int vxcell_cmp(const void* a, const void* b) {
+    const float da = ((const VxCell*)a)->d, db = ((const VxCell*)b)->d;
+    return da < db ? -1 : (da > db ? 1 : 0);
+}
+
+/**
+ * @brief Voxel debug view (VP_MODE_VOXELS): every occupied cell (sdf < 0) is
+ *        drawn as a cube — but only its three CAMERA-FACING faces (picked from
+ *        the view axis for the current yaw), and only where the neighbour
+ *        across the face is empty (hidden-face culling, so interior cells draw
+ *        nothing). Cells are gathered and sorted by the view-depth key
+ *            d = wx*(c+s) + wy*(c-s) + wz        (c/s = cos/sin of ext->rot)
+ *        which is the projection's null direction rotated back to world
+ *        space — correct for ANY yaw. The old fixed x/y/z loop order only
+ *        painted far-to-near at rot = 0, which is why rotating looked wrong.
+ *        Face colour comes from the material (host hook field_viewport_mat_color;
+ *        falls back to vp_col_highlight), shaded per axis. Derived view over
+ *        the bound volume.
+ */
+static void field_viewport_draw_voxels(Viewport* restrict ext, Frame* restrict layer,
+                                       const ltrb32u* restrict b, const ViewTrig* restrict vt) {
+    SField* f = field_viewport_volume;
+    if (!f || !f->chunk_count) return;
+    (void)ext;
+    /* all six cube faces: corner offsets + outward normal */
+    static const int faces[6][4][3] = {
+        { {0,0,1},{1,0,1},{1,1,1},{0,1,1} },   /* +Z */
+        { {0,0,0},{1,0,0},{1,1,0},{0,1,0} },   /* -Z */
+        { {1,0,0},{1,1,0},{1,1,1},{1,0,1} },   /* +X */
+        { {0,0,0},{0,1,0},{0,1,1},{0,0,1} },   /* -X */
+        { {0,1,0},{1,1,0},{1,1,1},{0,1,1} },   /* +Y */
+        { {0,0,0},{1,0,0},{1,0,1},{0,0,1} },   /* -Y */
+    };
+    static const int fnorm[6][3] = {
+        {0,0,1},{0,0,-1},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0}
+    };
+    static const float shade_axis[3] = { 0.78f, 0.60f, 1.0f };   /* x, y, z faces */
+
+    /* view axis in world space: null direction (1,1,1) in rotated space,
+     * rotated back by -rot; the three faces with the largest dot are the
+     * camera-facing ones */
+    const float fx = vt->c + vt->s, fy = vt->c - vt->s, fz = 1.0f;
+    float dot[6];
+    for (int i = 0; i < 6; ++i)
+        dot[i] = (float)fnorm[i][0] * fx + (float)fnorm[i][1] * fy + (float)fnorm[i][2] * fz;
+    int vis[3];
+    for (int k = 0; k < 3; ++k) {
+        int bi = 0;
+        for (int i = 1; i < 6; ++i) if (dot[i] > dot[bi]) bi = i;
+        vis[k] = bi;
+        dot[bi] = -1e30f;
+    }
+
+    /* gather occupied cells with their depth key */
+    static VxCell* cells = nullptr;
+    static uint32_t cap = 0;
+    uint32_t n = 0;
+    for (uint32_t ci = 0; ci < f->chunk_count; ++ci) {
+        const SFCoord cc = f->ccoord[ci];
+        const SFieldChunk* ch = &f->chunks[ci];
+        for (int32_t lz = 0; lz < (int32_t)f->chunk; ++lz)
+            for (int32_t ly = 0; ly < (int32_t)f->chunk; ++ly)
+                for (int32_t lx = 0; lx < (int32_t)f->chunk; ++lx) {
+                    const uint32_t idx = sfield_local_index(f, lx, ly, lz);
+                    if (ch->sdf[idx] >= 0.0f) continue;
+                    if (n == cap) {
+                        const uint32_t nc = cap ? cap * 2 : 4096;
+                        VxCell* nb = realloc(cells, (size_t)nc * sizeof(VxCell));
+                        if (!nb) return;   /* OOM: draw nothing rather than crash */
+                        cells = nb;
+                        cap = nc;
+                    }
+                    const int32_t wx = cc.x + lx, wy = cc.y + ly, wz = cc.z + lz;
+                    cells[n++] = (VxCell){ (float)wx * fx + (float)wy * fy + (float)wz * fz,
+                                           wx, wy, wz, ch->mat[idx] };
+                }
+    }
+    /* far-to-near so nearer cells overdraw correctly at any yaw */
+    qsort(cells, n, sizeof(VxCell), vxcell_cmp);
+
+    for (uint32_t i = 0; i < n; ++i) {
+        const VxCell* c = &cells[i];
+        const float wx = (float)c->x, wy = (float)c->y, wz = (float)c->z;
+        const uint32_t base = field_viewport_mat_color
+                              ? field_viewport_mat_color(c->mat) : vp_col_highlight;
+        for (int k = 0; k < 3; ++k) {
+            const int fi = vis[k];
+            /* hidden-face cull: neighbour across this face occupied? */
+            if (sfield_get_sdf(f, c->x + fnorm[fi][0], c->y + fnorm[fi][1],
+                               c->z + fnorm[fi][2]) < 0.0f)
+                continue;
+            const int ax = fnorm[fi][0] != 0 ? 0 : (fnorm[fi][1] != 0 ? 1 : 2);
+            float p[4][2];
+            for (int j = 0; j < 4; ++j)
+                field_viewport_project_t(vt,
+                    wx + (float)faces[fi][j][0],
+                    wy + (float)faces[fi][j][1],
+                    wz + (float)faces[fi][j][2],
+                    &p[j][0], &p[j][1]);
+            field_viewport_fill_quad(layer, b, p, field_viewport_shade(base, shade_axis[ax]));
+        }
     }
 }
 
@@ -446,8 +565,13 @@ static void field_viewport_draw(Entity* restrict entity) {
         if (ext->mode == VP_MODE_SDF)
             field_viewport_draw_slice(ext, layer, b, &vt);
 
-        /* Software mesh overlay (host hook; null on the GPU path). */
-        if (field_viewport_mesh_sw)
+        /* Voxel debug view (only in that mode): raw occupied cells. */
+        if (ext->mode == VP_MODE_VOXELS)
+            field_viewport_draw_voxels(ext, layer, b, &vt);
+
+        /* Software mesh overlay (host hook; null on the GPU path, and
+         * skipped in voxel mode — the viewport draws raw cells instead). */
+        if (field_viewport_mesh_sw && ext->mode != VP_MODE_VOXELS)
             field_viewport_mesh_sw(layer, b, &vt);
     }
 
