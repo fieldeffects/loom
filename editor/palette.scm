@@ -57,6 +57,11 @@
 (define pal-editor-bg            #x141A1FFF)  ; editor canvas background — darker than pal-contrast
 (define pal-grid                 #x2E3C43FF)  ; viewport ground grid MAJOR lines (every 4 cells)
 ;; light markers (point lights + sun gizmo): pal-green = selected, pal-accent = non-selected
+;; coordinate-axis markers drawn on the field at the selected light (Blender
+;; convention): X = red, Y = green, Z = blue — aliases of the entries above
+(define pal-axis-x pal-red)
+(define pal-axis-y pal-green)
+(define pal-axis-z pal-blue)
 
 ;; canvas grid lines (field library palette entries; pal-minor is also the
 ;; viewport ground grid's UNIT lines — one line per cell, the basic unit)

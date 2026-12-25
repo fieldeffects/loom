@@ -172,8 +172,8 @@ typedef struct {
     int         xform_axis;          ///< -1 = free, else 0/1/2 = constrain to X/Y/Z
     EditorPointLight xform_saved;   ///< pre-transform state (cancel restores)
     int         xform_mx, xform_my; ///< mouse position when the xform began
-    ltrb32u     marker_rects[EDITOR_MAX_POINT_LIGHTS + 1];  ///< last FG marker stamps (last slot = sun gizmo)
-    bool        marker_valid[EDITOR_MAX_POINT_LIGHTS + 1];
+    ltrb32u     marker_rects[EDITOR_MAX_POINT_LIGHTS + 2];  ///< FG marker stamps (slot MAX = sun gizmo, MAX+1 = axis triad)
+    bool        marker_valid[EDITOR_MAX_POINT_LIGHTS + 2];
 
     /* the authoritative world + derived render caches */
     SField      world;
@@ -313,6 +313,10 @@ static void editor_read_palette(Editor* restrict ed) {
         editor_s7_color(ed->s7, "pal-cyan",                 vp_col_slice_empty),
         editor_s7_color(ed->s7, "pal-selection-foreground", vp_col_selection_fg),
         editor_s7_color(ed->s7, "pal-accent",               vp_col_marker));  /* non-selected light markers; selected = pal-green (vp_col_highlight) */
+    /* coordinate-axis markers at the selected light (editor-side palette entries) */
+    vp_col_axis_x = editor_s7_color(ed->s7, "pal-axis-x", vp_col_axis_x);
+    vp_col_axis_y = editor_s7_color(ed->s7, "pal-axis-y", vp_col_axis_y);
+    vp_col_axis_z = editor_s7_color(ed->s7, "pal-axis-z", vp_col_axis_z);
 }
 
 /**
@@ -814,6 +818,12 @@ static void editor_poll_lights(Editor* restrict ed) {
 #define LIGHT_MARKER_RADIUS 32
 /** @brief Light-marker diamond radius (px): 60 px across, selected and unselected alike. */
 #define LIGHT_MARKER_R     30
+/** @brief Coordinate-axis marker length from the selected light (world units). */
+#define LIGHT_AXIS_LEN     5.0f
+/** @brief FG marker stamp slots: [0..MAX-1] = point lights, MAX = sun gizmo, MAX+1 = axis triad. */
+#define MARKER_SLOT_SUN    EDITOR_MAX_POINT_LIGHTS
+#define MARKER_SLOT_AXES   (EDITOR_MAX_POINT_LIGHTS + 1)
+#define MARKER_SLOTS       (EDITOR_MAX_POINT_LIGHTS + 2)
 
 /** @brief Pick a point-light marker at field coords (fx, fy); -1 = none. */
 [[nodiscard]] static int editor_pick_light_marker(Editor* restrict ed, int fx, int fy) {
@@ -1048,10 +1058,27 @@ static bool editor_xform_key(Editor* restrict ed, uint32_t key) {
 
 /* --- light markers on the viewport (FG layer, over the mesh) ------------------------- */
 
+/** @brief Clamp a marker stamp rect to the frame; a rect lying entirely
+ *         outside the frame becomes the canonical empty rect {1,1,0,0}.
+ *         field_draw_ltrb_f() iterates uint32 bounds, so an unclamped negative
+ *         edge wraps to ~2^32: the clear loop then either never runs (leaving
+ *         traces on screen) or spins ~2^32 iterations (a hang) — see
+ *         field_clamp_range in field/geometry.h. */
+static inline ltrb32u editor_stamp_clamped(const Frame* restrict fg,
+                                           int32_t l, int32_t t, int32_t r, int32_t b) {
+    const int32_t fw = (int32_t)fg->width, fh = (int32_t)fg->height;
+    if (r < 0 || b < 0 || l >= fw || t >= fh) return (ltrb32u){ 1, 1, 0, 0 };  /* empty */
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r >= fw) r = fw - 1;
+    if (b >= fh) b = fh - 1;
+    return (ltrb32u){ (uint32_t)l, (uint32_t)t, (uint32_t)r, (uint32_t)b };
+}
+
 /** @brief Clear the last frame's light-marker stamps from FG. */
 static void editor_markers_clear(Editor* restrict ed) {
     Frame* fg = ed->field->layer[FG];
-    for (uint32_t i = 0; i <= EDITOR_MAX_POINT_LIGHTS; ++i) {   /* last slot = sun gizmo */
+    for (uint32_t i = 0; i < MARKER_SLOTS; ++i) {   /* point markers + sun gizmo + axis triad */
         if (ed->marker_valid[i]) {
             field_draw_ltrb_f(fg, &ed->marker_rects[i], 0);
             ed->marker_valid[i] = false;
@@ -1102,28 +1129,72 @@ static void editor_draw_sun_gizmo(Editor* restrict ed, Frame* restrict fg) {
     /* selected = pal-green, unselected = pal-accent — both solid */
     const uint32_t gcol = sel ? vp_col_highlight : vp_col_marker;
     field_draw_segment_aa(fg, x0, y0, x1, y1, 0.5f, gcol);
+    const int32_t r = LIGHT_MARKER_R;
+    /* stamp rect covers the whole arrow so clear() removes it fully — clamped
+     * to the frame, and recorded even when the tip diamond below is skipped,
+     * so an off-screen tip still clears the arrow on the next pass */
+    ed->marker_rects[MARKER_SLOT_SUN] = editor_stamp_clamped(fg,
+        (int32_t)fminf(x0, x1) - r - 1, (int32_t)fminf(y0, y1) - r - 1,
+        (int32_t)fmaxf(x0, x1) + r + 1, (int32_t)fmaxf(y0, y1) + r + 1);
+    ed->marker_valid[MARKER_SLOT_SUN] = true;
     const int32_t cxp = (int32_t)x1, cyp = (int32_t)y1;
     if (cxp < LIGHT_MARKER_R + 1 || cyp < LIGHT_MARKER_R + 1 ||
         cxp >= (int32_t)fg->width - LIGHT_MARKER_R - 1 ||
         cyp >= (int32_t)fg->height - LIGHT_MARKER_R - 1) return;
-    const int32_t r = LIGHT_MARKER_R;
-    /* stamp rect covers the whole arrow so clear() removes it fully */
-    const int32_t l = (int32_t)fminf(x0, x1) - r - 1, t = (int32_t)fminf(y0, y1) - r - 1;
-    const int32_t rr = (int32_t)fmaxf(x0, x1) + r + 1, b = (int32_t)fmaxf(y0, y1) + r + 1;
-    ed->marker_rects[EDITOR_MAX_POINT_LIGHTS] = (ltrb32u){ (uint32_t)l, (uint32_t)t,
-                                                            (uint32_t)rr, (uint32_t)b };
     field_draw_segment_aa(fg, (float)cxp, (float)(cyp - r), (float)(cxp + r), (float)cyp, 0.5f, gcol);
     field_draw_segment_aa(fg, (float)(cxp + r), (float)cyp, (float)cxp, (float)(cyp + r), 0.5f, gcol);
     field_draw_segment_aa(fg, (float)cxp, (float)(cyp + r), (float)(cxp - r), (float)cyp, 0.5f, gcol);
     field_draw_segment_aa(fg, (float)(cxp - r), (float)cyp, (float)cxp, (float)(cyp - r), 0.5f, gcol);
     field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cxp - 1), (uint32_t)(cyp - 1),
                                        (uint32_t)(cxp + 1), (uint32_t)(cyp + 1) }, gcol);
-    ed->marker_valid[EDITOR_MAX_POINT_LIGHTS] = true;
 }
 
-/** @brief Redraw all light markers (points + sun gizmo) into FG (call after field_draw_scene). */
+/** @brief Draw the 3 coordinate-axis markers at the selected light: +X/+Y/+Z
+ *         segments from the light's position (the sun gizmo tip when the sun is
+ *         selected) — X = pal-axis-x (red), Y = pal-axis-y (green), Z = pal-axis-z
+ *         (blue) — each with a filled dot at its tip. Always drawn on the field
+ *         (every markers pass), so they stay visible during a G grab and track
+ *         the light as it moves. Records the stamp rect in slot MARKER_SLOT_AXES. */
+static void editor_draw_light_axes(Editor* restrict ed, Frame* restrict fg) {
+    float ox, oy, oz;
+    if (ed->light_sel >= 0 && (uint32_t)ed->light_sel < ed->point_count) {
+        const EditorPointLight* pl = &ed->points[ed->light_sel];
+        ox = pl->x; oy = pl->y; oz = pl->z;
+    } else {
+        editor_sun_tip(ed, &ox, &oy, &oz);
+    }
+    const uint32_t acol[3] = { vp_col_axis_x, vp_col_axis_y, vp_col_axis_z };
+    float sx0, sy0;
+    field_viewport_project(ed->viewport, ox, oy, oz, &sx0, &sy0);
+    float minx = sx0, maxx = sx0, miny = sy0, maxy = sy0;
+    for (int a = 0; a < 3; ++a) {
+        float wx = ox, wy = oy, wz = oz;
+        if (a == 0) wx += LIGHT_AXIS_LEN;
+        else if (a == 1) wy += LIGHT_AXIS_LEN;
+        else wz += LIGHT_AXIS_LEN;
+        float tx, ty;
+        field_viewport_project(ed->viewport, wx, wy, wz, &tx, &ty);
+        field_draw_segment_aa(fg, sx0, sy0, tx, ty, 0.5f, acol[a]);
+        /* filled dot at the tip so the axis end reads as a solid marker */
+        const int32_t cxp = (int32_t)tx, cyp = (int32_t)ty;
+        if (cxp >= 1 && cyp >= 1 && cxp < (int32_t)fg->width - 1 && cyp < (int32_t)fg->height - 1)
+            field_draw_ltrb_f(fg, &(ltrb32u){ (uint32_t)(cxp - 1), (uint32_t)(cyp - 1),
+                                               (uint32_t)(cxp + 1), (uint32_t)(cyp + 1) }, acol[a]);
+        if (tx < minx) minx = tx; else if (tx > maxx) maxx = tx;
+        if (ty < miny) miny = ty; else if (ty > maxy) maxy = ty;
+    }
+    const int32_t m = 3;   /* dot half-size + AA fringe, so clear() removes all of it */
+    ed->marker_rects[MARKER_SLOT_AXES] = editor_stamp_clamped(fg,
+        (int32_t)minx - m, (int32_t)miny - m, (int32_t)maxx + m, (int32_t)maxy + m);
+    ed->marker_valid[MARKER_SLOT_AXES] = true;
+}
+
+/** @brief Redraw all light markers (axis triad + points + sun gizmo) into FG
+ *         (call after field_draw_scene). The triad is drawn first so the light
+ *         marker diamond paints over the axis origin. */
 static void editor_markers_draw(Editor* restrict ed) {
     Frame* fg = ed->field->layer[FG];
+    editor_draw_light_axes(ed, fg);
     for (uint32_t i = 0; i < ed->point_count; ++i)
         editor_draw_light_marker(ed, i, fg);
     editor_draw_sun_gizmo(ed, fg);
@@ -2016,6 +2087,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
             { "pal-socket-in", SOCKET_IN }, { "pal-socket-out", SOCKET_OUT },
             { "pal-tree", 0x546E7A70u },   /* editor-side only (has alpha) */
             { "pal-editor-bg", 0x141A1FFFu }, { "pal-grid", 0x2E3C43FFu },  /* editor-side only */
+            /* axis markers alias the RGB entries (pal-axis-x = pal-red, ...) */
+            { "pal-axis-x", RED }, { "pal-axis-y", GREEN }, { "pal-axis-z", BLUE },
         };
         bool all = true;
         for (size_t i = 0; i < sizeof(pal) / sizeof(pal[0]); ++i) {
@@ -2035,7 +2108,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
               vp_col_highlight == (uint32_t)GREEN && vp_col_slice_solid == (uint32_t)RED &&
               vp_col_slice_empty == (uint32_t)CYAN &&
               vp_col_selection_fg == (uint32_t)SELECTIONFOREGROUND &&
-              vp_col_marker == (uint32_t)ACCENT,
+              vp_col_marker == (uint32_t)ACCENT &&
+              vp_col_axis_x == (uint32_t)RED && vp_col_axis_y == (uint32_t)GREEN &&
+              vp_col_axis_z == (uint32_t)BLUE,
               "viewport colours applied from palette.scm (bg=%08x grid=%08x grid-minor=%08x hl=%08x)",
               vp_col_background, vp_col_grid, vp_col_grid_minor, vp_col_highlight);
     }
@@ -2455,8 +2530,32 @@ static int editor_headless(uint32_t w, uint32_t h) {
                       fg->data[cyp * fg->width + cxp]);
                 CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
                       "marker top vertex at r=%d", LIGHT_MARKER_R);
-                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + cxp] == 0,
+                /* up-left of the diamond is clear of the diamond AND of all 3 axes
+                 * (+Z is vertical above the marker; +X/+Y slope down-right/left) */
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + (cxp - LIGHT_MARKER_R - 2)] == 0,
                       "nothing drawn beyond the marker (no white selection rect)");
+                /* the 3 coordinate markers are always drawn on the field at the
+                 * selected light — xform_mode is NONE here, they are not grab-only:
+                 * +X pal-red, +Y pal-green, +Z pal-blue, with a dot at each tip */
+                const uint32_t awant[3] = { (uint32_t)RED, (uint32_t)GREEN, (uint32_t)BLUE };
+                bool axes_ok = ed.marker_valid[MARKER_SLOT_AXES];
+                for (int a = 0; a < 3; ++a) {
+                    float wx = ed.points[0].x, wy = ed.points[0].y, wz = ed.points[0].z;
+                    if (a == 0) wx += LIGHT_AXIS_LEN;
+                    else if (a == 1) wy += LIGHT_AXIS_LEN;
+                    else wz += LIGHT_AXIS_LEN;
+                    float txx, tyy;
+                    field_viewport_project(ed.viewport, wx, wy, wz, &txx, &tyy);
+                    const uint32_t px = (uint32_t)txx, py = (uint32_t)tyy;
+                    const uint32_t got = (px < fg->width && py < fg->height)
+                                         ? fg->data[py * fg->width + px] : 0;
+                    if (got != awant[a]) {
+                        printf("    axis %c tip (%u,%u) = %08x, want %08x\n",
+                               "XYZ"[a], px, py, got, awant[a]);
+                        axes_ok = false;
+                    }
+                }
+                CHECK(axes_ok, "3 coordinate markers at the selected light: X=red Y=green Z=blue");
             }
             /* G grab: free move slides on the light's z plane */
             ed.last_fx = (int)sx; ed.last_fy = (int)sy;
@@ -2526,8 +2625,42 @@ static int editor_headless(uint32_t w, uint32_t h) {
                       fg->data[cyp * fg->width + cxp]);
                 CHECK(fg->data[(cyp - LIGHT_MARKER_R) * fg->width + cxp] != 0,
                       "unselected marker top vertex at r=%d", LIGHT_MARKER_R);
-                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + cxp] == 0,
+                CHECK(fg->data[(cyp - LIGHT_MARKER_R - 2) * fg->width + (cxp - LIGHT_MARKER_R - 2)] == 0,
                       "nothing drawn beyond the unselected marker");
+            }
+            /* with the sun selected, the axis triad is drawn at the sun gizmo
+             * tip, same 3 colours — aim the sun sideways for this check so the
+             * tip + axes project on-screen (straight up puts them off-frame) */
+            {
+                const float sdx = ed.light.dx, sdy = ed.light.dy, sdz = ed.light.dz;
+                ed.light.dx = 1.0f; ed.light.dy = 0.0f; ed.light.dz = 0.0f;
+                float stx, sty, stz;
+                editor_sun_tip(&ed, &stx, &sty, &stz);
+                editor_markers_clear(&ed);
+                ed.field->repaint = true;
+                field_draw_scene(ed.field);
+                editor_markers_draw(&ed);
+                ed.light.dx = sdx; ed.light.dy = sdy; ed.light.dz = sdz;
+                Frame* fg = ed.field->layer[FG];
+                const uint32_t swant[3] = { (uint32_t)RED, (uint32_t)GREEN, (uint32_t)BLUE };
+                bool saxes_ok = ed.marker_valid[MARKER_SLOT_AXES];
+                for (int a = 0; a < 3; ++a) {
+                    float wx = stx, wy = sty, wz = stz;
+                    if (a == 0) wx += LIGHT_AXIS_LEN;
+                    else if (a == 1) wy += LIGHT_AXIS_LEN;
+                    else wz += LIGHT_AXIS_LEN;
+                    float axx, ayy;
+                    field_viewport_project(ed.viewport, wx, wy, wz, &axx, &ayy);
+                    const uint32_t px = (uint32_t)axx, py = (uint32_t)ayy;
+                    const uint32_t got = (px < fg->width && py < fg->height)
+                                         ? fg->data[py * fg->width + px] : 0;
+                    if (got != swant[a]) {
+                        printf("    sun axis %c tip (%u,%u) = %08x, want %08x\n",
+                               "XYZ"[a], px, py, got, swant[a]);
+                        saxes_ok = false;
+                    }
+                }
+                CHECK(saxes_ok, "axis triad follows the selection (sun tip when the sun is selected)");
             }
             const float dx0 = ed.light.dx, dy0 = ed.light.dy, dz0 = ed.light.dz;
             const float di0 = ed.light.intensity;
@@ -2560,6 +2693,90 @@ static int editor_headless(uint32_t w, uint32_t h) {
             editor_set_slider(ed.lt_sunint, di0);
             editor_poll_lights(&ed);
             editor_light_select(&ed, 0);
+        }
+
+        /* regression: an axis triad projecting partly off-frame must still
+         * clear — field_draw_ltrb_f iterates uint32 bounds, so an unclamped
+         * negative stamp edge wraps to a huge value and the clear loop never
+         * runs, leaving duplicated lines on screen during view drags */
+        {
+            const EditorPointLight saved = ed.points[0];
+            editor_light_select(&ed, 0);
+            field_viewport_hover_clear(ed.viewport);
+            /* lift the light just above the top edge: sy(wz) = sy0 - wz*ES*zoom */
+            ViewTrig vt;
+            field_viewport_trig(ed.viewport, &vt);
+            float sx0, sy0;
+            field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y, 0.0f, &sx0, &sy0);
+            float wz = sy0 > -2.0f ? (sy0 + 2.0f) / (VP_ES * vt.zoom) : ed.points[0].z;
+            if (wz < 0.0f) wz = 0.0f;
+            ed.points[0].z = wz;
+            editor_markers_clear(&ed);
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            Frame* fg = ed.field->layer[FG];
+            const ltrb32u sr = ed.marker_rects[MARKER_SLOT_AXES];
+            CHECK(ed.marker_valid[MARKER_SLOT_AXES] &&
+                  sr.l < fg->width && sr.t < fg->height &&
+                  sr.r < fg->width && sr.b < fg->height,
+                  "axis stamp rect clamped to the frame (l=%u t=%u r=%u b=%u in %ux%u)",
+                  sr.l, sr.t, sr.r, sr.b, fg->width, fg->height);
+            /* find an on-screen X-axis (red-dominant) pixel inside the stamp */
+            uint32_t ppx = 0, ppy = 0;
+            bool found = false;
+            for (uint32_t y = sr.t; y <= sr.b && !found; ++y)
+                for (uint32_t x = sr.l; x <= sr.r; ++x) {
+                    const uint32_t p = fg->data[y * fg->width + x];
+                    const uint32_t rr = (p >> 24) & 0xFF, gg = (p >> 16) & 0xFF, bb = (p >> 8) & 0xFF;
+                    if (rr > 0x40 && rr > gg && rr > bb) { ppx = x; ppy = y; found = true; break; }
+                }
+            CHECK(found, "off-frame-origin triad drew on-screen X-axis pixels (origin sy=%.1f)",
+                  sy0 - wz * VP_ES * vt.zoom);
+            if (found) {
+                const uint32_t was = fg->data[ppy * fg->width + ppx];
+                editor_markers_clear(&ed);
+                CHECK(fg->data[ppy * fg->width + ppx] == 0,
+                      "markers_clear erases the off-frame triad stamp (was %08x at %u,%u) — no traces on rotate",
+                      was, ppx, ppy);
+            }
+            /* leave the field clean at the restored position */
+            ed.points[0] = saved;
+            editor_markers_clear(&ed);
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+        }
+
+        /* regression (hang): a triad dragged ENTIRELY beyond the frame border
+         * must get a canonical empty stamp — pre-fix the negative edge wrapped to
+         * ~2^32 and the next markers_clear spun forever in field_draw_ltrb_f */
+        {
+            const EditorPointLight saved = ed.points[0];
+            editor_light_select(&ed, 0);
+            field_viewport_hover_clear(ed.viewport);
+            ViewTrig vt;
+            field_viewport_trig(ed.viewport, &vt);
+            float sx0, sy0;
+            field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y, 0.0f, &sx0, &sy0);
+            ed.points[0].z = (sy0 + 200.0f) / (VP_ES * vt.zoom);   /* origin ~200px above the top edge */
+            editor_markers_clear(&ed);
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            const ltrb32u sr = ed.marker_rects[MARKER_SLOT_AXES];
+            CHECK(ed.marker_valid[MARKER_SLOT_AXES] && (sr.l > sr.r || sr.t > sr.b),
+                  "fully off-screen triad gets an empty stamp (l=%u t=%u r=%u b=%u)",
+                  sr.l, sr.t, sr.r, sr.b);
+            editor_markers_clear(&ed);   /* must return immediately — pre-fix this hung */
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            ed.points[0] = saved;
+            editor_markers_clear(&ed);
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
         }
 
         /* view drags (regression: cursor_at must not zero the drag deltas)

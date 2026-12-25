@@ -52,6 +52,9 @@ static uint32_t vp_col_slice_solid  = 0xF07178FF;  /* pal-red (SDF slice, solid 
 static uint32_t vp_col_slice_empty  = 0x89DDFFFF;  /* pal-cyan (SDF slice, empty) */
 static uint32_t vp_col_selection_fg = 0xFFFFFFFF;  /* pal-selection-foreground */
 static uint32_t vp_col_marker       = 0x009688FF;  /* pal-accent (non-selected light markers) */
+static uint32_t vp_col_axis_x       = 0xF07178FF;  /* pal-axis-x (X coordinate-axis marker) */
+static uint32_t vp_col_axis_y       = 0xC3E88DFF;  /* pal-axis-y (Y coordinate-axis marker) */
+static uint32_t vp_col_axis_z       = 0x82AAFFFF;  /* pal-axis-z (Z coordinate-axis marker) */
 
 /** @brief Apply the palette (values read from editor/palette.scm). */
 static inline void field_viewport_set_palette(uint32_t background, uint32_t grid,
