@@ -109,7 +109,7 @@ Basic edit flow:
 2. Apply field arithmetic to authoritative data.
 3. Mark the affected chunk region dirty, including adjacent chunks whose extraction halo overlaps the edit.
 4. Recompute SDF for the dirty region.
-5. Remesh dirty chunks (Surface Nets, at most once per chunk per frame); upload only changed mesh buffers.
+5. Remesh dirty chunks (Surface Nets or Dual Contouring, at most once per chunk per frame); upload only changed mesh buffers.
 6. Notify gameplay systems through events.
 
 The edit API is independent of the renderer. A field edit must be valid with rendering disabled or before any re-render.
@@ -148,18 +148,28 @@ screen_y = (world_x + world_y) * vertical_scale
 
 Treat the scales as tunable presentation parameters. Exact angle, cell dimensions, and pixel density are not settled; see Open Decisions.
 
-### 5.2 Surfaces are extracted meshes (Surface Nets), not raymarched
+### 5.2 Surfaces are extracted meshes (Surface Nets / Dual Contouring), not raymarched
 
-**Status change (mesh slice):** the render path is now CPU **Naive Surface
-Nets** extraction into per-chunk triangle meshes (editor/snets.h), rendered
-through the regular mesh pipeline. Raymarching, splats, and cube/face-quad
-render paths are all prohibited as the final render path. See README.md for
-the meshing flow and its guarantees:
+**Status change (mesh slice):** the render path is now CPU dual-grid
+extraction into per-chunk triangle meshes, rendered through the regular mesh
+pipeline. Two extractors are implemented side by side and **switchable at
+runtime** (toolbar MESH radio, `LOOM_MESHER=dcon`, or
+`editor_set_extractor`): **Naive Surface Nets** (editor/snets.h, default —
+dual vertex = average of the edge zero-crossings) and **Dual Contouring with
+QEF** (editor/dcon.h — dual vertex = quadric-error-function minimiser over
+the crossings, clamped into its dual cell, so sharp edges/corners are kept).
+Both emit the same per-chunk `SNMesh` triangle soup and share the ownership
+rule, so the whole downstream (GPU upload, raster, picking, shaders, dirty
+scheduling) is extractor-agnostic; switching marks every chunk dirty for a
+full remesh. Raymarching, splats, and cube/face-quad render paths are all
+prohibited as the final render path. See README.md for the meshing flow and
+its guarantees:
 
 - The iso-zero surface is extracted with one-cell-consistent dual vertices:
-  crack-free across chunk borders, no duplicated quads, gradient normals
-  (never face normals), deterministic material assignment (never
-  interpolated).
+  crack-free across chunk borders (border vertices are bitwise identical on
+  both sides — DC samples gradients in world-exact coordinates for this),
+  no duplicated quads, gradient normals (never face normals), deterministic
+  material assignment (never interpolated).
 - Extraction reads a two-cell halo (geometry + normal gradients); a chunk
   emits exactly the primal edges whose first sample cell it owns.
 - Only dirty chunks remesh, at most once per frame; only changed mesh
@@ -341,7 +351,7 @@ Build vertical slices. Each milestone must compile and run before expanding the 
 
 ### Milestone 6 — Mesh renderer
 
-- CPU Naive Surface Nets extraction per chunk (crack-free, gradient normals).
+- CPU dual-grid extraction per chunk — Naive Surface Nets and Dual Contouring (QEF), switchable — crack-free, gradient normals.
 - Regular mesh pipeline: depth, MSAA, directional shadows, PBR-lite materials.
 - Small test world visibly volumetric and smooth under the fixed camera.
 
@@ -395,7 +405,7 @@ When working in this repository, coding agents should:
 11. Add tests for coordinate conversion, chunk boundaries, field edits, SDF recompute correctness, and PLANE I/O.
 12. Profile before claiming a performance optimization is beneficial.
 13. Document public interfaces and non-obvious ownership/lifetime rules.
-14. Do not silently add camera rotation, zoom, raymarch/splat/cube render paths, raw OpenGL, or non-volumetric terrain. The render path is extracted Surface Nets meshes (§5.2).
+14. Do not silently add camera rotation, zoom, raymarch/splat/cube render paths, raw OpenGL, or non-volumetric terrain. The render path is extracted dual-grid meshes — Surface Nets or Dual Contouring (§5.2).
 15. If a requirement is ambiguous, state the assumption. Ask before making an irreversible architectural choice.
 16. Do not claim a feature is implemented unless it exists and has been verified.
 17. Declare UI (nodes, entities, widget layouts) in s7 scripts, not in C — see docs/gui.md. Layout lives in `editor/common.scm` (shared helpers: the `sector` macro), one `.scm` per node type (`editor/viewport.scm`, `editor/toolbar.scm`, …) using the `<prefix>-width/-height/-id/-anchors/-descriptor` convention, and the entry point `editor/init.scm` which calls `load-module`/`place-node` per node over the `field/field_s7.h` bindings. C hosts the interpreter, binds constants/primitives (including plugin sector type ids like `ST_VIEWPORT`), and only reads back the handles/UIDs the scripts publish; per-frame updates to widgets go through the same bindings (`set-text`, …), never per-frame Scheme evaluation.
@@ -430,7 +440,7 @@ These are not settled. Agents must not present guesses as established requiremen
 
 The first meaningful engine prototype demonstrates all of the following:
 
-- A fixed isometric view of a genuinely volumetric SDF field, rendered as extracted Surface Nets meshes (no raymarching, no cubes, no splats).
+- A fixed isometric view of a genuinely volumetric SDF field, rendered as extracted dual-grid meshes — Surface Nets or Dual Contouring (no raymarching, no cubes, no splats).
 - Cells small enough to support the intended organic pixel-like density.
 - A chunked field representation with maintained signed distance.
 - Field edits that visibly subtract and add volume, exposing real interiors.

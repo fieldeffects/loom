@@ -14,16 +14,18 @@
  | Button rows exactly fill the content width. No magic numbers.
  |
  | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..6 ADD/SUB radio,
- | 8 VIEW + mode label, 9 NORM slider, 10 SAVE/LOAD buttons.
+ | 8 VIEW + mode label, 9 NORM slider, 11..12 MESH radio, 13 SAVE/LOAD.
  |
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB — radio group 1: the active brush (draw / carve)
  |   BRUSH  — brush radius slider (world units)
- |   VIEW   — cycles the render views (surface nets / voxels / the debug
+ |   VIEW   — cycles the render views (surface / voxels / the debug
  |            modes); the current mode shows in the text right of the
  |            button: tb-mode-uid (the host updates it via
  |            field_set_text_data)
- |   NORM   — surface-nets normal gradient step h slider (cells)
+ |   NORM   — normal gradient step h slider (cells; both extractors)
+ |   SNETS / DCON — radio group 2: the iso-extractor (Naive Surface Nets
+ |            or Dual Contouring with QEF); switching queues a full remesh
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
  |   FPS / STATS — per-frame readout lines (the host sets them via
  |            field_set_text_data)
@@ -48,6 +50,10 @@
 (define tb-save-cap-uid  #x214)
 (define tb-load-cap-uid  #x215)
 (define tb-mode-uid      #x216)
+(define tb-snets-uid     #x217)
+(define tb-dcon-uid      #x218)
+(define tb-snets-label-uid #x219)
+(define tb-dcon-label-uid  #x21a)
 
 ;; Widest text line: TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px) = 248px,
 ;; named as a grid multiple (ui-u 124).
@@ -55,9 +61,9 @@
 ;; Content width = widest of the text lines and the label+slider+readout column.
 (define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w)))
 ;; Panel size from the rules: content width + side padding; height = top of
-;; the last row (SAVE/LOAD on ui-row 10) + button height + bottom padding.
+;; the last row (SAVE/LOAD on ui-row 13) + button height + bottom padding.
 (define toolbar-width  (+ ui-pad tb-content-w ui-pad))
-(define toolbar-height (+ (ui-row 10) ui-btn-h ui-pad))
+(define toolbar-height (+ (ui-row 13) ui-btn-h ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
 ;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
@@ -94,11 +100,16 @@
       ;; Row 8 — VIEW button + the current mode label, filling the content row.
       (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 8) tb-btn-w)
       (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 8) tb-btn-w))
-      ;; Row 9 — NORM: the surface-nets normal gradient step h (cells; label
-      ;; column + control column, like BRUSH). The host copies it into the
-      ;; extraction scratch (SNetsCtx) on every remesh.
+      ;; Row 9 — NORM: the normal gradient step h (cells; label column +
+      ;; control column, like BRUSH). The host copies it into the active
+      ;; extractor's scratch (SNetsCtx / DConCtx) on every remesh.
       (ui-label-slider toolbar-id tb-norm-label-uid tb-norm-uid "NORM" (ui-row 9)
                        ui-slider-w 0.5 0.1 2.0 0.05 0.01)
-      ;; Row 10 — SAVE / LOAD, filling the content row.
-      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 10) tb-btn-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 10) tb-btn-w))))
+      ;; Rows 11..12 — the extractor radio group 2 (the core enforces
+      ;; exclusivity): SNETS = Naive Surface Nets (default), DCON = Dual
+      ;; Contouring with QEF. The host switches on change (full remesh).
+      (ui-check-label toolbar-id tb-snets-uid tb-snets-label-uid "SNETS" ui-pad (ui-row 11) 2 1)
+      (ui-check-label toolbar-id tb-dcon-uid tb-dcon-label-uid "DCON" ui-pad (ui-row 12) 2 0)
+      ;; Row 13 — SAVE / LOAD, filling the content row.
+      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 13) tb-btn-w)
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 13) tb-btn-w))))

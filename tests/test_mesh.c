@@ -1,8 +1,9 @@
 /**
  * @file tests/test_mesh.c
  * @brief Data-level tests for the mesh slice: sparse SDF volume (editor/sfield.h),
- *        Naive Surface Nets extraction (editor/snets.h), chunk-border
- *        watertightness, determinism, and PLANE save/load round-trips.
+ *        both iso-extractors — Naive Surface Nets (editor/snets.h) and Dual
+ *        Contouring with QEF (editor/dcon.h) — chunk-border watertightness,
+ *        determinism, and PLANE save/load round-trips.
  *
  * Deliberately a SMALL translation unit (it does not include editor/editor.h)
  * so it compiles in seconds — the fast iteration loop for the core. The
@@ -13,6 +14,7 @@
  */
 #include "editor/sfield.h"
 #include "editor/snets.h"
+#include "editor/dcon.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -33,22 +35,31 @@ static int g_fail = 0;
 
 /* --- helpers ------------------------------------------------------------------ */
 
-/** @brief One mesh per chunk, parallel to f->chunks (indices are stable). */
+/** @brief The two switchable extractors (mirrors editor/editor.h EXT_*). */
+enum { EXT_SNETS = 0, EXT_DCON = 1 };
+
+/** @brief One mesh per chunk, parallel to f->chunks (indices are stable),
+ *         plus scratch for both extractors; remesh_dirty dispatches on mode. */
 typedef struct {
     SNMesh*   m;
     uint32_t  cap;
-    SNetsCtx  ctx;
+    int       mode;
+    SNetsCtx  sn;
+    DConCtx   dc;
 } MeshStore;
 
-static void mstore_init(MeshStore* s, uint32_t n) {
+static void mstore_init(MeshStore* s, uint32_t n, int mode) {
     memset(s, 0, sizeof(*s));
-    if (!snets_ctx_init(&s->ctx, n)) { fprintf(stderr, "ctx init failed\n"); exit(2); }
+    s->mode = mode;
+    if (!snets_ctx_init(&s->sn, n)) { fprintf(stderr, "snets ctx init failed\n"); exit(2); }
+    if (!dcon_ctx_init(&s->dc, n)) { fprintf(stderr, "dcon ctx init failed\n"); exit(2); }
 }
 
 static void mstore_free(MeshStore* s) {
     for (uint32_t i = 0; i < s->cap; ++i) free(s->m[i].v);
     free(s->m);
-    snets_ctx_free(&s->ctx);
+    snets_ctx_free(&s->sn);
+    dcon_ctx_free(&s->dc);
 }
 
 /** @brief Extract every dirty chunk once (the host's per-frame remesh). */
@@ -59,8 +70,12 @@ static void remesh_dirty(SField* f, MeshStore* s) {
         s->cap = f->chunk_count;
     }
     for (uint32_t i = 0; i < f->chunk_count; ++i)
-        if (f->chunks[i].dirty)
-            snets_extract(f, i, &s->ctx, &s->m[i]);
+        if (f->chunks[i].dirty) {
+            if (s->mode == EXT_DCON)
+                dcon_extract(f, i, &s->dc, &s->m[i]);
+            else
+                snets_extract(f, i, &s->sn, &s->m[i]);
+        }
 }
 
 /** @brief Extract everything (fresh scene). */
@@ -144,15 +159,15 @@ static void test_sdf_analytic(void) {
     sfield_free(&f);
 }
 
-static void test_single_chunk_extraction(void) {
-    printf("[snets] single-chunk sphere: smooth, outward-oriented, materials\n");
+static void test_single_chunk_extraction(int mode, const char* tag) {
+    printf("[%s] single-chunk sphere: smooth, outward-oriented, materials\n", tag);
     SField f;
     sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
     const SFCoord c = { 10, 10, 10 };
     const float r = 5.0f;
     sfield_brush_sphere(&f, c, r, 2, SFIELD_UNION);
     MeshStore s;
-    mstore_init(&s, f.chunk);
+    mstore_init(&s, f.chunk, mode);
     remesh_all(&f, &s);
     const uint64_t tris = total_tris(&f, &s);
     CHECK(tris > 200, "sphere mesh has triangles (%llu)", (unsigned long long)tris);
@@ -271,8 +286,8 @@ static uint64_t edge_hash(int64_t x0, int64_t y0, int64_t z0, int64_t x1, int64_
     return h;
 }
 
-static void test_multichunk_borders(void) {
-    printf("[snets] multi-chunk sphere at a chunk corner: watertight, no duplicates\n");
+static void test_multichunk_borders(int mode, const char* tag) {
+    printf("[%s] multi-chunk sphere at a chunk corner: watertight, no duplicates\n", tag);
     SField f;
     sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
     /* centre the sphere exactly at a chunk corner (32,32,32) so it crosses
@@ -281,7 +296,7 @@ static void test_multichunk_borders(void) {
     const float r = 9.0f;
     sfield_brush_sphere(&f, c, r, 1, SFIELD_UNION);
     MeshStore s;
-    mstore_init(&s, f.chunk);
+    mstore_init(&s, f.chunk, mode);
     remesh_all(&f, &s);
     CHECK(total_tris(&f, &s) > 400, "8-chunk sphere has geometry (%llu tris)",
           (unsigned long long)total_tris(&f, &s));
@@ -333,8 +348,8 @@ static void test_determinism_and_dirty(void) {
     sfield_scene_demo(&a, 20260101u);
     sfield_scene_demo(&b, 20260101u);
     MeshStore ma, mb;
-    mstore_init(&ma, a.chunk);
-    mstore_init(&mb, b.chunk);
+    mstore_init(&ma, a.chunk, EXT_SNETS);
+    mstore_init(&mb, b.chunk, EXT_SNETS);
     remesh_all(&a, &ma);
     remesh_all(&b, &mb);
     CHECK(a.chunk_count == b.chunk_count, "same chunk layout (%u)", a.chunk_count);
@@ -401,8 +416,8 @@ static void test_plane_roundtrip(void) {
     CHECK(sfield_save(&a, "test-save"), "save wrote .plane stacks (test-save/)");
 
     MeshStore ma, mb;
-    mstore_init(&ma, a.chunk);
-    mstore_init(&mb, b.chunk);
+    mstore_init(&ma, a.chunk, EXT_SNETS);
+    mstore_init(&mb, b.chunk, EXT_SNETS);
     remesh_all(&a, &ma);
     CHECK(sfield_load(&b, "test-save"), "load read the stacks back");
     remesh_all(&b, &mb);
@@ -459,8 +474,8 @@ static void test_terrain(void) {
 
     /* same seed -> byte-identical meshes */
     MeshStore ma, mb;
-    mstore_init(&ma, a.chunk);
-    mstore_init(&mb, b.chunk);
+    mstore_init(&ma, a.chunk, EXT_SNETS);
+    mstore_init(&mb, b.chunk, EXT_SNETS);
     remesh_all(&a, &ma);
     remesh_all(&b, &mb);
     bool meshes_same = a.chunk_count == b.chunk_count;
@@ -588,8 +603,8 @@ static uint32_t census_open_edges(const SField* f, const MeshStore* s, uint32_t*
 /* The reported glitch: after drawing (edit + partial dirty remesh), holes
  * appear at the border of the remeshed region. Reproduce at data level:
  * watertight census must stay at zero cracks after every partial remesh. */
-static void test_edit_border_cracks(void) {
-    printf("[snets] edits crossing chunk borders + partial remesh stay watertight\n");
+static void test_edit_border_cracks(int mode, const char* tag) {
+    printf("[%s] edits crossing chunk borders + partial remesh stay watertight\n", tag);
     SField f;
     sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
     sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);  /* corner sphere */
@@ -597,7 +612,7 @@ static void test_edit_border_cracks(void) {
      * is legitimately not watertight — edges there have no owner chunk) */
     sfield_brush_box(&f, (SFCoord){ 0, 0, 6 }, 40.0f, 40.0f, 4.0f, 1.0f, 2, SFIELD_UNION);
     MeshStore s;
-    mstore_init(&s, f.chunk);
+    mstore_init(&s, f.chunk, mode);
     remesh_all(&f, &s);
     uint32_t dups = 0;
     uint32_t cracks = census_open_edges(&f, &s, &dups);
@@ -628,16 +643,128 @@ static void test_edit_border_cracks(void) {
     sfield_free(&f);
 }
 
+/* --- Dual Contouring / QEF specifics ------------------------------------------ */
+
+/** @brief Distance from point p to the segment [a,b]. */
+static float seg_dist(float px, float py, float pz,
+                      float ax, float ay, float az,
+                      float bx, float by, float bz) {
+    const float ex = bx - ax, ey = by - ay, ez = bz - az;
+    const float l2 = ex * ex + ey * ey + ez * ez;
+    float t = l2 > 0.0f ? ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / l2 : 0.0f;
+    t = fminf(fmaxf(t, 0.0f), 1.0f);
+    const float dx = px - (ax + t * ex), dy = py - (ay + t * ey), dz = pz - (az + t * ez);
+    return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+/** @brief Min distance from any mesh vertex to the 12 edges of box [lo,hi]^3. */
+static float min_edge_dist(const SNMesh* m, float lo, float hi) {
+    float best = 1e30f;
+    /* the 12 edges: 4 per axis direction */
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, v = (a + 2) % 3;
+        for (int cu = 0; cu < 2; ++cu)
+            for (int cv = 0; cv < 2; ++cv) {
+                float p0[3] = { 0, 0, 0 }, p1[3] = { 0, 0, 0 };
+                p0[a] = p1[a] = 0.0f;   /* swept below */
+                const float cuv = cu ? hi : lo, cvv = cv ? hi : lo;
+                p0[u] = p1[u] = cuv;
+                p0[v] = p1[v] = cvv;
+                p0[a] = lo; p1[a] = hi;
+                for (uint32_t i = 0; i < m->vert_count; ++i) {
+                    const float d = seg_dist(m->v[i].px, m->v[i].py, m->v[i].pz,
+                                             p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+                    if (d < best) best = d;
+                }
+            }
+    }
+    return best;
+}
+
+/** @brief Analytic distance from a point to the surface of box [lo,hi]^3. */
+static float box_surface_dist(float px, float py, float pz, float lo, float hi) {
+    const float qx = fmaxf(fmaxf(lo - px, px - hi), 0.0f);
+    const float qy = fmaxf(fmaxf(lo - py, py - hi), 0.0f);
+    const float qz = fmaxf(fmaxf(lo - pz, pz - hi), 0.0f);
+    const float outside = sqrtf(qx * qx + qy * qy + qz * qz);
+    const float inside = fmaxf(fmaxf(fmaxf(lo - px, px - hi), fmaxf(lo - py, py - hi)), fmaxf(lo - pz, pz - hi));
+    return outside > 0.0f ? outside : inside;   /* negative inside */
+}
+
+static void test_dcon_qef_sharp_edges(void) {
+    printf("[dcon] QEF: sharp box edges, clamping, lambda=0 robustness\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    /* sharp (round=0) box spanning [12,20]^3 — QEF must reproduce the edges */
+    const SFCoord c = { 16, 16, 16 };
+    sfield_brush_box(&f, c, 4.0f, 4.0f, 4.0f, 0.0f, 3, SFIELD_UNION);
+    const float lo = 12.0f, hi = 20.0f;
+
+    MeshStore sd, ss;
+    mstore_init(&sd, f.chunk, EXT_DCON);
+    mstore_init(&ss, f.chunk, EXT_SNETS);
+    remesh_all(&f, &sd);
+    remesh_all(&f, &ss);
+
+    const int32_t ci = sfield_find_chunk(&f, (SFCoord){ 0, 0, 0 });
+    CHECK(ci >= 0, "box chunk found");
+    const SNMesh* md = &sd.m[ci];
+    const SNMesh* ms = &ss.m[ci];
+    CHECK(md->tri_count > 100 && md->tri_count < 20000,
+          "dcon box mesh sane (%u tris; snets %u)", md->tri_count, ms->tri_count);
+
+    /* all dcon vertices finite and clamped near the surface (each vertex
+     * lives in a dual cell straddling the surface -> within ~1 cell of it) */
+    bool finite = true, near = true;
+    for (uint32_t i = 0; i < md->vert_count; ++i) {
+        const SNVertex* v = &md->v[i];
+        if (!isfinite(v->px) || !isfinite(v->py) || !isfinite(v->pz) ||
+            !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) finite = false;
+        if (fabsf(box_surface_dist(v->px, v->py, v->pz, lo, hi)) > 1.0f) near = false;
+    }
+    CHECK(finite, "all dcon vertices/normals finite");
+    CHECK(near, "all dcon vertices within 1 cell of the box surface (clamp holds)");
+
+    /* the QEF discriminator: a dual cell straddling a sharp EDGE has crossing
+     * normals from both faces, so the QEF vertex lands ON the edge line,
+     * while the snets crossing-average sits ~0.2 cells inside the corner */
+    const float d_dcon = min_edge_dist(md, lo, hi);
+    const float d_snets = min_edge_dist(ms, lo, hi);
+    CHECK(d_dcon < 0.2f, "dcon reproduces a sharp edge (min vertex-edge dist %.4f)", d_dcon);
+    CHECK(d_snets > d_dcon + 0.1f,
+          "snets rounds the edge (min dist %.4f vs dcon %.4f)", d_snets, d_dcon);
+
+    /* lambda=0 (raw QEF, centroid fallback on singular systems) must stay finite */
+    sd.dc.lambda = 0.0f;
+    for (uint32_t i = 0; i < f.chunk_count; ++i) f.chunks[i].dirty = true;
+    remesh_dirty(&f, &sd);
+    bool finite0 = true;
+    for (uint32_t i = 0; i < sd.cap; ++i)
+        for (uint32_t v = 0; v < sd.m[i].vert_count; ++v) {
+            const SNVertex* sv = &sd.m[i].v[v];
+            if (!isfinite(sv->px) || !isfinite(sv->py) || !isfinite(sv->pz)) finite0 = false;
+        }
+    CHECK(finite0, "lambda=0 raw QEF still finite (fallback path works)");
+
+    mstore_free(&sd);
+    mstore_free(&ss);
+    sfield_free(&f);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);   /* crash bisect: never lose output */
     test_volume_basic();
     test_sdf_analytic();
-    test_single_chunk_extraction();
-    test_multichunk_borders();
+    test_single_chunk_extraction(EXT_SNETS, "snets");
+    test_single_chunk_extraction(EXT_DCON,  "dcon ");
+    test_multichunk_borders(EXT_SNETS, "snets");
+    test_multichunk_borders(EXT_DCON,  "dcon ");
+    test_dcon_qef_sharp_edges();
     test_determinism_and_dirty();
     test_plane_roundtrip();
     test_terrain();
-    test_edit_border_cracks();
+    test_edit_border_cracks(EXT_SNETS, "snets");
+    test_edit_border_cracks(EXT_DCON,  "dcon ");
     printf("[loom-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail > 100 ? 100 : g_fail;
 }

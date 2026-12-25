@@ -2,16 +2,18 @@
 
 A vertical slice replacing the editor's render path with **extracted triangle
 meshes**: a sparse, editable signed-distance volume as the authoritative
-world, CPU **Naive Surface Nets** extraction into per-chunk meshes, and a
-regular mesh renderer (lighting, shadows, materials, debug views). The volume
-remains the sole source of truth for physics and picking; meshes are derived,
-rebuildable render caches.
+world, CPU dual-grid extraction into per-chunk meshes (**Naive Surface Nets**
+or **Dual Contouring with QEF**, switchable at runtime), and a regular mesh
+renderer (lighting, shadows, materials, debug views). The volume remains the
+sole source of truth for physics and picking; meshes are derived, rebuildable
+render caches.
 
 ```
 sparse SDF volume (editor/sfield.h)
         │  brush edits (union / subtract / paint), SDF maintained per edit
         ▼
-Naive Surface Nets (editor/snets.h) — per dirty chunk, ≤1 remesh/frame
+extractor: editor/snets.h (Surface Nets, default) or editor/dcon.h (DC+QEF)
+        │  per dirty chunk, ≤1 remesh/frame; switch = full remesh
         │  position + gradient normal + material, crack-free across chunks
         ▼
 mesh render path
@@ -37,18 +39,30 @@ A chunk is 196 KB (`32³ × 6 B`). Unallocated space reads as `+64` (pure
 empty). Chunk indices are stable (chunks are never removed), so meshes and
 GPU buffers live in parallel arrays.
 
-**Meshes** (`editor/snets.h`) — one `SNMesh` per chunk: a non-indexed
-triangle soup of 28-byte vertices `{pos3f, normal3f, mat u32}` (6 vertices per
-quad; per-quad materials need no index buffer or provoking-vertex support).
-Empty and fully-solid chunks produce no geometry.
+**Meshes** (`editor/snets.h` defines the shared format) — one `SNMesh` per
+chunk: a non-indexed triangle soup of 28-byte vertices `{pos3f, normal3f,
+mat u32}` (6 vertices per quad; per-quad materials need no index buffer or
+provoking-vertex support). Empty and fully-solid chunks produce no geometry.
 
-## Meshing flow (Naive Surface Nets)
+## Meshing flow (Surface Nets / Dual Contouring)
 
-Extraction samples cell **centres** (cell `(x,y,z)` → point `(+½,+½,+½)`):
+Two CPU extractors share one contract — `extract(SField*, chunk, ctx,
+SNMesh*)` — and are switchable at runtime (toolbar **MESH** radio
+SNETS/DCON, `LOOM_MESHER=dcon` for headless, `editor_set_extractor` in C;
+`loom --bench` times both). Switching marks every chunk dirty for a full
+remesh; the render path never notices. Extraction samples cell **centres**
+(cell `(x,y,z)` → point `(+½,+½,+½)`):
 
 - A **dual cell** is a 2×2×2 block of samples; when its 8 samples straddle
-  iso-zero it gets one vertex at the average of its 12-edge zero-crossings
-  (linear interpolation — smooth silhouettes, no stair-steps).
+  iso-zero it gets one vertex:
+  - **Surface Nets** (`editor/snets.h`): the average of its 12-edge
+    zero-crossings (linear interpolation — smooth silhouettes, no
+    stair-steps).
+  - **Dual Contouring** (`editor/dcon.h`): the QEF minimiser
+    `min Σ (nᵢ·(x−pᵢ))²` over the edge crossings (pᵢ, with nᵢ the field
+    gradient at pᵢ), Tikhonov-regularised toward the crossing centroid and
+    clamped into the dual cell — sharp edges/corners are reproduced where
+    snets rounds them.
 - A **primal edge** (two adjacent samples along an axis) that straddles
   iso-zero emits one **quad** joining the 4 dual vertices around it. Winding
   flips by the sign of the first sample, so front faces point out of the
@@ -57,7 +71,10 @@ Extraction samples cell **centres** (cell `(x,y,z)` → point `(+½,+½,+½)`):
   edges whose *first sample cell* it owns — every edge has exactly one owner,
   and border vertices are recomputed from identical world samples by identical
   code on both sides, so they are **bitwise identical**: no cracks, no normal
-  seams, no duplicated quads. Verified by the 8-chunk watertightness test
+  seams, no duplicated quads. (DC samples its QEF gradients in world-exact
+  integer+fraction coordinates precisely so this holds — a chunk-local float
+  coordinate loses low fraction bits to rounding and opens ~1e-5 cracks.)
+  Verified by the 8-chunk watertightness test for BOTH extractors
   (`tests/test_mesh.c`: every edge of the union mesh appears exactly twice).
 - **Halo**: extraction reads a 2-cell halo — one cell feeds geometry, the
   second feeds per-vertex normal gradients so central differences at border
@@ -266,7 +283,8 @@ lines (`[editor] startup`, `[mesh] GPU path ready…`, `[mesh] probe: …`).
 
 ```
 editor/sfield.h     authoritative sparse SDF volume (+ brushes, scene, PLANE IO)
-editor/snets.h      CPU Naive Surface Nets extraction
+editor/snets.h      CPU Naive Surface Nets extraction (+ the shared SNMesh format)
+editor/dcon.h       CPU Dual Contouring with QEF extraction (switchable with snets)
 editor/meshsw.h     shared camera math + software raster + mesh picking
 editor/mesh_gpu.h   Vulkan mesh render path (Vulkan builds only)
 editor/viewport.h   viewport plugin: view transform, grid, SDF slice, hover

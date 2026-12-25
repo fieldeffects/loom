@@ -36,6 +36,8 @@
 (define editor-fps-uid      tb-fps-uid)
 (define editor-add-uid      tb-add-uid)
 (define editor-sub-uid      tb-sub-uid)
+(define editor-snets-uid    tb-snets-uid)
+(define editor-dcon-uid     tb-dcon-uid)
 (define editor-brush-uid     tb-brush-uid)
 (define editor-view-uid      tb-view-uid)
 (define editor-mode-uid      tb-mode-uid)

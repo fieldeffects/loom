@@ -7,9 +7,10 @@
  * z = 0 ground grid, the SDF-slice debug overlay and the hover marker.
  *
  * The WORLD ITSELF is no longer drawn here: the authoritative volume
- * (editor/sfield.h) is extracted to triangle meshes (editor/snets.h) and
- * rendered either on the GPU (editor/mesh_gpu.h, Vulkan) or, as a fallback,
- * by the software rasteriser (editor/meshsw.h) into this node's NG layer.
+ * (editor/sfield.h) is extracted to triangle meshes (editor/snets.h or
+ * editor/dcon.h, switchable) and rendered either on the GPU
+ * (editor/mesh_gpu.h, Vulkan) or, as a fallback, by the software rasteriser
+ * (editor/meshsw.h) into this node's NG layer.
  * Both paths share the camera rows derived in meshsw.h.
  *
  * Isometric projection (AGENTS.md 5.1; scales aliased from the canonical

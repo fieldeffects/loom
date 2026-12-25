@@ -17,8 +17,10 @@
  *     manifold/ submodule): manifest.scm + cropped PLANE layers.
  *   - Editing is brush stamps driven by the toolbar (ADD/SUB radio,
  *     radius + material sliders) applied at the picked surface point.
- *   - Dirty chunks are re-extracted (CPU Naive Surface Nets,
- *     editor/snets.h) AT MOST ONCE PER FRAME per chunk; only changed mesh
+ *   - Dirty chunks are re-extracted AT MOST ONCE PER FRAME per chunk by the
+ *     active iso-extractor — CPU Naive Surface Nets (editor/snets.h,
+ *     default) or CPU Dual Contouring with QEF (editor/dcon.h), switchable
+ *     at runtime (toolbar MESH radio / LOOM_MESHER); only changed mesh
  *     buffers are uploaded.
  *   - Rendering: on Vulkan (editor/mesh_gpu.h) the meshes render through
  *     the mesh pipeline (MSAA + depth + shadow map + PBR-lite + debug
@@ -50,6 +52,7 @@
 #include "../field/field_s7.h"
 #include "sfield.h"
 #include "snets.h"
+#include "dcon.h"
 #include "viewport.h"
 #include "meshsw.h"
 #include "manifold_io.h"  /* .manifold save/load (manifold/ submodule format) */
@@ -74,6 +77,16 @@
  *         whose nearest cell centre is ~0.87 away), so they would stamp
  *         nothing. The BRUSH slider's min in toolbar.scm is this value. */
 #define EDITOR_BRUSH_RADIUS_MIN 1.0f
+
+/** @brief Iso-surface extractors. Both produce the same per-chunk SNMesh
+ *         triangle soup over the same dirty-chunk schedule, so the whole
+ *         downstream (upload, raster, picking, shaders) is shared. The
+ *         active one is switchable at runtime (toolbar MESH radio,
+ *         LOOM_MESHER=dcon); a switch marks every chunk dirty. */
+enum {
+    EXT_SNETS = 0,   ///< CPU Naive Surface Nets (editor/snets.h) — default
+    EXT_DCON  = 1,   ///< CPU Dual Contouring with QEF (editor/dcon.h)
+};
 
 /* The editor layout, declared in s7 and evaluated by editor_build_ui:
  *   common.scm   — shared helpers (sector macro, …)
@@ -141,8 +154,9 @@ typedef struct {
     Entity*     fps_box;
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
+    Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
     Entity*     brush_slider;
-    Entity*     norm_slider;                ///< surface-nets gradient step h slider
+    Entity*     norm_slider;                ///< gradient step h slider (shared by both extractors)
     Entity*     view_btn, *save_btn, *load_btn;
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
     bool        view_btn_was, save_btn_was, load_btn_was;
@@ -179,7 +193,9 @@ typedef struct {
 
     /* the authoritative world + derived render caches */
     SField      world;
-    SNetsCtx    snctx;             ///< extraction scratch (reused per chunk)
+    SNetsCtx    snctx;             ///< snets extraction scratch (reused per chunk)
+    DConCtx     dconctx;           ///< dual-contouring extraction scratch
+    int         extractor;         ///< active extractor (EXT_*); a switch = full remesh
     SNMesh*     meshes;            ///< per-chunk extracted meshes (index-stable)
     uint32_t    mesh_cap;
 
@@ -189,8 +205,8 @@ typedef struct {
     float       brush_radius;
     uint8_t     brush_material;
     SFieldOp    brush_op;
-    float       snets_iso;      ///< iso level slider value (solid = sdf < iso)
-    float       snets_h;        ///< normal gradient step slider value
+    float       snets_iso;      ///< iso level (solid = sdf < iso); shared by both extractors
+    float       snets_h;        ///< normal gradient step h; shared by both extractors
 
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
@@ -421,6 +437,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
     ed->add_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-add-uid"));
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
+    ed->snets_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-snets-uid"));
+    ed->dcon_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-dcon-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
@@ -459,7 +477,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->light_sel = -1;
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
-        !ed->add_box || !ed->sub_box || !ed->brush_slider || !ed->norm_slider ||
+        !ed->add_box || !ed->sub_box || !ed->snets_box || !ed->dcon_box ||
+        !ed->brush_slider || !ed->norm_slider ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
@@ -500,6 +519,22 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
  *        is generated (bench/headless); the interactive window starts on an
  *        EMPTY grid — terrain is generated on demand via the GEN button.
  */
+/**
+ * @brief Switch the active iso-extractor (EXT_SNETS / EXT_DCON). Marks every
+ *        chunk dirty so the next per-frame remesh rebuilds all meshes with
+ *        the new algorithm; the mesh array and the downstream render path
+ *        are extractor-agnostic.
+ */
+static void editor_set_extractor(Editor* restrict ed, int mode) {
+    if (mode == ed->extractor) return;
+    ed->extractor = mode;
+    for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+        ed->world.chunks[i].dirty = true;
+    ed->field->repaint = true;
+    fprintf(stderr, "[editor] extractor: %s (full remesh queued)\n",
+            mode == EXT_DCON ? "DUAL CONTOURING (QEF)" : "NAIVE SURFACE NETS");
+}
+
 static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     auto ext = (Viewport*)ed->viewport->extension;
     sfield_init(&ed->world, 32,
@@ -509,10 +544,20 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
         fprintf(stderr, "[editor] extraction scratch alloc failed\n");
         exit(1);
     }
-    /* surface-nets tunable defaults (match the toolbar sliders' dv) */
+    if (!dcon_ctx_init(&ed->dconctx, ed->world.chunk)) {
+        fprintf(stderr, "[editor] dcon scratch alloc failed\n");
+        exit(1);
+    }
+    /* extractor tunable defaults (match the toolbar sliders' dv) */
     ed->snets_iso = 0.0f;
     ed->snets_h   = 0.5f;
+    ed->extractor = EXT_SNETS;
     if (seed_demo) sfield_scene_demo(&ed->world, 20260101u);
+    /* LOOM_MESHER=dcon starts on the dual-contouring extractor (headless/tests) */
+    {
+        const char* ms = getenv("LOOM_MESHER");
+        if (ms && strcmp(ms, "dcon") == 0) editor_set_extractor(ed, EXT_DCON);
+    }
     ed->field->repaint = true;   /* draw the freshly built scene without input */
 }
 
@@ -564,15 +609,21 @@ static void editor_meshes_sync(Editor* restrict ed) {
  */
 static void editor_remesh_dirty(Editor* restrict ed) {
     editor_meshes_sync(ed);
-    /* push the toolbar tunables into the extraction scratch */
-    ed->snctx.iso = ed->snets_iso;
-    ed->snctx.h   = ed->snets_h;
+    /* push the toolbar tunables into the extraction scratch (both extractors
+     * share the iso level and the normal gradient step) */
+    ed->snctx.iso   = ed->snets_iso;
+    ed->snctx.h     = ed->snets_h;
+    ed->dconctx.iso = ed->snets_iso;
+    ed->dconctx.h   = ed->snets_h;
     uint32_t dirty = 0;
     double t0 = editor_now_dbg();
     for (uint32_t i = 0; i < ed->world.chunk_count; ++i) {
         if (!ed->world.chunks[i].dirty) continue;
         ++dirty;
-        snets_extract(&ed->world, i, &ed->snctx, &ed->meshes[i]);
+        if (ed->extractor == EXT_DCON)
+            dcon_extract(&ed->world, i, &ed->dconctx, &ed->meshes[i]);
+        else
+            snets_extract(&ed->world, i, &ed->snctx, &ed->meshes[i]);
     }
     if (dirty) {
         const double ms = (editor_now_dbg() - t0) * 1e3;
@@ -666,6 +717,13 @@ static void editor_sync_readouts(const Node* restrict node);   /* defined with t
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
+    /* MESH radio (group 2): SNETS (default) / DCON — a change queues a full
+     * remesh with the new extractor via editor_set_extractor */
+    if (ed->snets_box || ed->dcon_box) {
+        const int want = (ed->dcon_box && ed->dcon_box->value[CP_COARSE] > 0.5f)
+                         ? EXT_DCON : EXT_SNETS;
+        if (want != ed->extractor) editor_set_extractor(ed, want);
+    }
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
@@ -2018,6 +2076,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     snets_ctx_free(&ed.snctx);
+    dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
@@ -2050,6 +2109,35 @@ static double editor_now_dbg(void) {
 #endif
 }
 
+/* Cold full-scene extraction + dirty single-stamp remesh timings for the
+ * currently active extractor (the caller sets ed.extractor). */
+static void editor_bench_remesh(Editor* restrict ed, const char* tag) {
+    const int N = 30;
+    /* cold: full-scene extraction */
+    {
+        const double t0 = editor_now_dbg();
+        for (uint32_t i = 0; i < ed->world.chunk_count; ++i) ed->world.chunks[i].dirty = true;
+        editor_remesh_dirty(ed);
+        printf("[bench] %s cold extract : %8.2f ms  (%u chunks, %llu tris)\n",
+               tag, (editor_now_dbg() - t0) * 1e3, ed->world.chunk_count,
+               (unsigned long long)ed->tri_count);
+    }
+    /* dirty: one brush stamp -> remesh (the interactive editing cost) */
+    {
+        double ms = 0;
+        uint32_t dirty = 0;
+        for (int i = 0; i < N; ++i) {
+            sfield_brush_sphere(&ed->world, (SFCoord){ 3 * i, 0, 14 }, 2.5f, 1, SFIELD_SUBTRACT);
+            const double t0 = editor_now_dbg();
+            editor_remesh_dirty(ed);
+            ms += (editor_now_dbg() - t0) * 1e3;
+            dirty += ed->dirty_last;
+        }
+        printf("[bench] %s dirty remesh : %8.2f ms/frame avg over %d  (dirty avg %.1f chunks)\n",
+               tag, ms / N, N, (double)dirty / N);
+    }
+}
+
 static int editor_bench(uint32_t w, uint32_t h) {
     Editor ed;
     memset(&ed, 0, sizeof(ed));
@@ -2062,32 +2150,14 @@ static int editor_bench(uint32_t w, uint32_t h) {
     editor_build_ui(&ed, w, h);
     editor_world_init(&ed, true);
     editor_meshes_sync(&ed);
-    const int N = 30;
 
-    /* cold: full-scene extraction */
-    {
-        double ms = 0;
-        const double t0 = editor_now_dbg();
-        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
-        editor_remesh_dirty(&ed);
-        ms = (editor_now_dbg() - t0) * 1e3;
-        printf("[bench] cold extract : %8.2f ms  (%u chunks, %llu tris)\n",
-               ms, ed.world.chunk_count, (unsigned long long)ed.tri_count);
-    }
-    /* dirty: one brush stamp -> remesh (the interactive editing cost) */
-    {
-        double ms = 0;
-        uint32_t dirty = 0;
-        for (int i = 0; i < N; ++i) {
-            sfield_brush_sphere(&ed.world, (SFCoord){ 3 * i, 0, 14 }, 2.5f, 1, SFIELD_SUBTRACT);
-            const double t0 = editor_now_dbg();
-            editor_remesh_dirty(&ed);
-            ms += (editor_now_dbg() - t0) * 1e3;
-            dirty += ed.dirty_last;
-        }
-        printf("[bench] dirty remesh : %8.2f ms/frame avg over %d  (dirty avg %.1f chunks)\n",
-               ms / N, N, (double)dirty / N);
-    }
+    /* both extractors, each on a freshly seeded demo scene */
+    editor_bench_remesh(&ed, "snets");
+    editor_set_extractor(&ed, EXT_DCON);
+    sfield_clear(&ed.world);
+    sfield_scene_demo(&ed.world, 20260101u);
+    editor_bench_remesh(&ed, "dcon ");
+    editor_set_extractor(&ed, EXT_SNETS);
     /* software raster fallback (the headless/OpenGL render path) */
     {
         EditorCam cam;
@@ -2114,6 +2184,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     snets_ctx_free(&ed.snctx);
+    dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
@@ -2380,6 +2451,42 @@ static int editor_headless(uint32_t w, uint32_t h) {
     CHECK(ed.dirty_last == ed.world.chunk_count, "remesh consumed the whole dirty set (%u/%u)",
           ed.dirty_last, ed.world.chunk_count);
 
+    /* extractor switch: both algorithms must extract the demo scene, the
+     * switch must queue a full remesh, and dcon vertices must be finite
+     * (QEF must never blow up) */
+    {
+        const int ext0 = ed.extractor;   /* LOOM_MESHER may start on dcon */
+        editor_set_extractor(&ed, EXT_SNETS);   /* normalise for the switch test */
+        editor_remesh_dirty(&ed);
+        editor_set_extractor(&ed, EXT_DCON);
+        uint32_t dirty = 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) dirty += ed.world.chunks[i].dirty;
+        CHECK(dirty == ed.world.chunk_count,
+              "switching extractor marks every chunk dirty (%u/%u)", dirty, ed.world.chunk_count);
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "dcon extracted the demo scene (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        bool finite = ed.mesh_cap >= ed.world.chunk_count;
+        for (uint32_t i = 0; finite && i < ed.world.chunk_count; ++i) {
+            const SNMesh* m = &ed.meshes[i];
+            for (uint32_t v = 0; v < m->vert_count; ++v) {
+                const SNVertex* sv = &m->v[v];
+                if (!isfinite(sv->px) || !isfinite(sv->py) || !isfinite(sv->pz) ||
+                    !isfinite(sv->nx) || !isfinite(sv->ny) || !isfinite(sv->nz)) {
+                    finite = false;
+                    break;
+                }
+            }
+        }
+        CHECK(finite, "dcon vertices/normals all finite (no QEF blow-up)");
+        editor_set_extractor(&ed, EXT_SNETS);
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "switched back to snets (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        editor_set_extractor(&ed, ext0);   /* restore the startup extractor */
+        editor_remesh_dirty(&ed);
+    }
+
     /* brush through the screen-pick path: click the hill top (project a
      * world point on the hill to the screen, stamp SUB there) */
     {
@@ -2462,6 +2569,28 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.sub_box->value[CP_COARSE] = 0.0f;
         editor_poll_toolbar(&ed);
         CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
+    }
+
+    /* radio group 2 (MESH): DCON checkbox on -> the extractor switches and
+     * every chunk is marked dirty for a full remesh */
+    {
+        const int ext0 = ed.extractor;
+        ed.snets_box->value[CP_COARSE] = 0.0f;
+        ed.dcon_box->value[CP_COARSE] = 1.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.extractor == EXT_DCON, "toolbar MESH radio switches to DCON");
+        uint32_t dirty = 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) dirty += ed.world.chunks[i].dirty;
+        CHECK(dirty == ed.world.chunk_count, "extractor switch dirties all chunks (%u/%u)",
+              dirty, ed.world.chunk_count);
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "dcon remesh via radio (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.snets_box->value[CP_COARSE] = 1.0f;
+        ed.dcon_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.extractor == ext0, "and back to the previous extractor (%d)", ext0);
+        editor_remesh_dirty(&ed);
     }
 
     /* BRUSH slider: values below the minimal usable radius clamp to it (the
@@ -3255,9 +3384,14 @@ static int editor_headless(uint32_t w, uint32_t h) {
             field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                    ed.points[0].z, &msx, &msy);
             const int px = (int)msx, py = (int)msy;
-            /* away from the marker and from the panels (toolbar top-left is
-             * ~264x166 at the margin, terragen top-right, lights bottom-right) */
-            const int farx = px > 640 ? 200 : 900, fary = 260;
+            /* away from the marker and from the panels (toolbar top-left,
+             * terragen top-right, lights bottom-right): derive the drag row
+             * from the toolbar's actual bottom so layout growth (extra rows
+             * in toolbar.scm) can never cover the drag target */
+            const Node* tb = ed.stats_box ? ed.stats_box->parent : nullptr;
+            const int tb_bottom = tb ? tb->at[0].bounds.b : 0;
+            const int farx = px > 640 ? 200 : 900;
+            const int fary = tb_bottom + 60 > 260 ? tb_bottom + 60 : 260;
             const uint64_t rev0 = ed.world.revision;
             editor_press(&ed, px, py, RMB, 0);
             CHECK(ed.light_sel == 0 && ed.drag_mode == DRAG_NONE && ed.world.revision == rev0,
@@ -3321,6 +3455,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     free(g_sw_zbuf);
     g_sw_zbuf = nullptr;
     snets_ctx_free(&ed.snctx);
+    dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
