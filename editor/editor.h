@@ -615,6 +615,7 @@ static void editor_remesh_dirty(Editor* restrict ed) {
     ed->snctx.h     = ed->snets_h;
     ed->dconctx.iso = ed->snets_iso;
     ed->dconctx.h   = ed->snets_h;
+    ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);   /* keep marking in sync with NORM */
     uint32_t dirty = 0;
     double t0 = editor_now_dbg();
     for (uint32_t i = 0; i < ed->world.chunk_count; ++i) {
@@ -732,6 +733,10 @@ static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->norm_slider) {
         const float v = ed->norm_slider->value[CP_COARSE] + ed->norm_slider->value[CP_FINE];
         ed->snets_h = v < 0.1f ? 0.1f : (v > 2.0f ? 2.0f : v);       /* cells */
+        /* extraction reads up to 2+ceil(h) cells beyond a chunk (halo copy +
+         * gradient step), so the dirty marking must reach that far or
+         * un-remeshed neighbours keep stale border vertices (gaps) */
+        ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);
     }
     auto ext = (Viewport*)ed->viewport->extension;
     if (ed->view_btn) {
@@ -2831,6 +2836,14 @@ static int editor_headless(uint32_t w, uint32_t h) {
 
     /* the visual capture: full scene through the software path -> PPM */
     {
+        /* LOOM_TEST_GEN=1: replace the demo scene with generated terrain
+         * before the capture, so the PPM shows the terragen output */
+        if (getenv("LOOM_TEST_GEN")) {
+            editor_generate_terrain(&ed);
+            editor_remesh_dirty(&ed);
+            printf("[headless] LOOM_TEST_GEN: terrain generated (%llu tris)\n",
+                   (unsigned long long)ed.tri_count);
+        }
         ed.field->repaint = true;
         field_draw_scene(ed.field);
         /* glyph vertical centering, measured on the rendered TL layer: the
@@ -2937,7 +2950,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
         for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && floor_solid; y += 7)
             for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && floor_solid; x += 7)
                 if (sfield_get_sdf(&ed.world, x, y, ed.world.bmin.z) >= 0.0f) floor_solid = false;
-        CHECK(floor_solid, "GENERATE terrain covers the workspace floor");
+        CHECK(floor_solid, "GENERATE terrain covers the whole workspace floor (grid xy size)");
         /* max height respected: with maxh=14 nothing is solid at z >= 18 */
         bool high_empty = true;
         for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && high_empty; y += 3)

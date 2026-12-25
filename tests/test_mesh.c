@@ -495,12 +495,13 @@ static void test_terrain(void) {
                 if (sfield_get_sdf(&a, x, y, z) != sfield_get_sdf(&c, x, y, z)) diff = true;
     CHECK(diff, "different seed -> different terrain");
 
-    /* coverage: floor solid everywhere, top slice empty */
+    /* coverage: terrain spans the full grid xy — floor solid everywhere
+     * (same xy size as the ground grid, no border margin), top slice empty */
     bool floor_solid = true;
     for (int32_t y = bmin.y; y < bmax.y && floor_solid; ++y)
         for (int32_t x = bmin.x; x < bmax.x && floor_solid; ++x)
             if (sfield_get_sdf(&a, x, y, bmin.z) >= 0.0f) floor_solid = false;
-    CHECK(floor_solid, "terrain covers the whole workspace floor");
+    CHECK(floor_solid, "terrain covers the whole workspace floor (grid xy size)");
     bool top_empty = true;
     for (int32_t y = bmin.y; y < bmax.y && top_empty; ++y)
         for (int32_t x = bmin.x; x < bmax.x && top_empty; ++x)
@@ -518,6 +519,21 @@ static void test_terrain(void) {
         for (int32_t x = bmin.x; x < bmax.x && d_floor; ++x)
             if (sfield_get_sdf(&d, x, y, bmin.z) >= 0.0f) d_floor = false;
     CHECK(d_floor, "max_height=8 still covers the floor");
+
+    /* the outermost column (dist 0 from the grid edge) keeps the full noise
+     * height — no border margin. Checked on d (rocks=0) so no boulder can
+     * perturb the column. */
+    {
+        const int32_t z0 = bmin.z;
+        const int32_t ix = bmin.x, iy = bmin.y;
+        int32_t top_border = -1;
+        for (int32_t z = bmax.z - 1; z >= z0; --z)
+            if (sfield_get_sdf(&d, ix, iy, z) < 0.0f) { top_border = z; break; }
+        const float h = sfield_terrain_h(777u, (float)ix + 0.5f, (float)iy + 0.5f, 18.0f, 8.0f);
+        const int32_t want = (int32_t)floorf(h) > bmax.z - 2 ? bmax.z - 2 : (int32_t)floorf(h);
+        CHECK(top_border == want, "border column keeps the full noise height, no margin (top z=%d want %d)",
+              top_border, want);
+    }
 
     /* uniform material: every solid cell of the terrain carries tp.material */
     bool uniform = true;
@@ -751,6 +767,96 @@ static void test_dcon_qef_sharp_edges(void) {
     sfield_free(&f);
 }
 
+/* A slab filling the WHOLE workspace xy (grid-sized terrain footprint) must
+ * mesh with NO vertical side faces at the workspace boundary planes — the
+ * camera-facing "walls". (The far-side boundary edges are unowned, so they
+ * never produced faces; the near-side ones are now culled in extraction.) */
+static void test_boundary_no_side_faces(int mode, const char* tag) {
+    printf("[%s] full-grid slab: no vertical faces at the workspace boundary\n", tag);
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 48 });
+    /* box spanning the entire workspace xy: cells [-64,63] in x/y, z [0,10] */
+    sfield_brush_box(&f, (SFCoord){ 0, 0, 5 }, 64.0f, 64.0f, 5.0f, 0.0f, 2, SFIELD_UNION);
+    MeshStore s;
+    mstore_init(&s, f.chunk, mode);
+    remesh_all(&f, &s);
+    CHECK(total_tris(&f, &s) > 1000, "full-grid slab has a mesh (%llu tris)",
+          (unsigned long long)total_tris(&f, &s));
+
+    uint32_t wall_tris = 0, top_tris = 0;
+    const float topz = 10.0f;   /* the slab's top face plane */
+    for (uint32_t ci = 0; ci < f.chunk_count; ++ci) {
+        const SNMesh* m = &s.m[ci];
+        for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
+            const SNVertex* a = &m->v[i];
+            const SNVertex* b = &m->v[i + 1];
+            const SNVertex* c = &m->v[i + 2];
+            const float cx = (a->px + b->px + c->px) / 3.0f;
+            const float cy = (a->py + b->py + c->py) / 3.0f;
+            const float cz = (a->pz + b->pz + c->pz) / 3.0f;
+            /* a boundary wall quad lies IN the boundary plane: all vertices
+             * within 0.75 of it. Top-face border quads also touch the plane
+             * but sit at the top (cz ~ topz) — exclude them by requiring the
+             * triangle below the top band (dcon QEF quads are non-planar, so
+             * classifying by normal alone would misfire there). */
+            const float mnx = fminf(a->px, fminf(b->px, c->px));
+            const float mny = fminf(a->py, fminf(b->py, c->py));
+            const float mxx = fmaxf(a->px, fmaxf(b->px, c->px));
+            const float mxy = fmaxf(a->py, fmaxf(b->py, c->py));
+            if (cz > topz - 1.5f) { ++top_tris; continue; }
+            if ((mxx > f.bmax.x - 0.75f && mnx > f.bmax.x - 1.75f) ||
+                (mnx < f.bmin.x + 0.75f && mxx < f.bmin.x + 1.75f) ||
+                (mxy > f.bmax.y - 0.75f && mny > f.bmax.y - 1.75f) ||
+                (mny < f.bmin.y + 0.75f && mxy < f.bmin.y + 1.75f))
+                ++wall_tris;
+        }
+    }
+    CHECK(top_tris > 100, "top surface present (%u tris)", top_tris);
+    CHECK(wall_tris == 0, "no vertical side faces at the grid boundary (%u wall tris)", wall_tris);
+    mstore_free(&s);
+    sfield_free(&f);
+}
+
+/* Regression: at NORM h=2 the extractor's gradient reads reach ~2+ceil(h)=4
+ * cells beyond a chunk, past the 2-cell halo. Two things must hold:
+ *  1. border sampling stays chunk-independent (out-of-halo cells read the
+ *     authoritative field) -> full remesh at h=2 is still watertight;
+ *  2. sfield_mark_dirty's halo covers the read range -> an edit whose AABB
+ *     reaches only the extended read range still re-extracts the neighbour
+ *     chunk, so no stale-border gaps appear after partial remeshes. */
+static void test_border_cracks_high_h(int mode, const char* tag) {
+    printf("[%s] high-NORM (h=2): dirty halo covers the gradient read range\n", tag);
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 48 });
+    f.dirty_halo = 4;   /* 2 + ceil(2) */
+    sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);
+    sfield_brush_box(&f, (SFCoord){ 0, 0, 6 }, 40.0f, 40.0f, 4.0f, 1.0f, 2, SFIELD_UNION);
+    MeshStore s;
+    mstore_init(&s, f.chunk, mode);
+    if (mode == EXT_DCON) s.dc.h = 2.0f; else s.sn.h = 2.0f;
+    remesh_all(&f, &s);
+    uint32_t dups = 0;
+    uint32_t cracks = census_open_edges(&f, &s, &dups);
+    CHECK(cracks == 0, "full remesh at h=2 watertight (%u cracks, %u dups)", cracks, dups);
+
+    /* stamp just past the x=32 border: its AABB [34,46] does NOT touch chunk
+     * A's +-1 halo, but at h=2 chunk A's border vertices read cells up to ~35 */
+    const int32_t ca = sfield_find_chunk(&f, (SFCoord){ 0, 0, 0 });
+    CHECK(ca >= 0, "border chunk A allocated");
+    sfield_brush_sphere(&f, (SFCoord){ 40, 8, 12 }, 4.0f, 1, SFIELD_UNION);
+    CHECK(f.chunks[ca].dirty,
+          "edit beyond the border marks neighbour chunk A (dirty_halo=%d)", f.dirty_halo);
+    remesh_dirty(&f, &s);
+    cracks = census_open_edges(&f, &s, &dups);
+    CHECK(cracks == 0, "UNION past border at h=2 + partial remesh: no cracks (%u)", cracks);
+    sfield_brush_sphere(&f, (SFCoord){ 40, 8, 12 }, 2.5f, 0, SFIELD_SUBTRACT);
+    remesh_dirty(&f, &s);
+    cracks = census_open_edges(&f, &s, &dups);
+    CHECK(cracks == 0, "SUBTRACT past border at h=2 + partial remesh: no cracks (%u)", cracks);
+    mstore_free(&s);
+    sfield_free(&f);
+}
+
 int main(void) {
     setvbuf(stdout, nullptr, _IONBF, 0);   /* crash bisect: never lose output */
     test_volume_basic();
@@ -765,6 +871,10 @@ int main(void) {
     test_terrain();
     test_edit_border_cracks(EXT_SNETS, "snets");
     test_edit_border_cracks(EXT_DCON,  "dcon ");
+    test_boundary_no_side_faces(EXT_SNETS, "snets");
+    test_boundary_no_side_faces(EXT_DCON,  "dcon ");
+    test_border_cracks_high_h(EXT_SNETS, "snets");
+    test_border_cracks_high_h(EXT_DCON,  "dcon ");
     printf("[loom-tests] %s (%d failures)\n", g_fail ? "FAILED" : "ALL PASS", g_fail);
     return g_fail > 100 ? 100 : g_fail;
 }

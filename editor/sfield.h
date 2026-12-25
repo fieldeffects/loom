@@ -27,9 +27,10 @@
  * tests/test_mesh.c.
  *
  * Every edit marks the affected chunks mesh-dirty, including every
- * neighbour chunk whose one-cell extraction halo overlaps the edit. The
- * host consumes the dirty set at most once per frame (editor/editor.h);
- * extraction itself is editor/snets.h.
+ * neighbour chunk whose extraction read range (halo copy + gradient step,
+ * see SField.dirty_halo) overlaps the edit. The host consumes the dirty set
+ * at most once per frame (editor/editor.h); extraction itself is
+ * editor/snets.h / editor/dcon.h.
  *
  * Interchange: sfield_save/sfield_load write the workspace as stacks of
  * .plane files (plane/plane.h — the PLANE container, AGENTS.md §9): one
@@ -108,6 +109,13 @@ typedef struct {
     uint32_t      chunk_cap;
 
     uint64_t revision;             ///< bumped by every edit (view signature)
+
+    /** @brief Cells beyond a chunk's own range that extraction may read
+     *         (halo copy + gradient step); sfield_mark_dirty marks every
+     *         chunk whose [c0-dirty_halo, c1+dirty_halo] touches an edit.
+     *         Host sets it to 2 + ceil(h) per frame (h = NORM slider);
+     *         default 3 covers the 2-cell halo at h = 0.5. */
+    int      dirty_halo;
 } SField;
 
 /* --- coordinates ------------------------------------------------------------ */
@@ -308,6 +316,7 @@ static void sfield_init(SField* restrict f, uint32_t chunk, SFCoord bmin, SFCoor
     while ((1u << f->chunk_shift) < f->chunk) ++f->chunk_shift;
     f->bmin = bmin;
     f->bmax = bmax;
+    f->dirty_halo = 3;   /* 2-cell extraction halo + ceil(0.5) gradient step */
 }
 
 static void sfield_free(SField* restrict f) {
@@ -325,15 +334,24 @@ static void sfield_free(SField* restrict f) {
 
 /* --- dirty tracking ---------------------------------------------------------------- */
 
-/** @brief Mark mesh-dirty every chunk whose extraction halo ([c0-1, c1+1])
- *         intersects the cell AABB [lo, hi] (inclusive). Returns how many
- *         chunks were newly marked. */
+/** @brief Mark mesh-dirty every chunk whose extraction read range
+ *         ([c0 - dirty_halo, c1 + dirty_halo]) intersects the cell AABB
+ *         [lo, hi] (inclusive). Returns how many chunks were newly marked.
+ *
+ *         dirty_halo must cover everything extraction reads beyond the
+ *         chunk's own cells: the 2-cell halo copy PLUS the normal-gradient
+ *         step h (dual vertices/normals sample up to ~2+ceil(h) cells out).
+ *         The host sets f->dirty_halo = 2 + ceil(h) per frame; sfield_init
+ *         defaults it to 3 (h = 0.5). Too small a halo leaves stale border
+ *         vertices in un-remeshed neighbours -> gaps at dirty-region
+ *         borders. */
 static uint32_t sfield_mark_dirty(SField* restrict f, SFCoord lo, SFCoord hi) {
     uint32_t n = 0;
     { LOOM_ZONE("sfield:mark_dirty");
-    /* chunk-aligned bounds of every possibly-affected chunk, +-1 halo */
-    const SFCoord clo = sfield_chunk_coord(f, lo.x - 1, lo.y - 1, lo.z - 1);
-    const SFCoord chi = sfield_chunk_coord(f, hi.x + 1, hi.y + 1, hi.z + 1);
+    /* chunk-aligned bounds of every possibly-affected chunk, +-dirty_halo */
+    const int32_t H = f->dirty_halo > 0 ? f->dirty_halo : 1;
+    const SFCoord clo = sfield_chunk_coord(f, lo.x - H, lo.y - H, lo.z - H);
+    const SFCoord chi = sfield_chunk_coord(f, hi.x + H, hi.y + H, hi.z + H);
     for (int32_t cz = clo.z; cz <= chi.z; ++cz)
         for (int32_t cy = clo.y; cy <= chi.y; ++cy)
             for (int32_t cx = clo.x; cx <= chi.x; ++cx) {
@@ -598,8 +616,10 @@ static void sfield_clear(SField* restrict f) {
  *        to a fractal-noise height (deterministic per @p p.seed, scaled by
  *        @p p.max_height / @p p.feature), all in ONE uniform material
  *        (@p p.material), plus @p p.rocks seeded boulders on the surface.
- *        Each column is one exact-box UNION stamp, so the composed SDF is
- *        exact at every step edge and top face (min of exact box SDFs).
+ *        The terrain spans the full workspace x/y extent — the same xy size
+ *        as the ground grid. Each column is one exact-box UNION stamp, so
+ *        the composed SDF is exact at every step edge and top face (min of
+ *        exact box SDFs).
  */
 static void sfield_scene_terrain(SField* restrict f, SFTerrainParams p) {
     { LOOM_ZONE("sfield:terrain");

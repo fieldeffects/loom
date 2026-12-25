@@ -107,7 +107,7 @@ Basic edit flow:
 
 1. Validate the requested edit.
 2. Apply field arithmetic to authoritative data.
-3. Mark the affected chunk region dirty, including adjacent chunks whose extraction halo overlaps the edit.
+3. Mark the affected chunk region dirty, including adjacent chunks whose extraction read range (halo + gradient step, `SField.dirty_halo`) overlaps the edit.
 4. Recompute SDF for the dirty region.
 5. Remesh dirty chunks (Surface Nets or Dual Contouring, at most once per chunk per frame); upload only changed mesh buffers.
 6. Notify gameplay systems through events.
@@ -171,7 +171,10 @@ its guarantees:
   no duplicated quads, gradient normals (never face normals), deterministic
   material assignment (never interpolated).
 - Extraction reads a two-cell halo (geometry + normal gradients); a chunk
-  emits exactly the primal edges whose first sample cell it owns.
+  emits exactly the primal edges whose first sample cell it owns, EXCEPT
+  edges whose far sample cell lies outside the workspace bounds — the
+  workspace boundary is never meshed as a side face (no "walls" at the grid
+  edge), in both extractors. The volume data still spans the full workspace.
 - Only dirty chunks remesh, at most once per frame; only changed mesh
   buffers upload. Empty and fully-solid chunks skip extraction.
 - Meshes are derived render caches; the field stays authoritative for

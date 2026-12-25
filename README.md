@@ -76,6 +76,12 @@ remesh; the render path never notices. Extraction samples cell **centres**
   coordinate loses low fraction bits to rounding and opens ~1e-5 cracks.)
   Verified by the 8-chunk watertightness test for BOTH extractors
   (`tests/test_mesh.c`: every edge of the union mesh appears exactly twice).
+- **Workspace boundary**: an edge whose *far* sample cell lies outside
+  `[bmin, bmax)` is never meshed, so the volume has no vertical side faces at
+  the grid edge (the far sides never had any — their boundary edges have no
+  owner chunk). The volume data still spans the full grid xy; only the
+  boundary face is skipped, in both extractors. Pinned by the full-grid-slab
+  test (0 boundary wall triangles for snets and dcon).
 - **Halo**: extraction reads a 2-cell halo — one cell feeds geometry, the
   second feeds per-vertex normal gradients so central differences at border
   vertices never clamp on either side.
@@ -95,8 +101,11 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
    (+2 cells margin, so the whole near-surface band gets exact distances):
    **union** = `min`, **subtract** = `max(-d)`, **paint** = recolour solid
    cells inside the brush.
-2. Every touched chunk plus every neighbour whose 1-cell extraction halo
-   overlaps the edit AABB is marked mesh-dirty.
+2. Every touched chunk plus every neighbour whose extraction read range
+   (2-cell halo + `ceil(h)` gradient step, tracked in `SField.dirty_halo`,
+   host-set from the NORM slider) overlaps the edit AABB is marked mesh-dirty —
+   a too-small halo leaves stale border vertices in un-remeshed chunks and
+   opens gaps at dirty-region borders (regression-tested at h=2).
 3. The host consumes the dirty set **once per frame** — each chunk is
    re-extracted at most once per frame (`editor_remesh_dirty`).
 4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
@@ -213,7 +222,8 @@ generated on demand from the dedicated **TERRAIN** panel (top-right node,
 size), **SEED** (deterministic — same seed gives identical terrain, parameters
 logged to stdout), **ROCKS** (boulders), then **GENERATE** (clears the volume
 and generates heightmap terrain: fractal value noise, one exact-box UNION stamp
-per column, one uniform material — the `loom-brush-material` tuning value)
+per column, one uniform material — the `loom-brush-material` tuning value;
+the terrain spans the full workspace x/y, the same xy size as the ground grid)
 and **CLEAR**
 (back to the empty grid). The **LIGHTS** panel (bottom-right node,
 `editor/lights.scm`) edits the sun (**SUN X/Y/Z** direction, **SUN INT**,

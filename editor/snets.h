@@ -147,6 +147,45 @@ static inline float sn_grid_sample(const SNetsCtx* restrict c, float gx, float g
     return cxy0 + (cxy1 - cxy0) * tz;
 }
 
+/** @brief One trilinear corner cell of a world-space sample: from the halo
+ *         copy when the local index is fully inside it, otherwise from the
+ *         authoritative field via the world cell — chunk-independent for any
+ *         gradient step h. */
+static inline float sn_halo_cell(const SField* restrict f, const SNetsCtx* restrict c,
+                                 int32_t lx, int32_t ly, int32_t lz,
+                                 int32_t wx, int32_t wy, int32_t wz) {
+    const int32_t lmax = (int32_t)c->n + 2;   /* lx+1 must stay < n+4 */
+    if (lx >= 0 && lx <= lmax && ly >= 0 && ly <= lmax && lz >= 0 && lz <= lmax)
+        return c->sdf[sn_grid_index(c->n, lx, ly, lz)];
+    return sfield_get_sdf(f, wx, wy, wz);
+}
+
+/** @brief Trilinear sample at a WORLD point, chunk-independent (world-exact
+ *         integer cell + fraction; out-of-halo cells read the field). Used
+ *         for gradient normals so they match bitwise across chunk borders. */
+static inline float sn_sample_world(const SField* restrict f, const SNetsCtx* restrict c, const SFCoord c0,
+                                    float wx, float wy, float wz) {
+    const float ux = wx - 0.5f, uy = wy - 0.5f, uz = wz - 0.5f;
+    const int32_t x0 = (int32_t)floorf(ux), y0 = (int32_t)floorf(uy), z0 = (int32_t)floorf(uz);
+    const float tx = ux - (float)x0, ty = uy - (float)y0, tz = uz - (float)z0;
+    const int32_t lx0 = x0 - (c0.x - 2), ly0 = y0 - (c0.y - 2), lz0 = z0 - (c0.z - 2);
+    const float c000 = sn_halo_cell(f, c, lx0,     ly0,     lz0,     x0,     y0,     z0    );
+    const float c100 = sn_halo_cell(f, c, lx0 + 1, ly0,     lz0,     x0 + 1, y0,     z0    );
+    const float c010 = sn_halo_cell(f, c, lx0,     ly0 + 1, lz0,     x0,     y0 + 1, z0    );
+    const float c110 = sn_halo_cell(f, c, lx0 + 1, ly0 + 1, lz0,     x0 + 1, y0 + 1, z0    );
+    const float c001 = sn_halo_cell(f, c, lx0,     ly0,     lz0 + 1, x0,     y0,     z0 + 1);
+    const float c101 = sn_halo_cell(f, c, lx0 + 1, ly0,     lz0 + 1, x0 + 1, y0,     z0 + 1);
+    const float c011 = sn_halo_cell(f, c, lx0,     ly0 + 1, lz0 + 1, x0,     y0 + 1, z0 + 1);
+    const float c111 = sn_halo_cell(f, c, lx0 + 1, ly0 + 1, lz0 + 1, x0 + 1, y0 + 1, z0 + 1);
+    const float cx00 = c000 + (c100 - c000) * tx;
+    const float cx10 = c010 + (c110 - c010) * tx;
+    const float cx01 = c001 + (c101 - c001) * tx;
+    const float cx11 = c011 + (c111 - c011) * tx;
+    const float cxy0 = cx00 + (cx10 - cx00) * ty;
+    const float cxy1 = cx01 + (cx11 - cx01) * ty;
+    return cxy0 + (cxy1 - cxy0) * tz;
+}
+
 /**
  * @brief Extract one chunk's mesh.
  *
@@ -261,15 +300,14 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     vy /= (float)crossings;
                     vz /= (float)crossings;
 
-                    /* gradient normal at the vertex: local grid coords of the
-                     * world point (sample li is at world c0-2+li+0.5) */
-                    const float lgx = vx - (float)(c0.x - 2) - 0.5f;
-                    const float lgy = vy - (float)(c0.y - 2) - 0.5f;
-                    const float lgz = vz - (float)(c0.z - 2) - 0.5f;
+                    /* gradient normal at the vertex, sampled in WORLD-exact
+                     * coordinates (cells outside the halo fall back to the
+                     * authoritative field) so border normals stay bitwise
+                     * identical across chunks for any gradient step h */
                     const float h = ctx->h;   /* tunable gradient step (default 0.5) */
-                    float gx = sn_grid_sample(ctx, lgx + h, lgy, lgz) - sn_grid_sample(ctx, lgx - h, lgy, lgz);
-                    float gy = sn_grid_sample(ctx, lgx, lgy + h, lgz) - sn_grid_sample(ctx, lgx, lgy - h, lgz);
-                    float gz = sn_grid_sample(ctx, lgx, lgy, lgz + h) - sn_grid_sample(ctx, lgx, lgy, lgz - h);
+                    float gx = sn_sample_world(f, ctx, c0, vx + h, vy, vz) - sn_sample_world(f, ctx, c0, vx - h, vy, vz);
+                    float gy = sn_sample_world(f, ctx, c0, vx, vy + h, vz) - sn_sample_world(f, ctx, c0, vx, vy - h, vz);
+                    float gz = sn_sample_world(f, ctx, c0, vx, vy, vz + h) - sn_sample_world(f, ctx, c0, vx, vy, vz - h);
                     const float gl = sqrtf(gx * gx + gy * gy + gz * gz);
                     float nx = 0.0f, ny = 0.0f, nz = 1.0f;
                     /* SDF grows away from solid -> +grad is the outward normal */
@@ -321,6 +359,22 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                         const float s0 = ctx->sdf[ia];
                         const float s1 = ctx->sdf[ib];
                         if ((s0 < iso) == (s1 < iso)) continue;
+                        /* workspace-boundary cull: a straddling edge whose FAR
+                         * sample cell lies outside [bmin, bmax) would emit the
+                         * slab's vertical side face AT the grid edge — the
+                         * "walls" visible on the camera-facing sides (the far
+                         * sides have no owner chunk, so they never had any).
+                         * The volume still spans the full grid; only the
+                         * boundary face is not meshed. */
+                        {
+                            const int32_t fx = c0.x - 2 + lx + ex;
+                            const int32_t fy = c0.y - 2 + ly + ey;
+                            const int32_t fz = c0.z - 2 + lz + ez;
+                            if (fx < f->bmin.x || fx >= f->bmax.x ||
+                                fy < f->bmin.y || fy >= f->bmax.y ||
+                                fz < f->bmin.z || fz >= f->bmax.z)
+                                continue;
+                        }
 
                         const int32_t qx[4] = { lx - p1x - p2x, lx - p2x, lx,             lx - p1x };
                         const int32_t qy[4] = { ly - p1y - p2y, ly - p2y, ly,             ly - p1y };

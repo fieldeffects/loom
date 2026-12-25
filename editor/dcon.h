@@ -104,36 +104,45 @@ static inline uint32_t dc_grid_index(uint32_t n, int32_t lx, int32_t ly, int32_t
     return (uint32_t)lx + g * ((uint32_t)lz + g * (uint32_t)ly);
 }
 
-/** @brief Trilinear sample of the halo grid at a WORLD point. The cell and
- *         fraction are derived from the world coordinates with integer-exact
- *         arithmetic (sample li sits at world cell c0-2+li, centre +0.5), so
- *         the result is BITWISE identical for the same world point no matter
- *         which chunk's scratch grid evaluates it — the property that keeps
- *         QEF border vertices (and therefore the whole mesh) crack-free.
- *         (Sampling via a chunk-local float coordinate instead loses the
- *         fraction's low bits to rounding at |coord| ~ chunk edge, which
- *         shifts QEF vertices by ~1e-5 and opens quantised cracks.) The local
- *         index is clamped into the halo — never reached for owned-edge
- *         vertices by construction. */
-static inline float dc_sample_world(const DConCtx* restrict c, const SFCoord c0,
+/** @brief One trilinear corner cell: from the halo copy when the local index
+ *         is fully inside it, otherwise from the authoritative field via the
+ *         world cell — so the result is chunk-independent (bitwise identical
+ *         for the same world point in any chunk) for ANY gradient step h,
+ *         even past the 2-cell halo. */
+static inline float dc_halo_cell(const SField* restrict f, const DConCtx* restrict c,
+                                 int32_t lx, int32_t ly, int32_t lz,
+                                 int32_t wx, int32_t wy, int32_t wz) {
+    const int32_t lmax = (int32_t)c->n + 2;   /* lx+1 must stay < n+4 */
+    if (lx >= 0 && lx <= lmax && ly >= 0 && ly <= lmax && lz >= 0 && lz <= lmax)
+        return c->sdf[dc_grid_index(c->n, lx, ly, lz)];
+    return sfield_get_sdf(f, wx, wy, wz);
+}
+
+/** @brief Trilinear sample at a WORLD point. The cell and fraction are derived
+ *         from the world coordinates with integer-exact arithmetic (sample li
+ *         sits at world cell c0-2+li, centre +0.5), and cells outside the halo
+ *         fall back to the authoritative field — so the result is BITWISE
+ *         identical for the same world point no matter which chunk's scratch
+ *         grid evaluates it. That is the property that keeps QEF border
+ *         vertices (and therefore the whole mesh) crack-free for any h.
+ *         (A chunk-local float coordinate loses the fraction's low bits to
+ *         rounding at |coord| ~ chunk edge, which shifts QEF vertices by
+ *         ~1e-5 and opens quantised cracks; clamping at the halo edge instead
+ *         reads different world cells per chunk and cracks at h > 1.) */
+static inline float dc_sample_world(const SField* restrict f, const DConCtx* restrict c, const SFCoord c0,
                                     float wx, float wy, float wz) {
-    const uint32_t n = c->n;
     const float ux = wx - 0.5f, uy = wy - 0.5f, uz = wz - 0.5f;
     const int32_t x0 = (int32_t)floorf(ux), y0 = (int32_t)floorf(uy), z0 = (int32_t)floorf(uz);
     const float tx = ux - (float)x0, ty = uy - (float)y0, tz = uz - (float)z0;
-    const int32_t lmax = (int32_t)n + 2;   /* lx0+1 must stay < n+4 */
-    int32_t lx0 = x0 - (c0.x - 2), ly0 = y0 - (c0.y - 2), lz0 = z0 - (c0.z - 2);
-    lx0 = lx0 < 0 ? 0 : (lx0 > lmax ? lmax : lx0);
-    ly0 = ly0 < 0 ? 0 : (ly0 > lmax ? lmax : ly0);
-    lz0 = lz0 < 0 ? 0 : (lz0 > lmax ? lmax : lz0);
-    const float c000 = c->sdf[dc_grid_index(n, lx0,     ly0,     lz0    )];
-    const float c100 = c->sdf[dc_grid_index(n, lx0 + 1, ly0,     lz0    )];
-    const float c010 = c->sdf[dc_grid_index(n, lx0,     ly0 + 1, lz0    )];
-    const float c110 = c->sdf[dc_grid_index(n, lx0 + 1, ly0 + 1, lz0    )];
-    const float c001 = c->sdf[dc_grid_index(n, lx0,     ly0,     lz0 + 1)];
-    const float c101 = c->sdf[dc_grid_index(n, lx0 + 1, ly0,     lz0 + 1)];
-    const float c011 = c->sdf[dc_grid_index(n, lx0,     ly0 + 1, lz0 + 1)];
-    const float c111 = c->sdf[dc_grid_index(n, lx0 + 1, ly0 + 1, lz0 + 1)];
+    const int32_t lx0 = x0 - (c0.x - 2), ly0 = y0 - (c0.y - 2), lz0 = z0 - (c0.z - 2);
+    const float c000 = dc_halo_cell(f, c, lx0,     ly0,     lz0,     x0,     y0,     z0    );
+    const float c100 = dc_halo_cell(f, c, lx0 + 1, ly0,     lz0,     x0 + 1, y0,     z0    );
+    const float c010 = dc_halo_cell(f, c, lx0,     ly0 + 1, lz0,     x0,     y0 + 1, z0    );
+    const float c110 = dc_halo_cell(f, c, lx0 + 1, ly0 + 1, lz0,     x0 + 1, y0 + 1, z0    );
+    const float c001 = dc_halo_cell(f, c, lx0,     ly0,     lz0 + 1, x0,     y0,     z0 + 1);
+    const float c101 = dc_halo_cell(f, c, lx0 + 1, ly0,     lz0 + 1, x0 + 1, y0,     z0 + 1);
+    const float c011 = dc_halo_cell(f, c, lx0,     ly0 + 1, lz0 + 1, x0,     y0 + 1, z0 + 1);
+    const float c111 = dc_halo_cell(f, c, lx0 + 1, ly0 + 1, lz0 + 1, x0 + 1, y0 + 1, z0 + 1);
     const float cx00 = c000 + (c100 - c000) * tx;
     const float cx10 = c010 + (c110 - c010) * tx;
     const float cx01 = c001 + (c101 - c001) * tx;
@@ -144,16 +153,16 @@ static inline float dc_sample_world(const DConCtx* restrict c, const SFCoord c0,
 }
 
 /** @brief Outward normal at a WORLD point: normalised central-difference
- *         gradient of the trilinear halo field (step h in world units).
+ *         gradient of the trilinear field (step h in world units).
  *         Bitwise chunk-independent (see dc_sample_world).
  *         Returns false when the gradient is degenerate. */
-static inline bool dc_gradient(const DConCtx* restrict c, const SFCoord c0,
+static inline bool dc_gradient(const SField* restrict f, const DConCtx* restrict c, const SFCoord c0,
                                float wx, float wy, float wz,
                                float* restrict nx, float* restrict ny, float* restrict nz) {
     const float h = c->h;
-    const float gx = dc_sample_world(c, c0, wx + h, wy, wz) - dc_sample_world(c, c0, wx - h, wy, wz);
-    const float gy = dc_sample_world(c, c0, wx, wy + h, wz) - dc_sample_world(c, c0, wx, wy - h, wz);
-    const float gz = dc_sample_world(c, c0, wx, wy, wz + h) - dc_sample_world(c, c0, wx, wy, wz - h);
+    const float gx = dc_sample_world(f, c, c0, wx + h, wy, wz) - dc_sample_world(f, c, c0, wx - h, wy, wz);
+    const float gy = dc_sample_world(f, c, c0, wx, wy + h, wz) - dc_sample_world(f, c, c0, wx, wy - h, wz);
+    const float gz = dc_sample_world(f, c, c0, wx, wy, wz + h) - dc_sample_world(f, c, c0, wx, wy, wz - h);
     const float l = sqrtf(gx * gx + gy * gy + gz * gz);
     if (l < 1e-6f) return false;
     *nx = gx / l; *ny = gy / l; *nz = gz / l;
@@ -301,7 +310,7 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         /* field gradient at the crossing = the QEF normal;
                          * degenerate gradient falls back to the edge axis */
                         float nx, ny, nz;
-                        if (!dc_gradient(ctx, c0, px, py, pz, &nx, &ny, &nz)) {
+                        if (!dc_gradient(f, ctx, c0, px, py, pz, &nx, &ny, &nz)) {
                             nx = ex; ny = ey; nz = ez;
                         }
                         A[0][0] += nx * nx; A[0][1] += nx * ny; A[0][2] += nx * nz;
@@ -344,7 +353,7 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                     /* vertex normal: gradient at the QEF vertex (not the QEF
                      * normal sum) so lighting matches the snets path */
                     float nx = 0.0f, ny = 0.0f, nz = 1.0f;
-                    if (!dc_gradient(ctx, c0, vx, vy, vz, &nx, &ny, &nz)) {
+                    if (!dc_gradient(f, ctx, c0, vx, vy, vz, &nx, &ny, &nz)) {
                         nx = 0.0f; ny = 0.0f; nz = 1.0f;
                     }
 
@@ -394,6 +403,21 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         const float s0 = ctx->sdf[ia];
                         const float s1 = ctx->sdf[ib];
                         if ((s0 < iso) == (s1 < iso)) continue;
+                        /* workspace-boundary cull: same rule as snets pass 3 —
+                         * a straddling edge whose FAR sample cell lies outside
+                         * [bmin, bmax) would emit the slab's vertical side face
+                         * at the grid edge (the visible "walls" on the
+                         * camera-facing sides). The volume still spans the full
+                         * grid; only the boundary face is not meshed. */
+                        {
+                            const int32_t fx = c0.x - 2 + lx + ex;
+                            const int32_t fy = c0.y - 2 + ly + ey;
+                            const int32_t fz = c0.z - 2 + lz + ez;
+                            if (fx < f->bmin.x || fx >= f->bmax.x ||
+                                fy < f->bmin.y || fy >= f->bmax.y ||
+                                fz < f->bmin.z || fz >= f->bmax.z)
+                                continue;
+                        }
 
                         const int32_t qx[4] = { lx - p1x - p2x, lx - p2x, lx,             lx - p1x };
                         const int32_t qy[4] = { ly - p1y - p2y, ly - p2y, ly,             ly - p1y };
