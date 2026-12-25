@@ -446,6 +446,9 @@ This prototype validates the engine's central technical premise before any game 
 - All read-only git operations are always allowed — run them without asking.
 - All other version control actions (commit, push, merge, rebase, stash,
 reset, clean, tag creation, branch changes, etc.) only by explicit request.
+- Feature branches are short-lived: when a feature is developed on a dedicated
+branch, rebase it onto the target branch first, then merge, then delete the
+branch — only the main branch (master in loom, main in field/) survives.
 
 ## 15. Git & GitHub Attribution Rules
 - NEVER add `Co-authored-by:`, `Signed-off-by:`, or any AI attribution 
