@@ -200,14 +200,14 @@ typedef struct {
     RendererContext renderer;
 
     bool        painting;      ///< LMB held down on the viewport (brush mode).
-    uint32_t    paint_button;  ///< Which button is painting (LMB / RMB).
+    uint32_t    paint_button;  ///< Which button is painting (LMB only; RMB is selection-only).
     SFCoord     paint_cell;    ///< Last brush centre (cell), for drag spacing.
     float       paint_z;       ///< Z plane locked at button press; drags paint on it.
 
     /** @brief Drag modes — what a held mouse button does on the viewport. */
     enum {
         DRAG_NONE = 0,
-        DRAG_PAINT,            ///< LMB/RMB — brush strokes (z locked at press)
+        DRAG_PAINT,            ///< LMB — brush strokes (z locked at press)
         DRAG_ROTATE,           ///< ALT + LMB — rotate the scene
         DRAG_SCALE,            ///< SHIFT + LMB — scale the scene
         DRAG_PAN,              ///< MMB — move around
@@ -1390,15 +1390,14 @@ static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Key
         else if (bm == MMB)                                          ed->drag_mode = DRAG_PAN;
         else if (bm == LMB && (mods & SDL_KMOD_ALT))            ed->drag_mode = DRAG_ROTATE;
         else if (bm == LMB && (mods & SDL_KMOD_SHIFT))          ed->drag_mode = DRAG_SCALE;
-        else if (bm == LMB || bm == RMB) {
+        else if (bm == LMB) {
+            /* LMB paints with the toolbar's brush mode (ADD/SUB/PAINT radio).
+             * RMB never draws — it is selection-only (marker/gizmo clicks
+             * above); on empty viewport it starts no drag at all. */
             ed->drag_mode = DRAG_PAINT;
             ed->painting = true;
             ed->paint_button = bm;
-            /* RMB always carves (quick subtract), LMB uses the toolbar mode */
-            const SFieldOp saved = ed->brush_op;
-            if (bm == RMB) ed->brush_op = SFIELD_SUBTRACT;
             editor_brush_press(ed, x, y);
-            ed->brush_op = saved;
         }
     }
 }
@@ -1627,7 +1626,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         SDL_Quit();
         return 1;
     }
-    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB carve, Esc quit (TERRAIN panel: generate/clear)\n",
+    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB select, Esc quit (TERRAIN panel: generate/clear)\n",
            EDITOR_RENDERER_NAME, w, h);
     fprintf(stderr, "[editor] renderer_init ok\n");
     editor_upload_all(&ed);
@@ -2048,19 +2047,21 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const uint32_t labelw = editor_s7_uid(&ed, "ui-label-w");
         const Node* tb = ed.stats_box ? ed.stats_box->parent : nullptr;
         const Node* tg = ed.tg_gen   ? ed.tg_gen->parent   : nullptr;
-        CHECK(gap == 2 && texth == 8 && rowh == texth + unit && btnh == rowh &&
+        CHECK(gap == 4 && texth == 8 && rowh == texth + unit && btnh == rowh &&
               pitch == rowh + gap,
               "dense centred grid: unit=%u gap=%u text-h=%u row-h=%u btn-h=%u pitch=%u"
-              " (want 2/2/8/10/10/12)",
+              " (want 2/4/8/10/10/14)",
               unit, gap, texth, rowh, btnh, pitch);
-        /* a text line spans its full element row (core centres the glyph) */
+        /* a text line spans its full element row (core centres the glyph);
+         * the toolbar's mode label (tb-mode-uid) sits on ui-row 9 of the
+         * vertical toolbar (toolbar.scm) */
         CHECK(tb && ed.mode_box &&
               ed.mode_box->bounds.b - ed.mode_box->bounds.t == (int32_t)rowh &&
-              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 2 * pitch),
+              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 9 * pitch),
               "text line spans its element row (h=%d want %u, t-off=%d want %u)",
               ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
               ed.mode_box && tb ? (int)(ed.mode_box->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 2 * pitch);
+              pad + 9 * pitch);
         CHECK(tb && tb->at[0].bounds.l == (int32_t)m && tb->at[0].bounds.t == (int32_t)m &&
               tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
               tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
@@ -2074,12 +2075,12 @@ static int editor_headless(uint32_t w, uint32_t h) {
               tg ? tg->width : 0);
         /* slider rows on the pitch grid, in the control column, text height */
         CHECK(ed.tg_maxh && ed.tg_feature && tg &&
-              ed.tg_maxh->bounds.t - tg->at[0].bounds.t == (int32_t)(pad + pitch) &&
+              ed.tg_maxh->bounds.t - tg->at[0].bounds.t == (int32_t)(pad + 2 * pitch) &&
               ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t == (int32_t)pitch &&
               ed.tg_maxh->bounds.l == tg->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t == (int32_t)rowh,
               "terragen slider rows on the grid (maxh t-off=%d want %u, pitch=%d want %u, l-off=%d want %u, h=%d want %u)",
-              ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.t - tg->at[0].bounds.t) : -1, pad + pitch,
+              ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.t - tg->at[0].bounds.t) : -1, pad + 2 * pitch,
               ed.tg_maxh && ed.tg_feature ? (int)(ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t) : -1, pitch,
               ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.l - tg->at[0].bounds.l) : -1, pad + labelw + gap,
               ed.tg_maxh ? (int)(ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t) : -1, rowh);
@@ -2094,6 +2095,29 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.tg_gen && ed.tg_clear ? (int)(ed.tg_clear->bounds.l - ed.tg_gen->bounds.r) : -1, gap,
               ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
               ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
+        /* the toolbar's SAVE/LOAD button row fills its content row the same
+         * way (vertical toolbar, toolbar.scm row 11) */
+        CHECK(ed.save_btn && ed.load_btn && tb &&
+              ed.save_btn->bounds.l == tb->at[0].bounds.l + (int32_t)pad &&
+              ed.load_btn->bounds.l - ed.save_btn->bounds.r == (int32_t)gap &&
+              ed.load_btn->bounds.r == tb->at[0].bounds.r - (int32_t)pad &&
+              ed.save_btn->bounds.b - ed.save_btn->bounds.t == (int32_t)btnh,
+              "toolbar SAVE/LOAD row fills the content row (save l-off=%d, gap=%d want %u, load r-off=%d want %u, h=%d want %u)",
+              ed.save_btn && tb ? (int)(ed.save_btn->bounds.l - tb->at[0].bounds.l) : -1,
+              ed.save_btn && ed.load_btn ? (int)(ed.load_btn->bounds.l - ed.save_btn->bounds.r) : -1, gap,
+              ed.load_btn && tb ? (int)(tb->at[0].bounds.r - ed.load_btn->bounds.r) : -1, pad,
+              ed.save_btn ? (int)(ed.save_btn->bounds.b - ed.save_btn->bounds.t) : -1, btnh);
+        /* the toolbar's BRUSH slider sits in the control column on the grid */
+        CHECK(ed.brush_slider && tb &&
+              ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
+              ed.brush_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
+              ed.brush_slider->bounds.b - ed.brush_slider->bounds.t == (int32_t)rowh,
+              "toolbar BRUSH slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
+              ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.t - tb->at[0].bounds.t) : -1,
+              pad + 3 * pitch,
+              ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.l - tb->at[0].bounds.l) : -1,
+              pad + labelw + gap,
+              ed.brush_slider ? (int)(ed.brush_slider->bounds.b - ed.brush_slider->bounds.t) : -1, rowh);
     }
 
     /* tuning table actually drove the host values */
@@ -2910,7 +2934,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
             field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                    ed.points[0].z, &msx, &msy);
             const int px = (int)msx, py = (int)msy;
-            const int farx = px > 640 ? 200 : 900, fary = 200;  /* away from marker + panels */
+            /* away from the marker and from the panels (toolbar top-left is
+             * ~264x166 at the margin, terragen top-right, lights bottom-right) */
+            const int farx = px > 640 ? 200 : 900, fary = 260;
             const uint64_t rev0 = ed.world.revision;
             editor_press(&ed, px, py, RMB, 0);
             CHECK(ed.light_sel == 0 && ed.drag_mode == DRAG_NONE && ed.world.revision == rev0,
@@ -2920,6 +2946,16 @@ static int editor_headless(uint32_t w, uint32_t h) {
             CHECK(ed.light_sel == 0 && ed.drag_mode == DRAG_NONE && ed.world.revision == rev0,
                   "LMB on the marker selects the light (no paint)");
             editor_release(&ed, px, py, LMB);
+            /* RMB is selection-only: on empty viewport it must not draw, even
+             * while the cursor moves with the button held */
+            editor_press(&ed, farx, fary, RMB, 0);
+            CHECK(ed.drag_mode == DRAG_NONE && !ed.painting && ed.world.revision == rev0,
+                  "RMB on empty viewport starts no paint (selection only)");
+            ed.last_fx = farx; ed.last_fy = fary;
+            editor_cursor_at(&ed, farx + 30, fary + 10);
+            CHECK(ed.world.revision == rev0 && !ed.painting && ed.drag_mode == DRAG_NONE,
+                  "RMB held + moved: still no drawing (world revision unchanged)");
+            editor_release(&ed, farx + 30, fary + 10, RMB);
             editor_press(&ed, farx, fary, MMB, 0);
             CHECK(ed.drag_mode == DRAG_PAN, "MMB starts a pan drag");
             ed.last_fx = farx; ed.last_fy = fary;

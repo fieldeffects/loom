@@ -4,25 +4,31 @@
  | Loaded by the host after common.scm, before init.scm.
  | Textboxes are TRANSPARENT so clicks pass through to the viewport below.
  |
- | LAYOUT: every Left/Top/Width/Height derives from the layout rules in
- | common.scm (ui-unit/ui-u grid, ui-pad, ui-gap, ui-row,
- | ui-next-x, ui-ctrl-x, ui-label-w, …) — the only lengths named below are
- | content widths as grid multiples (tb-*-w = ui-u n). The panel size
- | itself is computed from the widest row. No magic numbers.
+ | LAYOUT: same vertical organization as lights.scm / terragen.scm — every
+ | Left/Top/Width/Height derives from the layout rules in common.scm (ui-pad,
+ | ui-row, ui-gap, ui-btn-h, ui-next-x, …). Unlike the slider panels, the
+ | toolbar's widest row is a TEXT line: FPS / stats show up to TEXTBOX_SIZE-1
+ | glyphs at ui-text-h (8px) each, so the panel width is
+ |   max(text line, label+gap+slider) + side padding
+ | with the text line named as a grid multiple — the only named length.
+ | Button rows exactly fill the content width. No magic numbers.
+ |
+ | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..7 ADD/SUB/PAINT radio,
+ | 9 VIEW + mode label, 10 SAVE/LOAD buttons.
  |
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB / PAINT — radio group 1: the active brush
  |   BRUSH  — brush radius slider (world units)
  |   VIEW   — cycles the debug render modes (the current mode shows in the
- |            dedicated label right of the button: tb-mode-uid; the host
- |            updates it via field_set_text_data)
+ |            text right of the button: tb-mode-uid; the host updates it via
+ |            field_set_text_data)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
+ |   FPS / STATS — per-frame readout lines (the host sets them via
+ |            field_set_text_data)
  |   Terrain generation lives in the dedicated terragen node (terragen.scm).
  |#
 
 (define toolbar-id     #x200)
-(define tb-title-uid   #x202)
-(define tb-hint-uid    #x203)
 (define tb-fps-uid     #x204)
 (define tb-add-uid     #x205)
 (define tb-sub-uid     #x206)
@@ -41,39 +47,22 @@
 (define tb-load-cap-uid  #x215)
 (define tb-mode-uid      #x216)
 
-;; Content widths — grid multiples (ui-u), the only widths a node script
-;; names. Shared button width for the action buttons.
-(define tb-title-w (ui-u 85))
-(define tb-fps-w (ui-u 45))
-(define tb-brush-w (ui-u 60))
-(define tb-view-w (ui-u 30))
-(define tb-mode-w (ui-u 35))
-(define tb-btn-w (ui-u 35))          ; SAVE / LOAD share the action-button width
-(define tb-save-w tb-btn-w)
-(define tb-load-w tb-btn-w)
-
-;; Panel size from the rules: width = widest row (row 2) + side padding,
-;; height = last row + its text line + bottom padding.
-(define tb-row2-widths (list ui-label-w tb-brush-w
-                            tb-view-w tb-mode-w tb-save-w tb-load-w))
-(define toolbar-width  (+ ui-pad (apply + tb-row2-widths)
-                           (* ui-gap (- (length tb-row2-widths) 1)) ui-pad))
-(define toolbar-height (+ (ui-row 3) ui-row-h ui-pad))
+;; Widest text line: TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px) = 248px,
+;; named as a grid multiple (ui-u 124).
+(define tb-line-w    (ui-u 124))
+;; Content width = widest of the text lines and the label+slider column.
+(define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w)))
+;; Panel size from the rules: content width + side padding; height = top of
+;; the last row (SAVE/LOAD on ui-row 10) + button height + bottom padding.
+(define toolbar-width  (+ ui-pad tb-content-w ui-pad))
+(define toolbar-height (+ (ui-row 10) ui-btn-h ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
-;; Row 0 x positions: title, fps, then the ADD/SUB/PAINT radio group.
-(define tb-title-x ui-pad)
-(define tb-fps-x   (ui-next-x tb-title-x tb-title-w))
-(define tb-add-x   (ui-next-x tb-fps-x tb-fps-w))
-(define tb-sub-x   (ui-next-x (ui-next-x tb-add-x ui-check) ui-label-w))
-(define tb-paint-x (ui-next-x (ui-next-x tb-sub-x ui-check) ui-label-w))
-;; Row 2 x positions: BRUSH label+slider, VIEW, mode label, SAVE, LOAD.
-(define tb-brush-l-x ui-pad)
-(define tb-brush-x   (ui-next-x tb-brush-l-x ui-label-w))
-(define tb-view-x    (ui-next-x tb-brush-x tb-brush-w))
-(define tb-mode-x    (ui-next-x tb-view-x tb-view-w))
-(define tb-save-x    (ui-next-x tb-mode-x tb-mode-w))
-(define tb-load-x    (ui-next-x tb-save-x tb-save-w))
+;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
+(define tb-btn-w   (/ (- toolbar-width (* 2 ui-pad) ui-gap) 2))
+(define tb-save-x  ui-pad)
+(define tb-load-x  (ui-next-x tb-save-x tb-btn-w))
+(define tb-mode-x  (ui-next-x ui-pad tb-btn-w))
 
 (define (toolbar-descriptor)
   (apply append
@@ -87,26 +76,23 @@
           Label:   "TOOLBAR"
           Flags:   0
         ))
-      ;; Row 0 — title, fps, brush-mode radio group 1 (the core enforces
+      ;; Row 0 — FPS readout; row 1 — per-frame stats line (both span the full
+      ;; content row; the host sets them via field_set_text_data).
+      (list (ui-text toolbar-id tb-fps-uid "FPS --" ui-pad (ui-row 0) tb-content-w))
+      (list (ui-text toolbar-id tb-stats-uid "" ui-pad (ui-row 1) tb-content-w))
+      ;; Row 3 — BRUSH radius slider (label column + control column).
+      ;; min = 1.0 — one cell, the smallest stamp that changes any cell
+      ;; (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
+      (ui-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 3)
+                       ui-slider-w 2.5 1.0 8.0 0.25 0.05)
+      ;; Rows 5..7 — the brush-mode radio group 1 (the core enforces
       ;; exclusivity).
-      (list (ui-text toolbar-id tb-title-uid "LOOM MESH SLICE" tb-title-x (ui-row 0) tb-title-w))
-      (list (ui-text toolbar-id tb-fps-uid "FPS --" tb-fps-x (ui-row 0) tb-fps-w))
-      (ui-check-label toolbar-id tb-add-uid   tb-add-label-uid   "ADD"   tb-add-x   (ui-row 0) 1 1)
-      (ui-check-label toolbar-id tb-sub-uid   tb-sub-label-uid   "SUB"   tb-sub-x   (ui-row 0) 1 0)
-      (ui-check-label toolbar-id tb-paint-uid tb-paint-label-uid "PAINT" tb-paint-x (ui-row 0) 1 0)
-      ;; Row 1 — the controls hint line, full content width.
-      (list (ui-text toolbar-id tb-hint-uid
-                     "LMB BRUSH(Z-LOCK)/RMB CARVE/ALT+LMB ROT/SHIFT+LMB ZOOM/MMB PAN/WHEEL SDF-Z/ESC"
-                     ui-pad (ui-row 1) (- toolbar-width ui-pad ui-pad)))
-      ;; Row 2 — BRUSH slider, VIEW button + mode label, SAVE, LOAD.
-      ;; BRUSH radius: min = 1.0 — one cell, the smallest stamp that changes any
-      ;; cell (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
-      (ui-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 2)
-                       tb-brush-w 2.5 1.0 8.0 0.25 0.05)
-      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" tb-view-x (ui-row 2) tb-view-w)
-      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 2) tb-mode-w))
-      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 2) tb-save-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 2) tb-load-w)
-      ;; Row 3 — per-frame stats line (the host sets it via field_set_text_data).
-      (list (ui-text toolbar-id tb-stats-uid "" ui-pad (ui-row 3)
-                     (- toolbar-width ui-pad ui-pad))))))
+      (ui-check-label toolbar-id tb-add-uid   tb-add-label-uid   "ADD"   ui-pad (ui-row 5) 1 1)
+      (ui-check-label toolbar-id tb-sub-uid   tb-sub-label-uid   "SUB"   ui-pad (ui-row 6) 1 0)
+      (ui-check-label toolbar-id tb-paint-uid tb-paint-label-uid "PAINT" ui-pad (ui-row 7) 1 0)
+      ;; Row 9 — VIEW button + the current mode label, filling the content row.
+      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 9) tb-btn-w)
+      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 9) tb-btn-w))
+      ;; Row 10 — SAVE / LOAD, filling the content row.
+      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 10) tb-btn-w)
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 10) tb-btn-w))))

@@ -103,19 +103,19 @@
 ;; 8 px glyph itself ((height - 8) / 2 = 1 px) — no manual text offset.
 ;;------------------------------------------------------------------------
 
-(define ui-unit 2)                 ; basic grid size (pixels)
-(define (ui-u n) (* n ui-unit))    ; n grid cells -> pixels
+(define ui-unit 2)                                  ; basic grid size (pixels)
+(define (ui-u n) (* n ui-unit))                     ; n grid cells -> pixels
 
-(define ui-margin  (ui-u 6))           ; 12 — window edge <-> docked panel
-(define ui-pad     (ui-u 1))           ; 2  — panel inner padding (content origin)
-(define ui-gap     (ui-u 1))           ; 2  — between elements
-(define ui-text-h  (ui-u 4))           ; 8  — font glyph height (8x8)
-(define ui-row-h   (+ ui-text-h ui-unit))  ; 10 — ELEMENT height = text + 1 px above/below
-(define ui-btn-h   ui-row-h)            ; button height
-(define ui-check   ui-row-h)             ; checkbox edge (square)
-(define ui-row-pitch (+ ui-row-h ui-gap))  ; 12 — top-to-top pitch of content rows
-(define ui-label-w  (ui-u 32))        ; 64 — label column width
-(define ui-slider-w (ui-u 80))        ; 160 — default slider width
+(define ui-margin  (ui-u 6))                        ; 12 — window edge <-> docked panel
+(define ui-pad     (ui-u 4))                        ; 2  — panel inner padding (content origin)
+(define ui-gap     (ui-u 2))                        ; 2  — between elements
+(define ui-text-h  (ui-u 4))                        ; 8  — font glyph height (8x8)
+(define ui-row-h   (+ ui-text-h ui-unit))           ; 10 — ELEMENT height = text + 1 px above/below
+(define ui-btn-h   ui-row-h)                        ; button height
+(define ui-check   ui-row-h)                        ; checkbox edge (square)
+(define ui-row-pitch (+ ui-row-h ui-gap))           ; 12 — top-to-top pitch of content rows
+(define ui-label-w  (ui-u 32))                      ; 64 — label column width
+(define ui-slider-w (ui-u 80))                      ; 160 — default slider width
 
 ;; Top of content row n.
 (define (ui-row n) (+ ui-pad (* n ui-row-pitch)))

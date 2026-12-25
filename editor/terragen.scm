@@ -38,7 +38,7 @@
 ;; Panel size from the rules: width = label column + gap + slider + side
 ;; padding, height = 6 rows (title + 4 sliders + buttons) + bottom padding.
 (define terragen-width  (+ ui-pad ui-label-w ui-gap ui-slider-w ui-pad))
-(define terragen-height (+ (ui-row 5) ui-btn-h ui-pad))
+(define terragen-height (+ (ui-row 7) ui-btn-h ui-pad))
 (define terragen-anchors ANCHOR_NONE)
 
 (define tg-title-w (+ ui-label-w ui-gap ui-slider-w))
@@ -62,13 +62,13 @@
           Flags:   0
         ))
       (list (ui-text terragen-id tg-title-uid "TERRAIN GEN" ui-pad (ui-row 0) tg-title-w))
-      (ui-label-slider terragen-id tg-maxh-label-uid tg-maxh-uid "MAX H" (ui-row 1)
+      (ui-label-slider terragen-id tg-maxh-label-uid tg-maxh-uid "MAX H" (ui-row 2)
                        ui-slider-w 24 4 40 1 0.1)
-      (ui-label-slider terragen-id tg-feature-label-uid tg-feature-uid "FEATURE" (ui-row 2)
+      (ui-label-slider terragen-id tg-feature-label-uid tg-feature-uid "FEATURE" (ui-row 3)
                        ui-slider-w 18 8 48 1 0.5)
-      (ui-label-slider terragen-id tg-seed-label-uid tg-seed-uid "SEED" (ui-row 3)
+      (ui-label-slider terragen-id tg-seed-label-uid tg-seed-uid "SEED" (ui-row 4)
                        ui-slider-w 20260101 1 9999999 1 0)
-      (ui-label-slider terragen-id tg-rocks-label-uid tg-rocks-uid "ROCKS" (ui-row 4)
+      (ui-label-slider terragen-id tg-rocks-label-uid tg-rocks-uid "ROCKS" (ui-row 5)
                        ui-slider-w 20 0 60 1 0)
-      (ui-button terragen-id tg-gen-uid tg-gen-cap-uid "GENERATE" tg-gen-x (ui-row 5) tg-btn-w)
-      (ui-button terragen-id tg-clear-uid tg-clear-cap-uid "CLEAR" tg-clear-x (ui-row 5) tg-btn-w))))
+      (ui-button terragen-id tg-gen-uid tg-gen-cap-uid "GENERATE" tg-gen-x (ui-row 7) tg-btn-w)
+      (ui-button terragen-id tg-clear-uid tg-clear-cap-uid "CLEAR" tg-clear-x (ui-row 7) tg-btn-w))))
