@@ -45,6 +45,8 @@
 (define editor-save-uid      tb-save-uid)
 (define editor-load-uid      tb-load-uid)
 (define editor-stats-uid     tb-stats-uid)
+(define editor-tg-sizex-uid  tg-sizex-uid)
+(define editor-tg-sizey-uid  tg-sizey-uid)
 (define editor-tg-maxh-uid   tg-maxh-uid)
 (define editor-tg-feature-uid tg-feature-uid)
 (define editor-tg-seed-uid   tg-seed-uid)

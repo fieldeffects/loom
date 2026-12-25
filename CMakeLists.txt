@@ -293,3 +293,55 @@ elseif(MSVC)
         $<$<CONFIG:Release>:/O2>
     )
 endif()
+
+# --- Utilities ----------------------------------------------------------------
+# png2manifold — standalone PNG → .manifold extrusion tool (utility/png2manifold.c).
+# PNG decode uses the vanilla stb_image copy vendored in the tracy submodule
+# (the SDL3 copy is patched against SDL internals); PLANE writing uses
+# plane/plane.h; the manifold library validates the written asset before exit.
+# The utility/ directory is not always present (local-only tooling) — only add
+# the target when the source is there, so the build works without it.
+if(EXISTS "${CMAKE_SOURCE_DIR}/utility/png2manifold.c")
+set(LOOM_STB_IMAGE_DIR ${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src)
+if(NOT EXISTS "${LOOM_STB_IMAGE_DIR}/stb_image.h")
+    message(FATAL_ERROR
+        "utility/png2manifold needs the vendored stb_image.h. Run: git submodule update --init --recursive")
+endif()
+add_executable(png2manifold utility/png2manifold.c)
+set_target_properties(png2manifold PROPERTIES
+    C_STANDARD 23
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS ON
+)
+target_include_directories(png2manifold PRIVATE ${LOOM_STB_IMAGE_DIR})
+if(WIN32)
+    target_compile_definitions(png2manifold PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(png2manifold manifold)
+else()
+    target_link_libraries(png2manifold manifold m)
+endif()
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(png2manifold PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        $<$<CONFIG:Debug>:-O0 -g>
+        $<$<CONFIG:Release>:-O3>
+    )
+elseif(MSVC)
+    target_compile_options(png2manifold PRIVATE
+        /W4
+        $<$<CONFIG:Debug>:/Od /Zi>
+        $<$<CONFIG:Release>:/O2>
+    )
+endif()
+endif()
+
+# LOOM_PERF=ON — verbose perf logging on stderr in the editor: per-frame totals
+# (draw/remesh/dirty/tris), each budgeted remesh batch, and the GENERATE phase
+# split (resize / terrain heightmap / fill). Compile-time switch, off by
+# default; complements the runtime knobs LOOM_PROFILE=1 and LOOM_REMESH_MS=<ms>.
+option(LOOM_PERF "Verbose perf logging (stderr) in loom" OFF)
+if(LOOM_PERF)
+    target_compile_definitions(loom PRIVATE LOOM_PERF)
+endif()

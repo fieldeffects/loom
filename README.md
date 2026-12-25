@@ -107,7 +107,16 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
    a too-small halo leaves stale border vertices in un-remeshed chunks and
    opens gaps at dirty-region borders (regression-tested at h=2).
 3. The host consumes the dirty set **once per frame** — each chunk is
-   re-extracted at most once per frame (`editor_remesh_dirty`).
+   re-extracted at most once per frame. In the interactive loop the remesh is
+   **budgeted** (`editor_remesh_frame`): 6 ms on busy frames, 16 ms on
+   otherwise-idle frames, and pending dirty chunks count as frame work so the
+   event pump doesn't idle-wait during a drain. A GENERATE-sized dirty set
+   (e.g. ~0.9 s of remesh at 1024×1024) therefore drains over frames instead of
+   freezing the UI in one frame; extraction reads the field, never neighbour
+   meshes, so deferring chunks stays crack-free. Tests/bench use the
+   unlimited `editor_remesh_dirty`. The stats line shows `REMESH --` on
+   frames with no dirty chunks (the EMA only updates on active frames); the
+   on-panel line is compact (31-char textbox) and the full stats go to stderr.
 4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
    uploads are counted per frame in the stats line.
 
@@ -201,6 +210,29 @@ git submodule update --init --recursive
 ./build/linux-Release/loom --bench      # extraction / remesh / raster timings
 ```
 
+**CLion/CLion Nova:** the repo root has `CMakePresets.json` — reopen the
+project and the presets appear as CMake profiles (Settings → Build, Execution,
+Deployment → CMake → CMake Presets): `linux-debug`, `linux-release`,
+`linux-release-perf` (Release + `LOOM_PERF=ON` verbose `[perf]` timing) on
+Linux, `windows-debug` / `windows-release` on Windows. They use the same
+build directories as the scripts above (`build/linux-Release`, …), so CLI and
+IDE builds share artifacts. Note the Debug profile is `-O0` — use
+`linux-release` for real performance numbers. Command-line equivalents:
+`cmake --preset linux-release && cmake --build --preset linux-release`.
+
+### Utilities
+
+- `png2manifold` (built alongside everything else, `utility/png2manifold.c`) —
+  extrude a PNG's colour data into a `.manifold` voxel asset:
+  `./build/linux-Release/png2manifold assets/test.png out.manifold 8 [name]`
+  writes the folder form (`out.manifold/manifest.scm` + one identical
+  `layers/NNN.plane` per z slice; dims `png_w × png_h × depth`, axis z,
+  encoding rgba). Rule: every PNG pixel becomes the same colour in **all**
+  z layers; pixel alpha < 128 → empty voxel, otherwise solid (SPEC alpha is
+  0/255). The tool self-validates the written asset with the manifold
+  library before exiting 0, and the result loads directly via the editor's
+  LOAD (`sfield_load_manifold`).
+
 The windowed run needs a Vulkan driver and a Wayland or X11 session: the
 Vulkan-Loader submodule is built with the platform WSI surface extensions on
 Linux (Wayland always — it dlopens `libwayland-client` at runtime; XCB/Xlib
@@ -218,10 +250,13 @@ for `field/backend/field_glfw.h`; nothing links it yet.
 
 A fresh window opens on an **empty grid** (no chunks) — terrain is
 generated on demand from the dedicated **TERRAIN** panel (top-right node,
-`editor/terragen.scm`): **MAX H** (max elevation), **FEATURE** (noise feature
-size), **SEED** (deterministic — same seed gives identical terrain, parameters
-logged to stdout), **ROCKS** (boulders), then **GENERATE** (clears the volume
-and generates heightmap terrain: fractal value noise, one exact-box UNION stamp
+`editor/terragen.scm`): **SIZE X / SIZE Y** (terrain size in cells, 32..2048 —
+2048 max for now; applied on **GENERATE**, which resizes the workspace and the
+ground grid to match, centred on the origin, z extent unchanged), **MAX H**
+(max elevation), **FEATURE** (noise feature size), **SEED** (deterministic —
+same seed gives identical terrain, parameters logged to stdout), **ROCKS**
+(boulders), then **GENERATE** (clears the volume and generates heightmap
+terrain: fractal value noise, one exact-box UNION stamp
 per column, one uniform material — the `loom-brush-material` tuning value;
 the terrain spans the full workspace x/y, the same xy size as the ground grid)
 and **CLEAR**
@@ -271,6 +306,13 @@ visuals need a windowed run on real hardware — run `loom.exe` and cycle the
 VIEW modes; stderr logs the per-frame stats line (`LOOM_PROFILE=1` adds
 phase timings).
 
+**Debug log:** all diagnostics (`[editor]` lifecycle, per-frame `[stats]`,
+verbose `[perf]` in `LOOM_PERF` builds, `[mesh]`, errors) are written to
+**`loom-debug.log` next to the running `loom` binary** — truncated each run,
+flushed per line, so it survives a hang/kill. `LOOM_LOG=<path>` overrides the
+location; the file is gitignored (AGENTS.md §8.1). Errors also go to stderr;
+`[perf]`/`[stats]` are file-only so an IDE console can never block the loop.
+
 Debug levers for a blank viewport (also printed on frame 2: a one-shot
 `[mesh] probe` line with the SN stencil value at the viewport centre, the
 expected node index, triangle count and GPU-path status):
@@ -278,6 +320,12 @@ expected node index, triangle count and GPU-path status):
 - `LOOM_MESH_SW=1` — force the software raster path (skips the GPU mesh
   path entirely). Meshes appear → the fault is in the GPU path; still
   blank → extraction/sync.
+- `LOOM_PERF=ON` (CMake option, rebuild; preset `linux-release-perf`) — verbose
+  `[perf]` timing in `loom-debug.log`: per-frame phase totals (pump/mid/draw/
+  begin/upload/mesh/pass/present), every budgeted remesh batch with
+  dirty-remaining, and the GENERATE phase split (resize / heightmap / fill).
+- `LOOM_REMESH_MS=<ms>` — runtime override of the remesh budget per frame
+  (6 ms busy / 16 ms idle, `EDITOR_REMESH_BUDGET_S`) without a rebuild.
 - `LOOM_MESH_NOSNCLIP=1` — composite the mesh overlay everywhere, without
   the viewport-node SN clip. Meshes appear → the SN stencil content is the
   fault; still blank → the offscreen mesh pass.

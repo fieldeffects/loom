@@ -302,6 +302,25 @@ The initial runtime loop stays simple and deterministic:
 
 Exact fixed timestep, interpolation strategy, and hook cadence are open implementation decisions. **Do not tie simulation correctness to rendering frame rate.**
 
+### 8.1 Debug log (standing rule)
+
+All loom diagnostic output — lifecycle (`[editor]`), the per-frame stats line
+(`[stats]`), verbose per-frame timing (`[perf]`, only in `LOOM_PERF` builds),
+mesh-path notes (`[mesh]`) and errors — is written to **`loom-debug.log` next
+to the running `loom` binary** (e.g. `build/linux-Release/loom-debug.log`,
+`cmake-build-debug/loom-debug.log`). The file is truncated at process start
+and flushed on every line, so it stays complete even if the process hangs or
+is SIGKILLed. Override the location with `LOOM_LOG=<path>`. Errors are
+additionally printed to stderr; high-volume lines (`[perf]`/`[stats]`) are
+file-only so an IDE console pipe can never block the loop. `loom-debug.log` is
+gitignored — never commit it.
+
+To capture verbose per-frame timing, build the `linux-release-perf` CMake
+preset (`cmake --preset linux-release-perf`, i.e. `-DLOOM_PERF=ON`), run, then
+read the log file. Runtime knobs without a rebuild: `LOOM_REMESH_MS=<ms>`
+(remesh budget per frame), `LOOM_PROFILE=1` (periodic `[prof]` line). Never
+scrape an IDE console to get debug info — the log file is the source of truth.
+
 ---
 
 ## 9. Assets: PLANE and Tooling
@@ -412,6 +431,7 @@ When working in this repository, coding agents should:
 15. If a requirement is ambiguous, state the assumption. Ask before making an irreversible architectural choice.
 16. Do not claim a feature is implemented unless it exists and has been verified.
 17. Declare UI (nodes, entities, widget layouts) in s7 scripts, not in C — see docs/gui.md. Layout lives in `editor/common.scm` (shared helpers: the `sector` macro), one `.scm` per node type (`editor/viewport.scm`, `editor/toolbar.scm`, …) using the `<prefix>-width/-height/-id/-anchors/-descriptor` convention, and the entry point `editor/init.scm` which calls `load-module`/`place-node` per node over the `field/field_s7.h` bindings. C hosts the interpreter, binds constants/primitives (including plugin sector type ids like `ST_VIEWPORT`), and only reads back the handles/UIDs the scripts publish; per-frame updates to widgets go through the same bindings (`set-text`, …), never per-frame Scheme evaluation.
+18. Debug info lives in `loom-debug.log` next to the loom binary (LOOM_LOG=<path> overrides) — see §8.1. Read that file for `[editor]`/`[stats]`/`[perf]`/`[mesh]` output; do not scrape IDE consoles, and never pipe loom's stderr through a console that can block.
 
 ### Change proposals
 

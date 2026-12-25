@@ -12,6 +12,8 @@ cmake-build-asan-gl
 .idea
 shaders/*.spv
 editor_headless.ppm
+loom-debug.log
+test-save/
 loom-save/
 mesh_resolve.ppm
 mesh_sn.ppm

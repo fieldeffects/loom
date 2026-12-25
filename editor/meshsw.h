@@ -239,10 +239,61 @@ typedef struct {
     int32_t  chunk;          ///< owning volume chunk (-1 for extra meshes)
 } SwHit;
 
+/** @brief World-space AABB of one chunk mesh — the pick pre-filter. Cached per
+ *         chunk by the host (computed once per remesh), so sw_pick never scans
+ *         all triangles of all chunks per call. */
+typedef struct {
+    float lox, loy, loz, hix, hiy, hiz;
+    bool  valid;
+} SwAabb;
+
+static inline void sw_mesh_aabb(const SNMesh* restrict m, SwAabb* restrict out) {
+    if (!m || m->vert_count == 0 || !m->v) { out->valid = false; return; }
+    float lox = 1e30f, loy = 1e30f, loz = 1e30f;
+    float hix = -1e30f, hiy = -1e30f, hiz = -1e30f;
+    for (uint32_t i = 0; i < m->vert_count; ++i) {
+        const SNVertex* v = &m->v[i];
+        if (v->px < lox) lox = v->px;  if (v->px > hix) hix = v->px;
+        if (v->py < loy) loy = v->py;  if (v->py > hiy) hiy = v->py;
+        if (v->pz < loz) loz = v->pz;  if (v->pz > hiz) hiz = v->pz;
+    }
+    out->lox = lox; out->loy = loy; out->loz = loz;
+    out->hix = hix; out->hiy = hiy; out->hiz = hiz;
+    out->valid = true;
+}
+
+/** @brief Ray vs AABB (slab test); true = the ray intersects the box at t >= 0. */
+static inline bool sw_ray_aabb(const SwRay* restrict r, const SwAabb* restrict b) {
+    if (!b->valid) return false;
+    const float o[3] = { r->ox, r->oy, r->oz };
+    const float d[3] = { r->dx, r->dy, r->dz };
+    const float lo[3] = { b->lox, b->loy, b->loz };
+    const float hi[3] = { b->hix, b->hiy, b->hiz };
+    float tmin = 0.0f, tmax = 1e30f;
+    for (int a = 0; a < 3; ++a) {
+        if (fabsf(d[a]) < 1e-9f) {
+            if (o[a] < lo[a] || o[a] > hi[a]) return false;
+        } else {
+            float t1 = (lo[a] - o[a]) / d[a], t2 = (hi[a] - o[a]) / d[a];
+            if (t1 > t2) { const float tmp = t1; t1 = t2; t2 = tmp; }
+            if (t1 > tmin) tmin = t1;
+            if (t2 < tmax) tmax = t2;
+            if (tmin > tmax) return false;
+        }
+    }
+    return true;
+}
+
 /**
  * @brief Nearest ray/mesh hit over an array of meshes (Moller-Trumbore).
  * @param chunks  per-chunk meshes of the volume (chunk index reported), or
  *                pass nullptr to treat all as "extra" (-1).
+ * @param chunk_aabbs  optional per-chunk world AABBs (sw_mesh_aabb) used to
+ *                pre-filter: chunks whose box the ray misses are skipped
+ *                without scanning their triangles. Without them every call
+ *                scans ALL triangles — at 1024^2 that is ~3.2M tests per
+ *                mouse-motion event, which froze the event pump. Pass nullptr
+ *                to disable the filter.
  * @param extra   additional regular meshes sharing the vertex layout (drawn
  *                by the GPU through the same pipeline); none in the editor
  *                for now — pass nullptr/0.
@@ -250,6 +301,7 @@ typedef struct {
  */
 static bool sw_pick(const SwRay* restrict r,
                     const SNMesh* restrict chunks, uint32_t chunk_count,
+                    const SwAabb* restrict chunk_aabbs,
                     const SNMesh* restrict* restrict extra, const int32_t* restrict extra_ids,
                     uint32_t extra_count,
                     SwHit* restrict out) {
@@ -314,6 +366,8 @@ static bool sw_pick(const SwRay* restrict r,
         (void)ms; (void)count; (void)base_id;
         for (uint32_t mi = 0; mi < count; ++mi) {
             const SNMesh* m = &ms[mi];
+            /* AABB pre-filter for volume chunks: skip boxes the ray misses */
+            if (pass == 0 && chunk_aabbs && !sw_ray_aabb(r, &chunk_aabbs[mi])) continue;
             for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
                 const SNVertex* a = &m->v[i];
                 const SNVertex* b = &m->v[i + 1];

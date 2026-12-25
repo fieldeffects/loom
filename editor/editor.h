@@ -66,6 +66,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* LOOM_PERF (CMake option, default OFF): verbose timing on stderr — per-frame
+ * totals, budgeted-remesh batches, and GENERATE phase breakdowns. Compile-time
+ * switch so release builds stay silent; runtime env knobs below complement it. */
+#if defined(LOOM_PERF)
+    #define LOOM_PERF_LOG(...) do { LOOM_LOG("[perf] " __VA_ARGS__); \
+        if (loom_log_fp) { fputc('\n', loom_log_fp); fflush(loom_log_fp); } } while (0)
+#else
+    #define LOOM_PERF_LOG(...) ((void)0)
+#endif
+
 #if defined(_WIN32)
     #include <direct.h>    /* _mkdir */
 #else
@@ -162,6 +172,7 @@ typedef struct {
     bool        view_btn_was, save_btn_was, load_btn_was;
 
     /* terrain generator node (editor/terragen.scm; sliders + GENERATE/CLEAR) */
+    Entity*     tg_sizex, *tg_sizey;
     Entity*     tg_maxh, *tg_feature, *tg_seed, *tg_rocks, *tg_gen, *tg_clear;
     bool        tg_gen_was, tg_clear_was;
     SFTerrainParams terragen;       ///< live parameters read from the sliders
@@ -198,6 +209,8 @@ typedef struct {
     int         extractor;         ///< active extractor (EXT_*); a switch = full remesh
     SNMesh*     meshes;            ///< per-chunk extracted meshes (index-stable)
     uint32_t    mesh_cap;
+    SwAabb*     mesh_aabb;         ///< per-chunk world AABBs, cached per remesh (sw_pick pre-filter)
+    uint32_t    picks_this_pump;   ///< hover picks already done this event pump (cap: 1)
 
     /* tuning (editor/tuning.scm; read back at startup) */
     EditorLight light;
@@ -211,6 +224,7 @@ typedef struct {
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
     uint32_t    dirty_last;        ///< chunks remeshed last frame
+    uint32_t    dirty_left;        ///< chunks still dirty (drives frame pacing)
     uint64_t    tri_count;
     uint32_t    uploads_last;
 
@@ -396,13 +410,13 @@ static void editor_read_tuning(Editor* restrict ed) {
  *        the handles the host drives directly.
  */
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
-    fprintf(stderr, "[editor] build_ui: field\n");
+    LOOM_ERR("[editor] build_ui: field\n");
     Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
     ed->field = f;
     const uint32_t vp_type = field_viewport_register(f);
     field_viewport_bind_volume(&ed->world);
 
-    fprintf(stderr, "[editor] build_ui: s7\n");
+    LOOM_ERR("[editor] build_ui: s7\n");
     s7_scheme* s7 = s7_init();
     ed->s7 = s7;
     field_s7_bind(s7, f);   /* *field*, constants, create-node / place-node / load-module / … */
@@ -422,7 +436,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
     };
     for (size_t i = 0; i < sizeof(scm_files) / sizeof(scm_files[0]); ++i) {
-        printf("[editor] loading %s (%lld bytes)\n", scm_files[i].name, (long long)scm_files[i].bytes);
+        LOOM_ERR("[editor] loading %s (%lld bytes)\n", scm_files[i].name, (long long)scm_files[i].bytes);
         s7_load_c_string(s7, scm_files[i].src, scm_files[i].bytes);
     }
     editor_read_tuning(ed);
@@ -445,6 +459,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
     ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
     ed->load_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-load-uid"));
+    ed->tg_sizex      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-sizex-uid"));
+    ed->tg_sizey      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-sizey-uid"));
     ed->tg_maxh       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-maxh-uid"));
     ed->tg_feature    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-feature-uid"));
     ed->tg_seed       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tg-seed-uid"));
@@ -481,9 +497,10 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->brush_slider || !ed->norm_slider ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
+        !ed->tg_sizex || !ed->tg_sizey ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
         !ed->tg_gen || !ed->tg_clear)
-        fprintf(stderr, "[editor] init.scm did not publish the expected handles\n");
+        LOOM_ERR("[editor] init.scm did not publish the expected handles\n");
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -531,7 +548,7 @@ static void editor_set_extractor(Editor* restrict ed, int mode) {
     for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
         ed->world.chunks[i].dirty = true;
     ed->field->repaint = true;
-    fprintf(stderr, "[editor] extractor: %s (full remesh queued)\n",
+    LOOM_ERR("[editor] extractor: %s (full remesh queued)\n",
             mode == EXT_DCON ? "DUAL CONTOURING (QEF)" : "NAIVE SURFACE NETS");
 }
 
@@ -541,11 +558,11 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
                 (SFCoord){ ext->bx0, ext->by0, ext->bz0 },
                 (SFCoord){ ext->bx1, ext->by1, ext->bz1 });
     if (!snets_ctx_init(&ed->snctx, ed->world.chunk)) {
-        fprintf(stderr, "[editor] extraction scratch alloc failed\n");
+        LOOM_ERR("[editor] extraction scratch alloc failed\n");
         exit(1);
     }
     if (!dcon_ctx_init(&ed->dconctx, ed->world.chunk)) {
-        fprintf(stderr, "[editor] dcon scratch alloc failed\n");
+        LOOM_ERR("[editor] dcon scratch alloc failed\n");
         exit(1);
     }
     /* extractor tunable defaults (match the toolbar sliders' dv) */
@@ -561,13 +578,62 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     ed->field->repaint = true;   /* draw the freshly built scene without input */
 }
 
+/* terragen SIZE X/Y slider limits (cells; 2048 max for now — a 2048² world is
+ * 8192 chunks ≈ 1.6 GB of cell storage once generated). */
+#define EDITOR_TERRAIN_MIN_SIZE 32u
+#define EDITOR_TERRAIN_MAX_SIZE 2048u
+
 /** @brief Default terrain-generator parameters (match terragen.scm defaults). */
 static void editor_terragen_defaults(Editor* restrict ed) {
-    ed->terragen = (SFTerrainParams){ 20260101u, 24.0f, 18.0f, 20u, 1 };
+    ed->terragen = (SFTerrainParams){
+        .seed = 20260101u, .max_height = 24.0f, .feature = 18.0f,
+        .rocks = 20u, .material = 1, .size_x = 128, .size_y = 128
+    };
 }
 
 /**
- * @brief GENERATE button (terragen node): clear the volume and procedurally
+ * @brief Resize the workspace to @p sx × @p sy × (unchanged z) cells, centred
+ *        on the origin. The SField is re-initialised IN PLACE — the viewport's
+ *        bound volume pointer stays valid — and every derived per-chunk cache
+ *        (host meshes + GPU vertex buffers) is dropped, because chunk indices
+ *        restart from 0 and old buffers/revisions must not be reused. The
+ *        ground grid is redrawn (signature invalidated) and refit to window.
+ *        No-op when the bounds are unchanged.
+ */
+static void editor_world_resize(Editor* restrict ed, uint32_t sx, uint32_t sy) {
+    auto ext = (Viewport*)ed->viewport->extension;
+    const int32_t hx = (int32_t)(sx / 2), hy = (int32_t)(sy / 2);
+    const SFCoord bmin = { -hx, -hy, ext->bz0 };
+    const SFCoord bmax = { bmin.x + (int32_t)sx, bmin.y + (int32_t)sy, ext->bz1 };
+    if (bmin.x == ed->world.bmin.x && bmin.y == ed->world.bmin.y &&
+        bmin.z == ed->world.bmin.z && bmax.x == ed->world.bmax.x &&
+        bmax.y == ed->world.bmax.y && bmax.z == ed->world.bmax.z)
+        return;   /* size unchanged — keep the world (and its caches) as is */
+    const uint32_t chunk = ed->world.chunk;
+    for (uint32_t i = 0; i < ed->mesh_cap; ++i) free(ed->meshes[i].v);
+    free(ed->meshes);
+    free(ed->mesh_aabb);
+    ed->meshes = nullptr;
+    ed->mesh_aabb = nullptr;
+    ed->mesh_cap = 0;
+#if defined(LOOM_RENDERER_VULKAN)
+    mesh_gpu_reset_chunks(&ed->mesh_gpu, &ed->renderer);
+#endif
+    sfield_free(&ed->world);
+    sfield_init(&ed->world, chunk, bmin, bmax);
+    ext->bx0 = bmin.x; ext->by0 = bmin.y; ext->bz0 = bmin.z;
+    ext->bx1 = bmax.x; ext->by1 = bmax.y; ext->bz1 = bmax.z;
+    ext->sig_valid = false;        /* force the ground grid to redraw at the new extent */
+    ext->hover_valid = false;
+    field_viewport_fit_grid(ed->viewport);
+    ed->field->repaint = true;
+    LOOM_ERR("[editor] workspace resized: [%d..%d) x [%d..%d) x [%d..%d) cells\n",
+           bmin.x, bmax.x, bmin.y, bmax.y, bmin.z, bmax.z);
+}
+
+/**
+ * @brief GENERATE button (terragen node): apply the SIZE X/Y sliders (resize
+ *        the workspace when changed), clear the volume and procedurally
  *        generate random terrain from the current slider parameters
  *        (deterministic per seed; the parameters are logged). The next
  *        per-frame remesh picks up the dirty chunks.
@@ -575,11 +641,25 @@ static void editor_terragen_defaults(Editor* restrict ed) {
 static void editor_generate_terrain(Editor* restrict ed) {
     const double t0 = editor_now_dbg();
     ed->terragen.material = ed->brush_material;   /* uniform: loom-brush-material tuning value (no MAT slider anymore) */
+    if (ed->terragen.size_x < EDITOR_TERRAIN_MIN_SIZE) ed->terragen.size_x = EDITOR_TERRAIN_MIN_SIZE;
+    if (ed->terragen.size_x > EDITOR_TERRAIN_MAX_SIZE) ed->terragen.size_x = EDITOR_TERRAIN_MAX_SIZE;
+    if (ed->terragen.size_y < EDITOR_TERRAIN_MIN_SIZE) ed->terragen.size_y = EDITOR_TERRAIN_MIN_SIZE;
+    if (ed->terragen.size_y > EDITOR_TERRAIN_MAX_SIZE) ed->terragen.size_y = EDITOR_TERRAIN_MAX_SIZE;
+    editor_world_resize(ed, ed->terragen.size_x, ed->terragen.size_y);
+#if defined(LOOM_PERF)
+    const double t_resized = editor_now_dbg();
+#endif
     sfield_clear(&ed->world);
     sfield_scene_terrain(&ed->world, ed->terragen);
     ed->field->repaint = true;
-    printf("[editor] GENERATE terrain: seed %u, max height %.1f, feature %.1f, rocks %u, mat %u"
+#if defined(LOOM_PERF)
+    LOOM_PERF_LOG("generate phases: resize %.1fms  clear+fill %.1fms  total %.1fms",
+                  (t_resized - t0) * 1e3, (editor_now_dbg() - t_resized) * 1e3,
+                  (editor_now_dbg() - t0) * 1e3);
+#endif
+    LOOM_ERR("[editor] GENERATE terrain: size %ux%u, seed %u, max height %.1f, feature %.1f, rocks %u, mat %u"
            " — %u chunks, %.1f ms\n",
+           ed->terragen.size_x, ed->terragen.size_y,
            ed->terragen.seed, ed->terragen.max_height, ed->terragen.feature,
            ed->terragen.rocks, ed->terragen.material,
            ed->world.chunk_count, (editor_now_dbg() - t0) * 1e3);
@@ -589,25 +669,37 @@ static void editor_generate_terrain(Editor* restrict ed) {
 static void editor_clear_world(Editor* restrict ed) {
     sfield_clear(&ed->world);
     ed->field->repaint = true;
-    printf("[editor] CLEAR: volume empty\n");
+    LOOM_ERR("[editor] CLEAR: volume empty\n");
 }
 
 /** @brief Ensure the per-chunk mesh array covers the volume's chunks. */
 static void editor_meshes_sync(Editor* restrict ed) {
     if (ed->mesh_cap < ed->world.chunk_count) {
+        const uint32_t old = ed->mesh_cap;
         ed->meshes = realloc(ed->meshes, ed->world.chunk_count * sizeof(SNMesh));
-        memset(ed->meshes + ed->mesh_cap, 0,
-               (ed->world.chunk_count - ed->mesh_cap) * sizeof(SNMesh));
+        memset(ed->meshes + old, 0,
+               (ed->world.chunk_count - old) * sizeof(SNMesh));
+        ed->mesh_aabb = realloc(ed->mesh_aabb, ed->world.chunk_count * sizeof(SwAabb));
+        memset(ed->mesh_aabb + old, 0,
+               (ed->world.chunk_count - old) * sizeof(SwAabb));   /* valid=false */
         ed->mesh_cap = ed->world.chunk_count;
     }
 }
 
 /**
- * @brief Remesh every dirty chunk ONCE (the per-frame remesh step). Chunks
- *        are re-extracted at most once per frame by construction: this is
- *        the only consumer of the dirty flags. Updates the host metrics.
+ * @brief Remesh dirty chunks, each ONCE at most (the extractor clears the
+ *        dirty flag — this is the only consumer of the flags). With
+ *        @p budget_s > 0, stop once the budget is spent (always finishing at
+ *        least one chunk) and leave the rest dirty for the next frame.
+ *        The interactive loop calls this with a small per-frame budget so a
+ *        GENERATE-sized remesh (hundreds of ms at 1024^2) drains over many
+ *        frames instead of freezing the UI in one frame; tests and bench
+ *        call the unlimited editor_remesh_dirty. Extraction reads the field,
+ *        never neighbour meshes, so deferring chunks is crack-free — their
+ *        border vertices are recomputed from identical world samples whenever
+ *        they do remesh. Updates the host metrics.
  */
-static void editor_remesh_dirty(Editor* restrict ed) {
+static void editor_remesh_dirty_impl(Editor* restrict ed, double budget_s) {
     editor_meshes_sync(ed);
     /* push the toolbar tunables into the extraction scratch (both extractors
      * share the iso level and the normal gradient step) */
@@ -617,24 +709,63 @@ static void editor_remesh_dirty(Editor* restrict ed) {
     ed->dconctx.h   = ed->snets_h;
     ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);   /* keep marking in sync with NORM */
     uint32_t dirty = 0;
-    double t0 = editor_now_dbg();
+    const double t0 = editor_now_dbg();
+    double spent = 0.0;
     for (uint32_t i = 0; i < ed->world.chunk_count; ++i) {
         if (!ed->world.chunks[i].dirty) continue;
-        ++dirty;
+        if (dirty > 0 && budget_s > 0.0 && spent >= budget_s) break;
         if (ed->extractor == EXT_DCON)
             dcon_extract(&ed->world, i, &ed->dconctx, &ed->meshes[i]);
         else
             snets_extract(&ed->world, i, &ed->snctx, &ed->meshes[i]);
+        sw_mesh_aabb(&ed->meshes[i], &ed->mesh_aabb[i]);   /* pick pre-filter cache */
+        ++dirty;
+        spent = editor_now_dbg() - t0;
     }
     if (dirty) {
-        const double ms = (editor_now_dbg() - t0) * 1e3;
+        const double ms = spent * 1e3;
         ed->remesh_ms = ed->remesh_ms > 0.0 ? ed->remesh_ms * 0.8 + ms * 0.2 : ms;
     }
     ed->dirty_last = dirty;
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+        if (ed->world.chunks[i].dirty) ++left;
+    ed->dirty_left = left;
     uint64_t tris = 0;
     for (uint32_t i = 0; i < ed->world.chunk_count && i < ed->mesh_cap; ++i)
         tris += ed->meshes[i].tri_count;
     ed->tri_count = tris;
+#if defined(LOOM_PERF)
+    if (dirty)
+        LOOM_PERF_LOG("remesh %.2fms  chunks %u  dirty-left %u/%u  tris %llu",
+                      spent * 1e3, dirty, left, ed->world.chunk_count,
+                      (unsigned long long)ed->tri_count);
+#endif
+}
+
+/** @brief Remesh ALL dirty chunks now (tests, bench, headless capture). */
+static void editor_remesh_dirty(Editor* restrict ed) {
+    editor_remesh_dirty_impl(ed, -1.0);
+}
+
+/* Per-frame remesh budget: 6 ms of extraction per frame leaves the rest of the
+ * frame to input + render, so the UI stays responsive while a large dirty
+ * set (terrain GENERATE, big carve) drains over frames. */
+#define EDITOR_REMESH_BUDGET_S 0.006
+
+/** @brief The per-frame remesh step in the interactive loop (budgeted).
+ *         @p busy = the frame already has input/redraw work — then keep the
+ *         small budget so interaction stays smooth; on otherwise-idle frames
+ *         (e.g. while a GENERATE dirty set drains) spend more per frame.
+ *         Debug knob: LOOM_REMESH_MS=<ms> overrides both budgets (read once). */
+static void editor_remesh_frame(Editor* restrict ed, bool busy) {
+    static double budget_busy = -1.0, budget_idle = -1.0;
+    if (budget_busy < 0.0) {
+        const char* e = getenv("LOOM_REMESH_MS");
+        budget_busy = e ? strtod(e, nullptr) * 1e-3 : EDITOR_REMESH_BUDGET_S;
+        budget_idle = e ? budget_busy : 0.016;   /* idle frames: 16 ms */
+    }
+    editor_remesh_dirty_impl(ed, busy ? budget_busy : budget_idle);
 }
 
 /* --- editing --------------------------------------------------------------------- */
@@ -661,8 +792,17 @@ static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z
     SwRay ray;
     editor_cam_ray(&cam, (float)fx, (float)fy, &ray);
     editor_meshes_sync(ed);
-    return sw_pick(&ray, ed->meshes, ed->world.chunk_count,
-                   nullptr, nullptr, 0, hit);
+#if defined(LOOM_PERF)
+    const double pk0 = editor_now_dbg();
+#endif
+    const bool hit_ok = sw_pick(&ray, ed->meshes, ed->world.chunk_count, ed->mesh_aabb,
+                                nullptr, nullptr, 0, hit);
+#if defined(LOOM_PERF)
+    LOOM_PERF_LOG("pick %.3fms at (%d,%d) hit=%d tris=%llu chunks=%u",
+                  (editor_now_dbg() - pk0) * 1e3, fx, fy, (int)hit_ok,
+                  (unsigned long long)ed->tri_count, ed->world.chunk_count);
+#endif
+    return hit_ok;
 }
 
 /** @brief LMB press: brush at the picked surface (or the ground plane). */
@@ -746,7 +886,7 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         const bool down = ed->view_btn->value[CP_COARSE] > 0.5f;
         if (down && !ed->view_btn_was) {
             editor_set_view_mode(ed, ext->mode + 1);
-            fprintf(stderr, "[editor] debug view: %d (%s)\n",
+            LOOM_ERR("[editor] debug view: %d (%s)\n",
                     ext->mode, EDITOR_VIEW_NAMES[ext->mode]);
         }
         ed->view_btn_was = down;
@@ -756,7 +896,7 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         if (down && !ed->save_btn_was) {
             /* .manifold folder asset (manifest.scm + PLANE layers + exact SDF)
              * plus the scene light(s) as a top-level (light ...) key */
-            printf("[editor] save: %s\n",
+            LOOM_ERR("[editor] save: %s\n",
                    sfield_save_manifold(&ed->world, ed->materials, &ed->light,
                                         ed->points, ed->point_count, "loom-save.manifold")
                        ? "ok (loom-save.manifold/)" : "FAILED");
@@ -782,11 +922,11 @@ static void editor_poll_toolbar(Editor* restrict ed) {
                     ed->light_sel = (int)ed->point_count - 1;
                 editor_lights_sync_panel(ed);   /* panel sliders follow the load */
                 ed->field->repaint = true;
-                printf("[editor] load: ok (%u chunks, sun %.2f %.2f %.2f int %.2f, %u point lights)\n",
+                LOOM_ERR("[editor] load: ok (%u chunks, sun %.2f %.2f %.2f int %.2f, %u point lights)\n",
                        ed->world.chunk_count, ed->light.dx, ed->light.dy, ed->light.dz,
                        ed->light.intensity, ed->point_count);
             } else {
-                printf("[editor] load: FAILED (loom-save.manifold present?)\n");
+                LOOM_ERR("[editor] load: FAILED (loom-save.manifold present?)\n");
             }
         }
         ed->load_btn_was = down;
@@ -799,6 +939,16 @@ static void editor_poll_toolbar(Editor* restrict ed) {
  *        ed->terragen, fire GENERATE / CLEAR on the rising edge of a click.
  */
 static void editor_poll_terragen(Editor* restrict ed) {
+    if (ed->tg_sizex) {
+        const float v = ed->tg_sizex->value[CP_COARSE] + ed->tg_sizex->value[CP_FINE];
+        ed->terragen.size_x = (uint32_t)(v < (float)EDITOR_TERRAIN_MIN_SIZE ? (float)EDITOR_TERRAIN_MIN_SIZE
+                                              : (v > (float)EDITOR_TERRAIN_MAX_SIZE ? (float)EDITOR_TERRAIN_MAX_SIZE : v));
+    }
+    if (ed->tg_sizey) {
+        const float v = ed->tg_sizey->value[CP_COARSE] + ed->tg_sizey->value[CP_FINE];
+        ed->terragen.size_y = (uint32_t)(v < (float)EDITOR_TERRAIN_MIN_SIZE ? (float)EDITOR_TERRAIN_MIN_SIZE
+                                              : (v > (float)EDITOR_TERRAIN_MAX_SIZE ? (float)EDITOR_TERRAIN_MAX_SIZE : v));
+    }
     if (ed->tg_maxh) {
         const float v = ed->tg_maxh->value[CP_COARSE] + ed->tg_maxh->value[CP_FINE];
         if (v >= 1.0f) ed->terragen.max_height = v > 40.0f ? 40.0f : v;
@@ -988,7 +1138,7 @@ static void editor_poll_lights(Editor* restrict ed) {
             ed->points[idx] = (EditorPointLight){ 0.0f, 0.0f, 24.0f, 1.0f, 1.0f, 1.0f, 1.0f };
             editor_set_slider(ed->lt_sel, (float)idx);
             editor_lights_show_point(ed, idx);
-            printf("[editor] light: added point %u at (%.0f %.0f %.0f) — %u active\n",
+            LOOM_ERR("[editor] light: added point %u at (%.0f %.0f %.0f) — %u active\n",
                    idx, ed->points[idx].x, ed->points[idx].y, ed->points[idx].z,
                    ed->point_count);
         }
@@ -1000,7 +1150,7 @@ static void editor_poll_lights(Editor* restrict ed) {
             for (uint32_t i = sel; i + 1 < ed->point_count; ++i)
                 ed->points[i] = ed->points[i + 1];
             --ed->point_count;
-            printf("[editor] light: removed point %u — %u active\n", sel, ed->point_count);
+            LOOM_ERR("[editor] light: removed point %u — %u active\n", sel, ed->point_count);
             if (ed->lt_sel) editor_set_slider(ed->lt_sel, (float)(sel < ed->point_count ? sel : 0));
             if (ed->point_count > 0) editor_lights_show_point(ed, sel < ed->point_count ? sel : 0);
         }
@@ -1051,7 +1201,7 @@ static void editor_light_select(Editor* restrict ed, int i) {
     ed->light_sel = i;
     editor_set_slider(ed->lt_sel, (float)(i < 0 ? 0 : i));
     if (i >= 0)
-        printf("[editor] light: selected point %d at (%.1f %.1f %.1f)\n",
+        LOOM_ERR("[editor] light: selected point %d at (%.1f %.1f %.1f)\n",
                i, ed->points[i].x, ed->points[i].y, ed->points[i].z);
 }
 
@@ -1081,7 +1231,7 @@ static void editor_sun_tip(const Editor* restrict ed, float* restrict wx,
 /** @brief Select the sun (the default light) as the transform target. */
 static void editor_sun_select(Editor* restrict ed) {
     ed->light_sel = -1;   /* PT SEL slider untouched: it edits point lights */
-    printf("[editor] light: selected the sun (dir %.2f %.2f %.2f)\n",
+    LOOM_ERR("[editor] light: selected the sun (dir %.2f %.2f %.2f)\n",
            ed->light.dx, ed->light.dy, ed->light.dz);
 }
 
@@ -1089,7 +1239,7 @@ static void editor_sun_select(Editor* restrict ed) {
  *         light_sel = -1 means the sun: G/R rotate its direction, S scales intensity. */
 static void editor_xform_begin(Editor* restrict ed, int mode) {
     if (ed->light_sel >= 0 && (uint32_t)ed->light_sel >= ed->point_count) {
-        fprintf(stderr, "[editor] xform: select a light in the scene first (click its marker)\n");
+        LOOM_ERR("[editor] xform: select a light in the scene first (click its marker)\n");
         return;
     }
     ed->xform_mode = mode;
@@ -1104,10 +1254,10 @@ static void editor_xform_begin(Editor* restrict ed, int mode) {
     ed->xform_my = ed->mouse_fy;
     static const char* names[] = { "", "grab", "scale", "rotate" };
     if (ed->light_sel >= 0)
-        fprintf(stderr, "[editor] xform: %s light %d (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
+        LOOM_ERR("[editor] xform: %s light %d (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
                 names[mode & 3], ed->light_sel);
     else
-        fprintf(stderr, "[editor] xform: %s the sun (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
+        LOOM_ERR("[editor] xform: %s the sun (X/Y/Z = dedicated axis op, LMB/Enter confirm, RMB/Esc cancel)\n",
                 names[mode & 3]);
 }
 
@@ -1127,7 +1277,7 @@ static void editor_xform_axis(Editor* restrict ed, int axis) {
                                              0.0f, 0.0f, 0.0f, ed->light.intensity };
     ed->xform_mx = ed->mouse_fx;
     ed->xform_my = ed->mouse_fy;
-    fprintf(stderr, "[editor] xform: dedicated %c-axis operation\n", "XYZ"[axis]);
+    LOOM_ERR("[editor] xform: dedicated %c-axis operation\n", "XYZ"[axis]);
 }
 
 /** @brief Mouse motion during a transform: apply it to the selected light. */
@@ -1550,12 +1700,17 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
             field_viewport_hover_clear(ed->viewport);
         } else {
             /* plain hover: marker at the picked surface (mesh picking keeps
-             * the cursor exactly on the visible geometry) */
-            SwHit hit;
-            if (editor_pick(ed, fx, fy, &hit))
-                field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
-            else
-                field_viewport_hover_clear(ed->viewport);
+             * the cursor exactly on the visible geometry). At most ONE pick
+             * per pump call — a mouse-motion flood must not raycast the
+             * whole mesh per event (that froze the loop at 1024^2); the AABB
+             * pre-filter in sw_pick keeps the single pick cheap. */
+            if (ed->picks_this_pump++ == 0) {
+                SwHit hit;
+                if (editor_pick(ed, fx, fy, &hit))
+                    field_viewport_set_hover(ed->viewport, true, hit.px, hit.py, hit.pz);
+                else
+                    field_viewport_hover_clear(ed->viewport);
+            }
         }
     } else {
         field_viewport_hover_clear(ed->viewport);         /* off the viewport: no cursor */
@@ -1680,6 +1835,7 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
 /** @brief Drain pending SDL events; when wait_ms > 0, block up to wait_ms. */
 static void editor_pump_events(Editor* restrict ed, int wait_ms) {
     SDL_Event e;
+    ed->picks_this_pump = 0;   /* the hover pick is capped at 1 per pump call */
     if (wait_ms > 0) {
         if (!SDL_WaitEventTimeout(&e, wait_ms)) return;
         editor_handle_event(ed, &e);
@@ -1767,12 +1923,12 @@ static int editor_run(uint32_t w, uint32_t h) {
     /* unbuffered stdout: if the process dies mid-frame, the diagnostic
      * prints must still be on the console */
     setvbuf(stdout, nullptr, _IONBF, 0);
-    fprintf(stderr, "[editor] startup %ux%u\n", w, h);
+    LOOM_ERR("[editor] startup %ux%u\n", w, h);
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        fprintf(stderr, "[editor] SDL_Init failed: %s\n", SDL_GetError());
+        LOOM_ERR("[editor] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    fprintf(stderr, "[editor] SDL_Init ok\n");
+    LOOM_ERR("[editor] SDL_Init ok\n");
 #if defined(LOOM_RENDERER_OPENGL)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -1795,16 +1951,16 @@ static int editor_run(uint32_t w, uint32_t h) {
     editor_terragen_defaults(&ed);
 
     ed.window = SDL_CreateWindow("loom — mesh slice", (int)w, (int)h, flags);
-    fprintf(stderr, "[editor] window: %s\n", ed.window ? "ok" : SDL_GetError());
+    LOOM_ERR("[editor] window: %s\n", ed.window ? "ok" : SDL_GetError());
     if (!ed.window) {
-        fprintf(stderr, "[editor] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        LOOM_ERR("[editor] SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
 #if defined(LOOM_RENDERER_OPENGL)
     SDL_GLContext glctx = SDL_GL_CreateContext(ed.window);
     if (!glctx) {
-        fprintf(stderr, "[editor] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        LOOM_ERR("[editor] SDL_GL_CreateContext failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(ed.window);
         SDL_Quit();
         return 1;
@@ -1820,23 +1976,23 @@ static int editor_run(uint32_t w, uint32_t h) {
     }
 
     editor_build_ui(&ed, w, h);
-    fprintf(stderr, "[editor] build_ui returned\n");
+    LOOM_ERR("[editor] build_ui returned\n");
     editor_world_init(&ed, false);   /* empty grid; the terragen node generates */
     /* scale the ground grid so the whole workspace fits the window at start */
     const float fit_zoom = field_viewport_fit_grid(ed.viewport);
-    fprintf(stderr, "[editor] world ready (grid fit zoom %.3f)\n", fit_zoom);
-    printf("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d) — empty grid, TERRAIN panel generates\n",
+    LOOM_ERR("[editor] world ready (grid fit zoom %.3f)\n", fit_zoom);
+    LOOM_ERR("[editor] volume: %u chunks (%u^3 cells), workspace [%d..%d) — empty grid, TERRAIN panel generates\n",
            ed.world.chunk_count, ed.world.chunk, ed.world.bmin.x, ed.world.bmax.x);
 
     if (!renderer_init(&ed.renderer, RENDERER_WINDOW_SDL3(ed.window), w, h)) {
-        fprintf(stderr, "[editor] failed to initialize %s backend\n", EDITOR_RENDERER_NAME);
+        LOOM_ERR("[editor] failed to initialize %s backend\n", EDITOR_RENDERER_NAME);
         SDL_DestroyWindow(ed.window);
         SDL_Quit();
         return 1;
     }
-    printf("[editor] renderer: %s (%ux%u) — LMB brush, RMB select, Esc quit (TERRAIN panel: generate/clear)\n",
+    LOOM_ERR("[editor] renderer: %s (%ux%u) — LMB brush, RMB select, Esc quit (TERRAIN panel: generate/clear)\n",
            EDITOR_RENDERER_NAME, w, h);
-    fprintf(stderr, "[editor] renderer_init ok\n");
+    LOOM_ERR("[editor] renderer_init ok\n");
     editor_upload_all(&ed);
 
 #if defined(LOOM_RENDERER_VULKAN)
@@ -1847,9 +2003,9 @@ static int editor_run(uint32_t w, uint32_t h) {
      * extraction problems from GPU-path problems). */
     const bool force_sw = getenv("LOOM_MESH_SW") != nullptr;
     if (force_sw)
-        fprintf(stderr, "[editor] LOOM_MESH_SW set — forcing the software mesh path\n");
+        LOOM_ERR("[editor] LOOM_MESH_SW set — forcing the software mesh path\n");
     else if (!mesh_gpu_init(&ed.mesh_gpu, &ed.renderer, w, h))
-        fprintf(stderr, "[editor] mesh GPU path unavailable — falling back to software\n");
+        LOOM_ERR("[editor] mesh GPU path unavailable — falling back to software\n");
     if (force_sw || !ed.mesh_gpu.ok) {
         g_sw_ed = &ed;
         field_viewport_mesh_sw = editor_sw_overlay;
@@ -1879,7 +2035,17 @@ static int editor_run(uint32_t w, uint32_t h) {
     while (!ed.quit) {
         LOOM_FRAME_MARK();
         const double iter_t0 = editor_now();
-        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0;
+#if defined(LOOM_PERF)
+        double pf_pump = 0.0, pf_mid = 0.0, pf_begin = 0.0, pf_upload = 0.0;
+        double pf_mesh = 0.0, pf_pass = 0.0, pf_present = 0.0;
+#endif
+        /* pending remesh work counts as frame work: during a GENERATE drain the
+         * pump must not idle-wait 100 ms per frame, or the drain crawls */
+        const bool had_work = ed.input_dirty || ed.field->repaint || ed.pending_w != 0 ||
+                              ed.dirty_left > 0;
+#if defined(LOOM_PERF)
+        const double pump_t0 = editor_now();
+#endif
         if (had_work) {
             const double wait = next_frame - editor_now();
             if (wait > 0.0) editor_pump_events(&ed, (int)(wait * 1000.0) + 1);
@@ -1887,12 +2053,19 @@ static int editor_run(uint32_t w, uint32_t h) {
         } else {
             editor_pump_events(&ed, 100);
         }
+#if defined(LOOM_PERF)
+        pf_pump = (editor_now() - pump_t0) * 1e3;   /* ACTUAL pump time, not the requested wait */
+        const double mid_t0 = editor_now();
+#endif
         editor_apply_pending_resize(&ed);
         editor_poll_toolbar(&ed);
         editor_poll_terragen(&ed);
         editor_poll_lights(&ed);
-        editor_remesh_dirty(&ed);
+        editor_remesh_frame(&ed, had_work);
         field_new_frame(ed.field);
+#if defined(LOOM_PERF)
+        pf_mid = (editor_now() - mid_t0) * 1e3;     /* polls + remesh + field_new_frame */
+#endif
 
         /* Debug hooks (window-size independent). */
         static int frame_no = 0;
@@ -1933,7 +2106,7 @@ static int editor_run(uint32_t w, uint32_t h) {
 #else
             const int gpu_ok = 0;   /* software path build */
 #endif
-            printf("[mesh] probe: SN@vp-center=%u node=%u tris=%llu chunks=%u "
+            LOOM_ERR("[mesh] probe: SN@vp-center=%u node=%u tris=%llu chunks=%u "
                    "dirty=%u gpu=%d\n",
                    field_frame_get(ed.field->layer[SN], px, py),
                    (uint32_t)(ed.viewport_node - ed.field->node),
@@ -1946,6 +2119,11 @@ static int editor_run(uint32_t w, uint32_t h) {
         if (!active) {
             fps_frames = 0;
             fps_t0 = editor_now();
+#if defined(LOOM_PERF)
+            LOOM_PERF_LOG("idle frame: %.1fms total (pump %.1f mid %.1f)  dirty %u left %u  tris %llu",
+                          (editor_now() - iter_t0) * 1e3, pf_pump, pf_mid,
+                          ed.dirty_last, ed.dirty_left, (unsigned long long)ed.tri_count);
+#endif
             continue;
         }
 
@@ -1965,8 +2143,14 @@ static int editor_run(uint32_t w, uint32_t h) {
         uint32_t image_index;
         {
             LOOM_ZONE("renderer_begin_frame");
+#if defined(LOOM_PERF)
+            const double pb0 = editor_now();
+#endif
             const bool ok = renderer_begin_frame(&ed.renderer, &image_index);
             LOOM_ZONE_END();
+#if defined(LOOM_PERF)
+            pf_begin = (editor_now() - pb0) * 1e3;
+#endif
             if (!ok) {
                 int fw2 = 0, fh2 = 0;
                 SDL_GetWindowSizeInPixels(ed.window, &fw2, &fh2);
@@ -1977,8 +2161,14 @@ static int editor_run(uint32_t w, uint32_t h) {
         }
         if (scene) {
             LOOM_ZONE("editor_upload_dirty");
+#if defined(LOOM_PERF)
+            const double pu0 = editor_now();
+#endif
             editor_upload_dirty(&ed);
             LOOM_ZONE_END();
+#if defined(LOOM_PERF)
+            pf_upload = (editor_now() - pu0) * 1e3;
+#endif
         }
 #if defined(LOOM_RENDERER_VULKAN)
         /* Mesh GPU frame: upload changed chunk buffers, shadow pass,
@@ -1986,6 +2176,9 @@ static int editor_run(uint32_t w, uint32_t h) {
          * buffer, outside the backend's render pass). */
         if (ed.mesh_gpu.ok) {
             LOOM_ZONE("mesh_gpu_frame");
+#if defined(LOOM_PERF)
+            const double pm0 = editor_now();
+#endif
             auto ext = (Viewport*)ed.viewport->extension;
             EditorCam cam;
             editor_cam_build(&cam, ed.viewport, ed.field->width, ed.field->height);
@@ -1994,12 +2187,19 @@ static int editor_run(uint32_t w, uint32_t h) {
                                              ed.materials, ed.meshes, ed.world.chunk_count,
                                              nullptr, nullptr, 0,
                                              ext->mode, &ed.world, &ed.viewport->bounds,
-                                             (uint32_t)(ed.viewport_node - ed.field->node));
+                                             (uint32_t)(ed.viewport_node - ed.field->node),
+                                             0.008 /* 8 ms upload budget per frame */);
             LOOM_ZONE_END();
+#if defined(LOOM_PERF)
+            pf_mesh = (editor_now() - pm0) * 1e3;
+#endif
         }
 #endif
         {
             LOOM_ZONE("render_pass");
+#if defined(LOOM_PERF)
+            const double pp0 = editor_now();
+#endif
             renderer_begin_render(&ed.renderer, image_index);
             renderer_draw_layer(&ed.renderer, R_LAYER_BG);
             renderer_draw_layer(&ed.renderer, R_LAYER_NG);
@@ -2014,19 +2214,28 @@ static int editor_run(uint32_t w, uint32_t h) {
             if (ed.field->staging)
                 renderer_draw_layer(&ed.renderer, R_LAYER_ST);
             LOOM_ZONE_END();
+#if defined(LOOM_PERF)
+            pf_pass = (editor_now() - pp0) * 1e3;
+#endif
         }
         {
             LOOM_ZONE("present");
+#if defined(LOOM_PERF)
+            const double pr0 = editor_now();
+#endif
             renderer_end_frame(&ed.renderer, image_index);
             LOOM_ZONE_END();
+#if defined(LOOM_PERF)
+            pf_present = (editor_now() - pr0) * 1e3;
+#endif
             if (frame_no == 1)
-                fprintf(stderr, "[editor] first frame presented\n");
+                LOOM_ERR("[editor] first frame presented\n");
         }
         next_frame = editor_now() + frame_interval;
         if (prof) {
             static int prof_n = 0;
             if (++prof_n % 30 == 1)
-                fprintf(stderr, "[prof] draw %.1f ms  remesh %.2f ms  dirty %u  tris %llu\n",
+                LOOM_LOG("[prof] draw %.1f ms  remesh %.2f ms  dirty %u  tris %llu\n",
                         t_draw * 1e3, ed.remesh_ms, ed.dirty_last,
                         (unsigned long long)ed.tri_count);
         }
@@ -2043,12 +2252,27 @@ static int editor_run(uint32_t w, uint32_t h) {
                 const double vol_mb = (double)ed.world.chunk_count *
                                      ((double)SFIELD_CHUNK_VOL * 6.0) / (1024.0 * 1024.0);
                 const double mesh_mb = 0.0;   /* filled by the GPU path below */
-                snprintf(buf, sizeof buf,
-                         "REMESH %.2fms  DIRTY %u  TRIS %llu  UPLOADS %u  VOL %.1fMB  MESH %.1fMB",
-                         ed.remesh_ms, ed.dirty_last, (unsigned long long)ed.tri_count,
-                         ed.uploads_last, vol_mb, mesh_mb);
+                /* the EMA only updates on frames that actually remeshed —
+                 * show "--" when the last frame had no dirty chunks, so a
+                 * one-off 900 ms GENERATE remesh doesn't read as ongoing.
+                 * The textbox holds TEXTBOX_SIZE-1 = 31 chars, so the on-panel
+                 * line is compact (tris in K/M); the full line goes to stderr. */
+                char rem[24];
+                if (ed.dirty_last > 0) snprintf(rem, sizeof rem, "%.2fms", ed.remesh_ms);
+                else                   snprintf(rem, sizeof rem, "--");
+                char tris[16];
+                if (ed.tri_count >= 1000000u)
+                    snprintf(tris, sizeof tris, "%.2fM", (double)ed.tri_count / 1e6);
+                else if (ed.tri_count >= 1000u)
+                    snprintf(tris, sizeof tris, "%.1fK", (double)ed.tri_count / 1e3);
+                else
+                    snprintf(tris, sizeof tris, "%llu", (unsigned long long)ed.tri_count);
+                snprintf(buf, sizeof buf, "REMESH %s D%u T%s V%uMB",
+                         rem, ed.dirty_last, tris, (unsigned)vol_mb);
                 field_set_text_data(ed.stats_box, buf);
-                fprintf(stderr, "[stats] %s\n", buf);
+                LOOM_LOG("[stats] REMESH %s  DIRTY %u  LEFT %u  TRIS %llu  UPLOADS %u  VOL %.1fMB  MESH %.1fMB\n",
+                        rem, ed.dirty_last, ed.dirty_left, (unsigned long long)ed.tri_count,
+                        ed.uploads_last, vol_mb, mesh_mb);
                 ed.field->repaint = true;
                 fps_frames = 0;
                 fps_t0 = now;
@@ -2065,11 +2289,21 @@ static int editor_run(uint32_t w, uint32_t h) {
                 field_frame_init(&out, ed.field->width, ed.field->height);
                 field_composite(ed.field, &out, 0, 0);
                 if (editor_write_ppm(&out, p) == 0)
-                    printf("[editor] dumped frame (%ux%u) to %s\n",
+                    LOOM_ERR("[editor] dumped frame (%ux%u) to %s\n",
                            ed.field->width, ed.field->height, p);
                 field_frame_flush(&out);
             }
         }
+#if defined(LOOM_PERF)
+        {
+            static int perf_frame = 0;
+            LOOM_PERF_LOG("frame %d: %.1fms total | pump %.1f mid %.1f draw %.1f begin %.1f upload %.1f mesh %.1f pass %.1f present %.1f | remesh %.2fms dirty %u left %u tris %llu chunks %u",
+                          perf_frame++, (editor_now() - iter_t0) * 1e3,
+                          pf_pump, pf_mid, t_draw * 1e3, pf_begin, pf_upload, pf_mesh, pf_pass, pf_present,
+                          ed.remesh_ms, ed.dirty_last, ed.dirty_left,
+                          (unsigned long long)ed.tri_count, ed.world.chunk_count);
+        }
+#endif
     }
 
 #if defined(LOOM_RENDERER_VULKAN)
@@ -2080,6 +2314,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     s7_free(ed.s7);
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
+    free(ed.mesh_aabb);
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
@@ -2123,7 +2358,7 @@ static void editor_bench_remesh(Editor* restrict ed, const char* tag) {
         const double t0 = editor_now_dbg();
         for (uint32_t i = 0; i < ed->world.chunk_count; ++i) ed->world.chunks[i].dirty = true;
         editor_remesh_dirty(ed);
-        printf("[bench] %s cold extract : %8.2f ms  (%u chunks, %llu tris)\n",
+        LOOM_ERR("[bench] %s cold extract : %8.2f ms  (%u chunks, %llu tris)\n",
                tag, (editor_now_dbg() - t0) * 1e3, ed->world.chunk_count,
                (unsigned long long)ed->tri_count);
     }
@@ -2138,7 +2373,7 @@ static void editor_bench_remesh(Editor* restrict ed, const char* tag) {
             ms += (editor_now_dbg() - t0) * 1e3;
             dirty += ed->dirty_last;
         }
-        printf("[bench] %s dirty remesh : %8.2f ms/frame avg over %d  (dirty avg %.1f chunks)\n",
+        LOOM_ERR("[bench] %s dirty remesh : %8.2f ms/frame avg over %d  (dirty avg %.1f chunks)\n",
                tag, ms / N, N, (double)dirty / N);
     }
 }
@@ -2173,7 +2408,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
         meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
                       ed.meshes, ed.world.chunk_count, nullptr, 0, ng, nullptr, zbuf);
         const double ms = (editor_now_dbg() - t0) * 1e3;
-        printf("[bench] software raster: %8.2f ms  (%ux%u, %llu tris)\n",
+        LOOM_ERR("[bench] software raster: %8.2f ms  (%ux%u, %llu tris)\n",
                ms, w, h, (unsigned long long)ed.tri_count);
         free(zbuf);
     }
@@ -2182,18 +2417,19 @@ static int editor_bench(uint32_t w, uint32_t h) {
         const double t0 = editor_now_dbg();
         const bool ok = sfield_save_manifold(&ed.world, ed.materials, &ed.light,
                                             ed.points, ed.point_count, "loom-save.manifold");
-        printf("[bench] manifold save: %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
+        LOOM_ERR("[bench] manifold save: %8.2f ms  (%s)\n", (editor_now_dbg() - t0) * 1e3,
                ok ? "ok" : "FAILED");
     }
 
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
+    free(ed.mesh_aabb);
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
-    printf("[bench] done\n");
+    LOOM_ERR("[bench] done\n");
     return 0;
 }
 
@@ -2258,7 +2494,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     ed.light.ambient = 0.30f;
     ed.light.intensity = 1.0f;
 
-    printf("[headless] build UI (%ux%u)\n", w, h);
+    LOOM_ERR("[headless] build UI (%ux%u)\n", w, h);
     editor_build_ui(&ed, w, h);
     editor_world_init(&ed, true);
     g_sw_ed = &ed;
@@ -2309,15 +2545,17 @@ static int editor_headless(uint32_t w, uint32_t h) {
               "terragen docked top-right: r=%d want w-margin=%d, frame w=%u",
               tg ? (int)tg->at[0].bounds.r : -1, (int)w - (int)m,
               tg ? tg->width : 0);
-        /* slider rows on the pitch grid, in the control column, text height */
-        CHECK(ed.tg_maxh && ed.tg_feature && tg &&
-              ed.tg_maxh->bounds.t - tg->at[0].bounds.t == (int32_t)(pad + 2 * pitch) &&
+        /* slider rows on the pitch grid, in the control column, text height
+         * (terragen.scm: title row 0, SIZE X row 1, SIZE Y row 2, MAX H row 3) */
+        CHECK(ed.tg_sizex && ed.tg_maxh && ed.tg_feature && tg &&
+              ed.tg_sizex->bounds.t - tg->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+              ed.tg_maxh->bounds.t - ed.tg_sizex->bounds.t == (int32_t)(2 * pitch) &&
               ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t == (int32_t)pitch &&
               ed.tg_maxh->bounds.l == tg->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t == (int32_t)rowh,
-              "terragen slider rows on the grid (maxh t-off=%d want %u, pitch=%d want %u, l-off=%d want %u, h=%d want %u)",
-              ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.t - tg->at[0].bounds.t) : -1, pad + 2 * pitch,
-              ed.tg_maxh && ed.tg_feature ? (int)(ed.tg_feature->bounds.t - ed.tg_maxh->bounds.t) : -1, pitch,
+              "terragen slider rows on the grid (sizex t-off=%d want %u, maxh pitch=%d want %u, l-off=%d want %u, h=%d want %u)",
+              ed.tg_sizex && tg ? (int)(ed.tg_sizex->bounds.t - tg->at[0].bounds.t) : -1, pad + 1 * pitch,
+              ed.tg_maxh && ed.tg_sizex ? (int)(ed.tg_maxh->bounds.t - ed.tg_sizex->bounds.t) : -1, 2 * pitch,
               ed.tg_maxh && tg ? (int)(ed.tg_maxh->bounds.l - tg->at[0].bounds.l) : -1, pad + labelw + gap,
               ed.tg_maxh ? (int)(ed.tg_maxh->bounds.b - ed.tg_maxh->bounds.t) : -1, rowh);
         /* the GENERATE/CLEAR button row exactly fills the content row */
@@ -2841,8 +3079,52 @@ static int editor_headless(uint32_t w, uint32_t h) {
         if (getenv("LOOM_TEST_GEN")) {
             editor_generate_terrain(&ed);
             editor_remesh_dirty(&ed);
-            printf("[headless] LOOM_TEST_GEN: terrain generated (%llu tris)\n",
+            LOOM_ERR("[headless] LOOM_TEST_GEN: terrain generated (%llu tris)\n",
                    (unsigned long long)ed.tri_count);
+            /* budgeted per-frame remesh: stamp a small brush (dirties a few
+             * chunks), then a tiny budget must remesh >= 1 chunk but not all */
+            ed.brush_op = SFIELD_UNION;
+            ed.brush_radius = 2.5f;
+            editor_apply_brush_at(&ed, 0.5f, 0.5f, 20.0f);
+            uint32_t ndirty = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                if (ed.world.chunks[i].dirty) ++ndirty;
+            editor_remesh_dirty_impl(&ed, 1e-9);
+            CHECK(ndirty > 1 && ed.dirty_last >= 1 && ed.dirty_last < ndirty,
+                  "budgeted remesh processed %u of %u dirty chunks (budget hit)",
+                  ed.dirty_last, ndirty);
+            editor_remesh_dirty(&ed);   /* drain the rest */
+            uint32_t left = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                if (ed.world.chunks[i].dirty) ++left;
+            CHECK(left == 0, "full remesh drained all dirty chunks (%u left)", left);
+        }
+        /* LOOM_TEST_SIZE=WxH: drive the terragen SIZE X/Y sliders through the
+         * poll + GENERATE path and check the workspace actually resized */
+        {
+            const char* ts = getenv("LOOM_TEST_SIZE");
+            if (ts) {
+                unsigned sx = 0, sy = 0;
+                if (sscanf(ts, "%ux%u", &sx, &sy) == 2 && sx >= 1 && sy >= 1 &&
+                    ed.tg_sizex && ed.tg_sizey) {
+                    /* the sliders/poll clamp to [32, 2048] — mirror that here */
+                    const uint32_t ex = sx < 32 ? 32u : (sx > 2048 ? 2048u : sx);
+                    const uint32_t ey = sy < 32 ? 32u : (sy > 2048 ? 2048u : sy);
+                    editor_set_slider(ed.tg_sizex, (float)sx);
+                    editor_set_slider(ed.tg_sizey, (float)sy);
+                    editor_poll_terragen(&ed);
+                    editor_generate_terrain(&ed);
+                    editor_remesh_dirty(&ed);
+                    CHECK(ed.world.bmax.x - ed.world.bmin.x == (int32_t)ex &&
+                          ed.world.bmax.y - ed.world.bmin.y == (int32_t)ey,
+                          "LOOM_TEST_SIZE %ux%u applied (clamped to %ux%u): workspace is %dx%d",
+                          sx, sy, ex, ey, ed.world.bmax.x - ed.world.bmin.x,
+                          ed.world.bmax.y - ed.world.bmin.y);
+                    CHECK(ed.world.chunk_count > 0 && ed.tri_count > 0,
+                          "resized world generated terrain (%u chunks, %llu tris)",
+                          ed.world.chunk_count, (unsigned long long)ed.tri_count);
+                }
+            }
         }
         ed.field->repaint = true;
         field_draw_scene(ed.field);
@@ -3465,6 +3747,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
 
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
+    free(ed.mesh_aabb);
     free(g_sw_zbuf);
     g_sw_zbuf = nullptr;
     snets_ctx_free(&ed.snctx);
@@ -3473,7 +3756,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     fieldDestroyField(ed.field);
     s7_free(ed.s7);
 
-    printf("[headless] %s (%d failures)\n", g_fail_count ? "FAILED" : "ALL PASS", g_fail_count);
+    LOOM_ERR("[headless] %s (%d failures)\n", g_fail_count ? "FAILED" : "ALL PASS", g_fail_count);
     if (g_fail_count) rc = 1;
     return rc;
 }

@@ -50,6 +50,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(LOOM_PERF)
+    #include <time.h>   /* clock() for the terrain phase-timing logs */
+#endif
 
 /** @brief Chunk edge in cells. 32 is the spec default; power of two. */
 #ifndef SFIELD_CHUNK
@@ -577,6 +580,9 @@ typedef struct {
     float    feature;     ///< noise feature size in cells (bigger = broader hills)
     uint32_t rocks;       ///< boulders scattered on the surface
     uint8_t  material;    ///< single uniform material for the whole terrain
+    uint32_t size_x;      ///< workspace x extent in cells — applied by the host on
+                          ///< GENERATE (world resize); 2048 max for now
+    uint32_t size_y;      ///< workspace y extent in cells
 } SFTerrainParams;
 
 /** @brief Terrain height (continuous) at a world (x, y); deterministic per seed. */
@@ -624,23 +630,191 @@ static void sfield_clear(SField* restrict f) {
 static void sfield_scene_terrain(SField* restrict f, SFTerrainParams p) {
     { LOOM_ZONE("sfield:terrain");
     const int32_t z0 = f->bmin.z;
+    const int32_t W = f->bmax.x - f->bmin.x;
+    const int32_t H = f->bmax.y - f->bmin.y;
     const uint8_t mat = p.material;
+    const int32_t n = (int32_t)f->chunk;
+
+    /* Pass 1: per-column top solid cell — the same height function, so the
+     * generated surface is identical to the per-column brush-stamp version. */
+    int32_t* top = malloc((size_t)W * (size_t)H * sizeof(int32_t));
+    if (!top) {
+        /* out of memory for the heightmap: fall back to one brush stamp per
+         * column (slow, but correct) */
+        for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
+            for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
+                const float h = sfield_terrain_h(p.seed, (float)x + 0.5f, (float)y + 0.5f,
+                                                p.feature, p.max_height);
+                int32_t t = (int32_t)floorf(h);
+                if (t < z0) t = z0;
+                if (t > f->bmax.z - 2) t = f->bmax.z - 2;
+                const float span = (float)(t + 1 - z0);
+                sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                                   (float)z0 + span * 0.5f,
+                                   0.5f, 0.5f, span * 0.5f, 0.0f, mat, SFIELD_UNION);
+            }
+        goto boulders;
+    }
+    int32_t max_top = z0;
+#if defined(LOOM_PERF)
+    const clock_t perf_c0 = clock();
+#endif
     for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
         for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
             const float h = sfield_terrain_h(p.seed, (float)x + 0.5f, (float)y + 0.5f,
                                             p.feature, p.max_height);
-            int32_t top = (int32_t)floorf(h);              /* top solid cell */
-            if (top < z0) top = z0;
-            if (top > f->bmax.z - 2) top = f->bmax.z - 2;
-            /* one vertical box per column, spanning exactly [x,x+1] x [y,y+1]
-             * x [z0, top+1] in continuous coords, so every cell sample of the
-             * column is strictly inside (an integer centre with half 0.5 would
-             * put each sample exactly ON the box face, d = 0, never solid) */
-            const float span = (float)(top + 1 - z0);
-            sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
-                               (float)z0 + span * 0.5f,
-                               0.5f, 0.5f, span * 0.5f, 0.0f, mat, SFIELD_UNION);
+            int32_t t = (int32_t)floorf(h);                /* top solid cell */
+            if (t < z0) t = z0;
+            if (t > f->bmax.z - 2) t = f->bmax.z - 2;
+            top[(size_t)(y - f->bmin.y) * (size_t)W + (size_t)(x - f->bmin.x)] = t;
+            if (t > max_top) max_top = t;
         }
+#if defined(LOOM_PERF)
+    LOOM_LOG("[perf] terrain heightmap %dx%d: %.1f ms\n", W, H,
+             (double)(clock() - perf_c0) / CLOCKS_PER_SEC * 1e3);
+#endif
+
+    /* Ensure every chunk the fill can touch and build a dense chunk-grid ->
+     * chunk-index map, so the fill loop never hash-looks-up per cell (at
+     * 1024x1024 the old per-column stamps spent most of their time in
+     * ensure_chunk/mark_dirty, not in the SDF math). Only z-chunks up to the
+     * highest surface band are allocated — sky stays unallocated. */
+    const SFCoord c0 = sfield_chunk_coord(f, f->bmin.x, f->bmin.y, f->bmin.z);
+    const SFCoord c1 = sfield_chunk_coord(f, f->bmax.x - 1, f->bmax.y - 1, f->bmax.z - 1);
+    const int32_t zhi_g = (max_top + 3 < f->bmax.z - 1) ? max_top + 3 : f->bmax.z - 1;
+    const int32_t cz1 = sfield_floor_div(zhi_g, n);
+    const int32_t gw = c1.x - c0.x + 1, gh = c1.y - c0.y + 1, gz = cz1 - c0.z + 1;
+    int32_t* cmap = malloc((size_t)gw * (size_t)gh * (size_t)gz * sizeof(int32_t));
+    if (cmap) {
+        for (int32_t cz = c0.z; cz <= cz1; ++cz)
+            for (int32_t cy = c0.y; cy <= c1.y; ++cy)
+                for (int32_t cx = c0.x; cx <= c1.x; ++cx)
+                    sfield_ensure_chunk(f, cx * n, cy * n, cz * n);
+        for (int32_t cz = c0.z; cz <= cz1; ++cz)
+            for (int32_t cy = c0.y; cy <= c1.y; ++cy)
+                for (int32_t cx = c0.x; cx <= c1.x; ++cx)
+                    cmap[((cz - c0.z) * gh + (cy - c0.y)) * gw + (cx - c0.x)] =
+                        sfield_find_chunk(f, (SFCoord){ cx, cy, cz });
+    }
+
+    /* Pass 2: one vertical box per column, spanning exactly [x,x+1] x [y,y+1]
+     * x [z0, top+1] in continuous coords (an integer centre with half 0.5
+     * would put each sample exactly ON the box face, d = 0, never solid).
+     * Written directly instead of via sfield_brush_box_f, with the SAME box
+     * SDF, so the resulting field is bitwise identical to stamping:
+     *  - the column's own interior samples all sit strictly inside the box,
+     *    where the box SDF is exactly -0.5 — a plain store, no SDF eval;
+     *  - the 7x7-column stamp band around it gets the exact box SDF, but
+     *    cells covered exactly by the TARGET column's own interior are
+     *    skipped (every side-box distance there is >= 0.5 > -0.5, so the
+     *    min is unchanged). */
+    if (cmap) {
+        const int32_t sh = f->chunk_shift;
+        const int32_t gxy = gh * gw;   /* cmap z-stride */
+        for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
+            for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
+                const int32_t t = top[(size_t)(y - f->bmin.y) * (size_t)W + (size_t)(x - f->bmin.x)];
+                const float span = (float)(t + 1 - z0);
+                const float cz = (float)z0 + span * 0.5f;
+                const float hz = span * 0.5f;
+                const int32_t az = (int32_t)ceilf(hz) + 2;
+                const int32_t zlo = (int32_t)floorf(cz) - az;
+                const int32_t zhi = (int32_t)floorf(cz) + az;
+                const int32_t za = zlo < z0 ? z0 : zlo;
+                const int32_t zb = zhi > f->bmax.z - 1 ? f->bmax.z - 1 : zhi;
+
+                /* own-column interior: exact -0.5 (chunk/column indices hoisted) */
+                {
+                    const int32_t ccx0 = sfield_floor_div(x, n), ccy0 = sfield_floor_div(y, n);
+                    const int32_t base0 = (ccy0 - c0.y) * gw + (ccx0 - c0.x);
+                    const uint32_t lx0 = (uint32_t)(x - ccx0 * n);
+                    const uint32_t ly0 = (uint32_t)(y - ccy0 * n);
+                    const int32_t ztop = t < zb ? t : zb;
+                    for (int32_t z = za; z <= ztop; ++z) {
+                        const int32_t ccz = (z >= 0) ? (z >> sh) : sfield_floor_div(z, n);
+                        const int32_t ci = cmap[(ccz - c0.z) * gxy + base0];
+                        if (ci < 0) continue;
+                        SFieldChunk* ch = &f->chunks[ci];
+                        const uint32_t li = lx0 + (uint32_t)n * ((uint32_t)(z - ccz * n) + (uint32_t)n * ly0);
+                        float* sd = &ch->sdf[li];
+                        if (-0.5f < *sd) {
+                            *sd = -0.5f;
+                            ch->mat[li] = mat;
+                            ch->flags[li] |= SFIELD_CELL_EDITED;
+                        }
+                    }
+                }
+                /* stamp band: exact box SDF min-write. Per target offset the
+                 * eval range tightens to z > min(t, tcell) (below that, the
+                 * target column's own interior -0.5 or top band already wins),
+                 * and for z <= t the side distance is exactly the constant lb
+                 * (oz = 0) — no sqrt needed there. */
+                for (int32_t dy = -3; dy <= 3; ++dy)
+                    for (int32_t dx = -3; dx <= 3; ++dx) {
+                        const int32_t X = x + dx, Y = y + dy;
+                        if (X < f->bmin.x || X >= f->bmax.x ||
+                            Y < f->bmin.y || Y >= f->bmax.y) continue;
+                        const int32_t tcell = top[(size_t)(Y - f->bmin.y) * (size_t)W + (size_t)(X - f->bmin.x)];
+                        const float qx = fabsf((float)dx) - 0.5f;   /* == |X+.5 - (x+.5)| - (0.5 - 0) */
+                        const float qy = fabsf((float)dy) - 0.5f;
+                        const float ox = qx > 0.0f ? qx : 0.0f;
+                        const float oy = qy > 0.0f ? qy : 0.0f;
+                        const float lb = sqrtf(ox * ox + oy * oy);  /* d for z <= t (side boxes) */
+                        const int32_t ccx = sfield_floor_div(X, n), ccy = sfield_floor_div(Y, n);
+                        const int32_t base = (ccy - c0.y) * gw + (ccx - c0.x);
+                        const uint32_t lx = (uint32_t)(X - ccx * n);
+                        const uint32_t ly = (uint32_t)(Y - ccy * n);
+                        int32_t zs = (dx == 0 && dy == 0) ? t + 1 : (tcell < t ? tcell : t) + 1;
+                        if (zs < za) zs = za;
+                        for (int32_t z = zs; z <= zb; ++z) {
+                            const int32_t ccz = (z >= 0) ? (z >> sh) : sfield_floor_div(z, n);
+                            const int32_t ci = cmap[(ccz - c0.z) * gxy + base];
+                            if (ci < 0) continue;
+                            SFieldChunk* ch = &f->chunks[ci];
+                            const uint32_t li = lx + (uint32_t)n * ((uint32_t)(z - ccz * n) + (uint32_t)n * ly);
+                            float* sd = &ch->sdf[li];
+                            float d;
+                            if (z <= t && !(dx == 0 && dy == 0)) {
+                                d = lb;                    /* side box, inside its z-span */
+                            } else {
+                                if (lb >= *sd) continue;   /* this box can't win here */
+                                const float qz = fabsf((float)z + 0.5f - cz) - hz;
+                                const float oz = qz > 0.0f ? qz : 0.0f;
+                                d = sqrtf(ox * ox + oy * oy + oz * oz)
+                                  + fminf(fmaxf(qx, fmaxf(qy, qz)), 0.0f);
+                                if (d > SFIELD_SDF_FAR) d = SFIELD_SDF_FAR;
+                            }
+                            if (d < *sd) {
+                                *sd = d;
+                                if (d < 0.0f) ch->mat[li] = mat;
+                                ch->flags[li] |= SFIELD_CELL_EDITED;
+                            }
+                        }
+                    }
+            }
+        free(cmap);
+    } else {
+        /* no cmap (alloc failed): per-column brush stamps, as the fallback above */
+        for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
+            for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
+                const int32_t t = top[(size_t)(y - f->bmin.y) * (size_t)W + (size_t)(x - f->bmin.x)];
+                const float span = (float)(t + 1 - z0);
+                sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                                   (float)z0 + span * 0.5f,
+                                   0.5f, 0.5f, span * 0.5f, 0.0f, mat, SFIELD_UNION);
+            }
+    }
+    free(top);
+
+    /* one dirty-marking sweep for the whole fill (fresh chunks also start
+     * dirty in sfield_alloc_chunk) */
+    sfield_mark_dirty(f, f->bmin, (SFCoord){ f->bmax.x - 1, f->bmax.y - 1, f->bmax.z - 1 });
+#if defined(LOOM_PERF)
+    LOOM_LOG("[perf] terrain fill %dx%d: %.1f ms  (%u chunks)\n", W, H,
+             (double)(clock() - perf_c0) / CLOCKS_PER_SEC * 1e3, f->chunk_count);
+#endif
+
+boulders:
     /* seeded boulders resting on the surface for silhouette variety */
     uint32_t rng = p.seed ? p.seed : 1u;
     for (uint32_t i = 0; i < p.rocks; ++i) {

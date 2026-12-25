@@ -15,6 +15,9 @@
 int main(int argc, char** argv) {
     /* unbuffered stdout: a crash mid-run must not swallow diagnostics */
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* Debug log (AGENTS.md §8.1): loom-debug.log next to this binary, truncated
+     * per run, flushed per line. LOOM_LOG=<path> overrides the location. */
+    loom_log_open(argc > 0 ? argv[0] : "loom");
     /* Debug hook: LOOM_WIN=WxH overrides the editor window size (testing). */
     uint32_t w = EDITOR_WIDTH, h = EDITOR_HEIGHT;
     const char* sz = getenv("LOOM_WIN");

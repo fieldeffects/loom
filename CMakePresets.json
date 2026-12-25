@@ -1,0 +1,90 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "LOOM_RENDERER": "vulkan",
+        "LOOM_TRACY": "ON",
+        "LOOM_PERF": "OFF"
+      }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "displayName": "Linux (clang + Ninja)",
+      "description": "Clang + Ninja on Linux, matching build-linux.sh. All deps build from submodules; needs cmake, ninja, clang, python3.",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "Python3_EXECUTABLE": "python3"
+      }
+    },
+    {
+      "name": "linux-debug",
+      "inherits": "linux-base",
+      "displayName": "Linux Debug",
+      "description": "Debug build (-O0 -g) into build/linux-Debug — same dir as './build-linux.sh --configuration Debug'.",
+      "binaryDir": "${sourceDir}/build/linux-Debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "linux-release",
+      "inherits": "linux-base",
+      "displayName": "Linux Release",
+      "description": "Release build (-O3) into build/linux-Release — same dir as './build-linux.sh'. Use this for real performance numbers (the Debug build is -O0).",
+      "binaryDir": "${sourceDir}/build/linux-Release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "linux-release-perf",
+      "inherits": "linux-release",
+      "displayName": "Linux Release + LOOM_PERF",
+      "description": "Release with LOOM_PERF=ON: verbose [perf] stderr timing (per-frame totals, remesh batches, GENERATE phase split) into build/linux-Release-Perf.",
+      "binaryDir": "${sourceDir}/build/linux-Release-Perf",
+      "cacheVariables": { "LOOM_PERF": "ON" }
+    },
+    {
+      "name": "windows-base",
+      "hidden": true,
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "displayName": "Windows (clang + Ninja)",
+      "description": "clang targeting MSVC on Windows, matching build-windows.ps1. Needs LLVM on PATH and the Visual Studio C++/Windows SDK environment (CLion's 'Visual Studio' toolchain, or run build-windows.ps1 once to set it up).",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_C_COMPILER_TARGET": "x86_64-pc-windows-msvc",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_CXX_COMPILER_TARGET": "x86_64-pc-windows-msvc"
+      }
+    },
+    {
+      "name": "windows-debug",
+      "inherits": "windows-base",
+      "displayName": "Windows Debug",
+      "description": "Debug build into build/windows-clang-Debug — same dir as 'build-windows.ps1 -Configuration Debug'.",
+      "binaryDir": "${sourceDir}/build/windows-clang-Debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "windows-release",
+      "inherits": "windows-base",
+      "displayName": "Windows Release",
+      "description": "Release build into build/windows-clang-Release — same dir as 'build-windows.ps1'.",
+      "binaryDir": "${sourceDir}/build/windows-clang-Release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "linux-debug",         "configurePreset": "linux-debug" },
+    { "name": "linux-release",       "configurePreset": "linux-release" },
+    { "name": "linux-release-perf",  "configurePreset": "linux-release-perf" },
+    { "name": "windows-debug",       "configurePreset": "windows-debug" },
+    { "name": "windows-release",     "configurePreset": "windows-release" }
+  ]
+}

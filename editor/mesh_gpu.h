@@ -34,6 +34,7 @@
 #include "viewport.h"
 
 #include <stddef.h>   /* offsetof */
+#include <time.h>     /* clock() — upload-phase budget + LOOM_PERF phase timers */
 
 /* SPIR-V compiled at build time by the glslang submodule (CMakeLists.txt);
  * #embed paths are relative to this file. */
@@ -652,7 +653,7 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     vkDestroyShaderModule(dev, vs, nullptr);
     vkDestroyShaderModule(dev, fs, nullptr);
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "[mesh] pipeline creation failed\n");
+        LOOM_ERR("[mesh] pipeline creation failed\n");
         return false;
     }
 
@@ -696,7 +697,7 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &sg, nullptr, &g->shadow_pipeline);
     vkDestroyShaderModule(dev, svs, nullptr);
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "[mesh] shadow pipeline creation failed\n");
+        LOOM_ERR("[mesh] shadow pipeline creation failed\n");
         return false;
     }
 
@@ -779,7 +780,7 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     vkDestroyShaderModule(dev, ovs, nullptr);
     vkDestroyShaderModule(dev, ofs, nullptr);
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "[mesh] overlay pipeline creation failed\n");
+        LOOM_ERR("[mesh] overlay pipeline creation failed\n");
         return false;
     }
 
@@ -868,7 +869,7 @@ static bool mesh_gpu_init(MeshGpu* restrict g, RendererContext* restrict ctx,
                 return false;
     }
     g->ok = true;
-    fprintf(stderr, "[mesh] GPU path ready: offscreen %ux%u MSAA x%u, shadow %u^2\n",
+    LOOM_ERR("[mesh] GPU path ready: offscreen %ux%u MSAA x%u, shadow %u^2\n",
             w, h, (unsigned)ctx->msaa_samples, g->shadow_size);
     return true;
 }
@@ -902,7 +903,7 @@ static void mesh_gpu_dump_image(RendererContext* restrict ctx, VkImage img,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* map = nullptr;
     if (!mesh_gpu_buffer(ctx, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf, &mem, &map))
-        { fprintf(stderr, "[mesh] dump: buffer alloc failed\n"); return; }
+        { LOOM_ERR("[mesh] dump: buffer alloc failed\n"); return; }
     VkCommandBufferAllocateInfo cai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = ctx->command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
@@ -954,7 +955,7 @@ static void mesh_gpu_dump_image(RendererContext* restrict ctx, VkImage img,
     for (uint32_t i = 0; i < w * h; ++i)
         if (px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2] || px[i * 4 + 3]) ++nonzero;
     const uint8_t* c = px + (size_t)(h / 2 * w + w / 2) * 4;
-    fprintf(stderr, "[mesh] dump %s: %llu/%u px non-zero, center RGBA=(%u,%u,%u,%u)\n",
+    LOOM_ERR("[mesh] dump %s: %llu/%u px non-zero, center RGBA=(%u,%u,%u,%u)\n",
             tag, (unsigned long long)nonzero, w * h, c[0], c[1], c[2], c[3]);
     FILE* fp = fopen(path, "wb");
     if (fp) {
@@ -994,7 +995,8 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
                                const SNMesh* restrict* restrict extra, const int32_t* restrict extra_ids,
                                uint32_t extra_count_in,
                                int debug_mode, const SField* restrict world,
-                               const ltrb32u* restrict vp_bounds, uint32_t vp_node) {
+                               const ltrb32u* restrict vp_bounds, uint32_t vp_node,
+                               double upload_budget_s) {
     (void)vp_bounds;
     (void)extra_ids;
     if (!g->ok) return 0;
@@ -1055,16 +1057,32 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
         memset(g->bufs + g->buf_cap, 0, (chunk_count - g->buf_cap) * sizeof(MeshBuf));
         g->buf_cap = chunk_count;
     }
+    /* --- upload changed chunk meshes (only these copy) — BUDGETED: a
+     *     GENERATE drain can leave hundreds of freshly remeshed chunks whose
+     *     revision moved; uploading all of them in one frame stalls the loop
+     *     for seconds (per-buffer vkAllocateMemory/vkMapMemory). Stop after
+     *     upload_budget_s; the rest upload on later frames (the per-slot rev
+     *     check picks them up), so the mesh appears progressively. --- */
     uint32_t uploads = 0;
+    const clock_t up0 = clock();
+    double up_spent = 0.0;
     for (uint32_t i = 0; i < chunk_count; ++i) {
+        if (i > 0 && up_spent >= upload_budget_s) break;
         uploads += mesh_gpu_upload(ctx, g, &g->bufs[i], &chunks[i], f);
-        g->bufs[i].flash *= 0.85f;
+        up_spent = (double)(clock() - up0) / CLOCKS_PER_SEC;
     }
+    for (uint32_t i = 0; i < chunk_count; ++i)
+        g->bufs[i].flash *= 0.85f;
     const uint32_t ec = extra_count_in < 2 ? extra_count_in : 2;
     for (uint32_t i = 0; i < ec; ++i) {
         uploads += mesh_gpu_upload(ctx, g, &g->extra[i], extra[i], f);
         g->extra[i].flash *= 0.85f;
     }
+#if defined(LOOM_PERF)
+    if (uploads > 0)
+        LOOM_ERR("[perf] mesh_gpu uploads: %u in %.1fms (budget %.1fms)\n",
+                uploads, up_spent * 1e3, upload_budget_s * 1e3);
+#endif
 
     if (!g->diag_done) {
         g->diag_done = 1;
@@ -1072,13 +1090,16 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
         uint64_t vv = 0;
         for (uint32_t i = 0; i < chunk_count; ++i)
             if (chunks[i].vert_count) { ++ne; vv += chunks[i].vert_count; }
-        fprintf(stderr, "[mesh] first frame: %u/%u chunks non-empty, %llu verts, "
+        LOOM_ERR("[mesh] first frame: %u/%u chunks non-empty, %llu verts, "
                         "%u uploads, clip=%s\n",
                 ne, chunk_count, (unsigned long long)vv, uploads,
                 g->nosnclip ? "BYPASSED" : "on");
     }
 
     /* --- shadow pass (depth-only) --- */
+#if defined(LOOM_PERF)
+    const clock_t sh0 = clock();
+#endif
     VkClearDepthStencilValue scd = { 1.0f, 0 };
     VkRenderPassBeginInfo sb = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -1108,6 +1129,9 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
         vkCmdDraw(cmd, extra[i]->vert_count, 1, 0, 0);
     }
     vkCmdEndRenderPass(cmd);
+#if defined(LOOM_PERF)
+    const double sh_ms = (double)(clock() - sh0) / CLOCKS_PER_SEC * 1e3;
+#endif
 
     /* shadow map: depth attachment -> sampled */
     {
@@ -1149,6 +1173,9 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     }
 
     /* --- mesh pass (offscreen MSAA + depth) --- */
+#if defined(LOOM_PERF)
+    const clock_t mp0 = clock();
+#endif
     VkClearValue clears[3] = {
         { .color = { { 0.0f, 0.0f, 0.0f, 0.0f } } },   /* att 0: MSAA colour */
         { .color = { { 0.0f, 0.0f, 0.0f, 0.0f } } },   /* att 1: resolve (DONT_CARE) */
@@ -1213,6 +1240,11 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
                              0, nullptr, 0, nullptr, 1, &bar);
     }
+#if defined(LOOM_PERF)
+    LOOM_ERR("[perf] mesh_gpu frame: uploads %u %.1fms | shadow %.1fms | meshpass %.1fms\n",
+            uploads, up_spent * 1e3, sh_ms,
+            (double)(clock() - mp0) / CLOCKS_PER_SEC * 1e3);
+#endif
     return uploads;
 }
 
@@ -1241,12 +1273,39 @@ static void mesh_gpu_resize(MeshGpu* restrict g, RendererContext* restrict ctx,
     if (w == g->w && h == g->h) return;   /* startup sends a same-size event */
     vkDeviceWaitIdle(ctx->device);
     if (!mesh_gpu_create_targets(g, ctx, w, h)) {
-        fprintf(stderr, "[mesh] offscreen resize failed — mesh path disabled\n");
+        LOOM_ERR("[mesh] offscreen resize failed — mesh path disabled\n");
         g->ok = false;
     }
 }
 
 /** @brief Destroy all mesh GPU resources (device still alive). */
+/**
+ * @brief Drop ALL per-chunk vertex buffers (and the retire ring) — used when
+ *        the world is re-initialised (terragen SIZE X/Y change): chunk indices
+ *        restart from 0, so stale buffers and their revision stamps must go.
+ *        Offscreen targets, pipelines and the extra meshes stay alive.
+ */
+static void mesh_gpu_reset_chunks(MeshGpu* restrict g, RendererContext* restrict ctx) {
+    if (!g->ok) return;
+    vkDeviceWaitIdle(ctx->device);
+    VkDevice dev = ctx->device;
+    for (uint32_t i = 0; i < g->buf_cap; ++i)
+        for (int f = 0; f < VK_MAX_FRAMES_IN_FLIGHT; ++f) {
+            if (g->bufs[i].map[f]) vkUnmapMemory(dev, g->bufs[i].mem[f]);
+            vkDestroyBuffer(dev, g->bufs[i].buf[f], nullptr);
+            vkFreeMemory(dev, g->bufs[i].mem[f], nullptr);
+        }
+    free(g->bufs);
+    g->bufs = nullptr;
+    g->buf_cap = 0;
+    for (uint32_t i = 0; i < g->retired_count; ++i) {
+        if (g->retired[i].map) vkUnmapMemory(dev, g->retired[i].mem);
+        vkDestroyBuffer(dev, g->retired[i].buf, nullptr);
+        vkFreeMemory(dev, g->retired[i].mem, nullptr);
+    }
+    g->retired_count = 0;
+}
+
 static void mesh_gpu_destroy(MeshGpu* restrict g, RendererContext* restrict ctx) {
     if (!g->ok) return;
     vkDeviceWaitIdle(ctx->device);
