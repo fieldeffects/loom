@@ -146,12 +146,21 @@
             Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
 
 ;; A slider at (x, row) with width w.
-(define (ui-slider-at node uid x row w dv mn mx sc sf)
+;; Slider visual styles (field SubType): SS_GRIP draws a grip thumb at the
+;; value — for sliders that TUNE a parameter (rates, directions, colours,
+;; seeds). SS_RIBBON fills the track from start to the value — for sliders
+;; that represent an AMOUNT (sizes, counts, positions, indices). Rule of
+;; thumb: "how much/many" -> ribbon, "how strongly/which way" -> grip.
+(define (ui-slider-style node uid x row w style dv mn mx sc sf)
   (sector ID: uid NodeID: node
           Left: x Top: row Width: w Height: ui-row-h
-          Type: ST_SLIDER SubType: SS_A
+          Type: ST_SLIDER SubType: style
           DefaultValue: dv RangeMin: mn RangeMax: mx StepCoarse: sc StepFine: sf
           CoreType: F_CT_CONTROL Flags: 0))
+(define (ui-slider-at node uid x row w dv mn mx sc sf)
+  (ui-slider-style node uid x row w SS_GRIP dv mn mx sc sf))
+(define (ui-ribbon-at node uid x row w dv mn mx sc sf)
+  (ui-slider-style node uid x row w SS_RIBBON dv mn mx sc sf))
 
 ;; Label column + slider + VALUE READOUT: label at (ui-pad, text line of
 ;; row), slider in the control column (ui-ctrl-x), and a transparent text
@@ -159,16 +168,21 @@
 ;; the readout through field_set_text_data; its uid is slider-uid + #x1000
 ;; (the uid's parameter-type byte bumped — all control uids live below
 ;; #x1000 per module, so the readout uids are collision-free by construction).
-(define (ui-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
+(define (ui-label-slider-style node label-uid slider-uid text row slider-w style dv mn mx sc sf)
   (list
     (sector ID: label-uid NodeID: node
             Left: ui-pad Top: row Width: ui-label-w Height: ui-row-h
             Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)
-    (ui-slider-at node slider-uid ui-ctrl-x row slider-w dv mn mx sc sf)
+    (ui-slider-style node slider-uid ui-ctrl-x row slider-w style dv mn mx sc sf)
     (sector ID: (+ slider-uid #x1000) NodeID: node
             Left: (ui-next-x ui-ctrl-x slider-w) Top: row
             Width: ui-val-w Height: ui-row-h
             Type: ST_TEXTBOX Label: "" CoreType: F_CT_STATIC Flags: TRANSPARENT)))
+(define (ui-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
+  (ui-label-slider-style node label-uid slider-uid text row slider-w SS_GRIP dv mn mx sc sf))
+;; Ribbon variant for AMOUNT sliders (see the rule above ui-slider-style).
+(define (ui-ribbon-label-slider node label-uid slider-uid text row slider-w dv mn mx sc sf)
+  (ui-label-slider-style node label-uid slider-uid text row slider-w SS_RIBBON dv mn mx sc sf))
 
 ;; Text pixel width: one 8px glyph advance per character.
 (define (text-w s) (* (string-length s) ui-text-h))

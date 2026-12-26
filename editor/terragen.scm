@@ -71,10 +71,11 @@
           Flags:   0
         ))
       (list (ui-text terragen-id tg-title-uid "TERRAIN GEN" ui-pad (ui-row 0) tg-title-w))
-      ;; terrain size: coarse drag steps by 16 cells, wheel fine-tunes by 1
-      (ui-label-slider terragen-id tg-sizex-label-uid tg-sizex-uid "SIZE X" (ui-row 1)
+      ;; terrain size (amounts -> ribbon sliders): coarse drag steps by 16
+      ;; cells, wheel fine-tunes by 1
+      (ui-ribbon-label-slider terragen-id tg-sizex-label-uid tg-sizex-uid "SIZE X" (ui-row 1)
                        ui-slider-w 128 32 2048 16 1)
-      (ui-label-slider terragen-id tg-sizey-label-uid tg-sizey-uid "SIZE Y" (ui-row 2)
+      (ui-ribbon-label-slider terragen-id tg-sizey-label-uid tg-sizey-uid "SIZE Y" (ui-row 2)
                        ui-slider-w 128 32 2048 16 1)
       (ui-label-slider terragen-id tg-maxh-label-uid tg-maxh-uid "MAX H" (ui-row 3)
                        ui-slider-w 24 4 40 1 0.1)
@@ -82,7 +83,7 @@
                        ui-slider-w 18 8 48 1 0.5)
       (ui-label-slider terragen-id tg-seed-label-uid tg-seed-uid "SEED" (ui-row 5)
                        ui-slider-w 20260101 1 9999999 1 0)
-      (ui-label-slider terragen-id tg-rocks-label-uid tg-rocks-uid "ROCKS" (ui-row 6)
+      (ui-ribbon-label-slider terragen-id tg-rocks-label-uid tg-rocks-uid "ROCKS" (ui-row 6)
                        ui-slider-w 20 0 60 1 0)
       (ui-button terragen-id tg-gen-uid tg-gen-cap-uid "GENERATE" tg-gen-x (ui-row 8) tg-btn-w)
       (ui-button terragen-id tg-clear-uid tg-clear-cap-uid "CLEAR" tg-clear-x (ui-row 8) tg-btn-w))))

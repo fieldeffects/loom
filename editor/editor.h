@@ -211,6 +211,9 @@ typedef struct {
     uint32_t    mesh_cap;
     SwAabb*     mesh_aabb;         ///< per-chunk world AABBs, cached per remesh (sw_pick pre-filter)
     uint32_t    picks_this_pump;   ///< hover picks already done this event pump (cap: 1)
+    bool        slider_grab;     ///< slider/encoder drag active: OS cursor hidden + unmovable
+    float       grab_x, grab_y;    ///< window coords where the drag was pressed (warp-back target)
+    float       virt_x, virt_y;   ///< virtual cursor while grabbed (accumulates motion deltas)
 
     /* tuning (editor/tuning.scm; read back at startup) */
     EditorLight light;
@@ -1771,6 +1774,57 @@ static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
 
 /* --- SDL3 event handling ---------------------------------------------------------- */
 
+/**
+ * @brief Begin a slider/encoder drag grab: hide AND freeze the OS cursor
+ *        (SDL relative mouse mode) so only the slider moves. While grabbed,
+ *        the host feeds a virtual cursor accumulated from motion deltas —
+ *        see editor_cursor_grab_motion. On release, editor_cursor_grab_end
+ *        warps the real cursor back to the exact press point. Without a
+ *        window (headless) only the flags are tracked, which the tests use.
+ */
+static void editor_cursor_grab_begin(Editor* restrict ed, float win_x, float win_y) {
+    ed->slider_grab = true;
+    ed->grab_x = win_x;
+    ed->grab_y = win_y;
+    ed->virt_x = win_x;
+    ed->virt_y = win_y;
+    if (ed->window)
+        SDL_SetWindowRelativeMouseMode(ed->window, true);  /* hides + freezes the cursor */
+}
+
+/** @brief Advance the virtual cursor during a grab by a motion delta
+ *  (xrel/yrel keep flowing precisely because the real cursor is frozen).
+ *  Clamped to the window (to the field in headless); returned via ox/oy. */
+static void editor_cursor_grab_motion(Editor* restrict ed, float xrel, float yrel,
+                                      float* restrict ox, float* restrict oy) {
+    int ww = 0, wh = 0;
+    if (ed->window) SDL_GetWindowSize(ed->window, &ww, &wh);
+    else { ww = (int)ed->field->width; wh = (int)ed->field->height; }
+    if (ww < 1) ww = 1;
+    if (wh < 1) wh = 1;
+    ed->virt_x += xrel;
+    ed->virt_y += yrel;
+    if (ed->virt_x < 0.0f) ed->virt_x = 0.0f;
+    else if (ed->virt_x > (float)(ww - 1)) ed->virt_x = (float)(ww - 1);
+    if (ed->virt_y < 0.0f) ed->virt_y = 0.0f;
+    else if (ed->virt_y > (float)(wh - 1)) ed->virt_y = (float)(wh - 1);
+    if (ox) *ox = ed->virt_x;
+    if (oy) *oy = ed->virt_y;
+}
+
+/** @brief End a drag grab: warp the cursor back to the press point (SDL
+ *        recommends warping BEFORE leaving relative mode), then restore
+ *        normal cursor visibility and motion. */
+static void editor_cursor_grab_end(Editor* restrict ed) {
+    if (!ed->slider_grab) return;
+    if (ed->window) {
+        SDL_WarpMouseInWindow(ed->window, ed->grab_x, ed->grab_y);
+        SDL_SetWindowRelativeMouseMode(ed->window, false);
+        SDL_ShowCursor();
+    }
+    ed->slider_grab = false;
+}
+
 /** @brief Handle one SDL event (window-relative mouse coords → field coords). */
 static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e) {
     switch (e->type) {
@@ -1787,7 +1841,12 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
         case SDL_EVENT_MOUSE_MOTION: {
             if (!ed->field) break;   /* events can arrive before build_ui */
             int fx, fy;
-            editor_window_to_field(ed, ed->window, e->motion.x, e->motion.y, &fx, &fy);
+            float wx = e->motion.x, wy = e->motion.y;
+            if (ed->slider_grab)
+                /* cursor is frozen in relative mode: drive the slider from the
+                 * virtual position accumulated from the motion deltas */
+                editor_cursor_grab_motion(ed, e->motion.xrel, e->motion.yrel, &wx, &wy);
+            editor_window_to_field(ed, ed->window, wx, wy, &fx, &fy);
             editor_cursor_at(ed, fx, fy);
             break;
         }
@@ -1799,10 +1858,18 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             editor_window_to_field(ed, ed->window, e->button.x, e->button.y, &fx, &fy);
             const uint32_t bm = e->button.button == SDL_BUTTON_LEFT  ? LMB :
                                 e->button.button == SDL_BUTTON_RIGHT ? RMB : MMB;
-            if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+            if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                 editor_press(ed, fx, fy, bm, SDL_GetModState());
-            else
+                /* a slider/encoder press grabs the cursor: hidden + unmovable
+                 * while dragging; on release it warps back to the press point */
+                const Entity* pr = ed->field->pressed;
+                if (pr && (pr->type == ST_SLIDER || pr->type == ST_ENCODER))
+                    editor_cursor_grab_begin(ed, e->button.x, e->button.y);
+            } else {
                 editor_release(ed, fx, fy, bm);
+                if (ed->slider_grab && !ed->field->pressed)
+                    editor_cursor_grab_end(ed);
+            }
             break;
         }
         case SDL_EVENT_MOUSE_WHEEL: {
@@ -1812,8 +1879,11 @@ static void editor_handle_event(Editor* restrict ed, const SDL_Event* restrict e
             /* the wheel event carries the cursor position in mouse_x/mouse_y;
              * x/y are the scroll DELTAS — passing them as the hit position sent
              * every scroll to the top-left corner, so sliders never scrolled
-             * (and the stray hover change repainted the background grey) */
-            editor_window_to_field(ed, ed->window, e->wheel.mouse_x, e->wheel.mouse_y, &fx, &fy);
+             * (and the stray hover change repainted the background grey).
+             * During a grab the real position is frozen — use the virtual one. */
+            float mwx = e->wheel.mouse_x, mwy = e->wheel.mouse_y;
+            if (ed->slider_grab) { mwx = ed->virt_x; mwy = ed->virt_y; }
+            editor_window_to_field(ed, ed->window, mwx, mwy, &fx, &fy);
             field_scroll(ed->field, fx, fy, (int)e->wheel.x, (int)e->wheel.y);
             break;
         }
@@ -2063,6 +2133,8 @@ static int editor_run(uint32_t w, uint32_t h) {
         editor_poll_lights(&ed);
         editor_remesh_frame(&ed, had_work);
         field_new_frame(ed.field);
+        /* safety net: if the drag was lost without a BUTTON_UP, release the grab */
+        if (ed.slider_grab && !ed.field->pressed) editor_cursor_grab_end(&ed);
 #if defined(LOOM_PERF)
         pf_mid = (editor_now() - mid_t0) * 1e3;     /* polls + remesh + field_new_frame */
 #endif
@@ -2318,6 +2390,8 @@ static int editor_run(uint32_t w, uint32_t h) {
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
+    if (ed.slider_grab && ed.window) SDL_SetWindowRelativeMouseMode(ed.window, false);
+    SDL_ShowCursor();   /* never leave the OS cursor hidden */
     SDL_DestroyWindow(ed.window);
     SDL_Quit();
     return 0;
@@ -3214,6 +3288,32 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         CHECK(ed.tg_gen && ed.tg_clear && ed.tg_maxh && ed.tg_feature &&
               ed.tg_seed && ed.tg_rocks, "init.scm published the terragen handles");
+        /* slider style rule: amount sliders are ribbons (SS_RIBBON), tuning
+         * sliders keep the grip (SS_GRIP) — see docs/gui.md */
+        CHECK(ed.tg_sizex && ed.tg_sizey && ed.tg_rocks && ed.tg_maxh &&
+              ((Slider*)ed.tg_sizex->extension)->type == SS_RIBBON &&
+              ((Slider*)ed.tg_sizey->extension)->type == SS_RIBBON &&
+              ((Slider*)ed.tg_rocks->extension)->type == SS_RIBBON &&
+              ((Slider*)ed.tg_maxh->extension)->type == SS_GRIP &&
+              ((Slider*)ed.tg_feature->extension)->type == SS_GRIP &&
+              ((Slider*)ed.brush_slider->extension)->type == SS_RIBBON &&
+              ((Slider*)ed.norm_slider->extension)->type == SS_GRIP,
+              "slider styles: amounts ribbon (SS_RIBBON), tuning grip (SS_GRIP)");
+        /* a slider press grabs the cursor (hidden + unmovable while dragging);
+         * the virtual position accumulates motion deltas and the grab ends on
+         * release (the windowed host then warps the cursor to the press point) */
+        ed.field->pressed = ed.tg_maxh;
+        editor_cursor_grab_begin(&ed, 100.0f, 60.0f);
+        CHECK(ed.slider_grab && ed.virt_x == 100.0f && ed.virt_y == 60.0f,
+              "cursor grab begins at the press point");
+        float vx = 0.0f, vy = 0.0f;
+        editor_cursor_grab_motion(&ed, 30.0f, -10.0f, &vx, &vy);
+        CHECK(vx == 130.0f && vy == 50.0f, "virtual cursor accumulates motion deltas");
+        editor_cursor_grab_motion(&ed, -10000.0f, -10000.0f, &vx, &vy);
+        CHECK(vx == 0.0f && vy == 0.0f, "virtual cursor clamped at the window origin");
+        ed.field->pressed = nullptr;
+        editor_cursor_grab_end(&ed);
+        CHECK(!ed.slider_grab, "grab ends on release (cursor restored at press point)");
         ed.tg_maxh->value[CP_COARSE]    = 14.0f;
         ed.tg_feature->value[CP_COARSE] = 22.0f;
         ed.tg_seed->value[CP_COARSE]    = 424242.0f;

@@ -110,6 +110,13 @@ itself (`(height − 8)/2` = 1 px) — no manual text offset. `ui-row-pitch` =
 row height + gap. Placement helpers:
 `ui-row`, `ui-ctrl-x`, `ui-next-x`; composite controls:
 `ui-text`, `ui-check-label`, `ui-slider-at`, `ui-label-slider`, `ui-button`.
+Slider style rule: `ui-slider-at`/`ui-label-slider` draw the grip style
+(field `SS_GRIP`) — use them for sliders that TUNE a parameter (rates, steps,
+directions, colours, seeds). Sliders representing an AMOUNT (sizes, counts,
+positions, indices — e.g. SIZE X/Y, ROCKS, BRUSH, PT SEL/X/Y/Z) use the
+ribbon style (`SS_RIBBON`, filled track up to the value) via `ui-ribbon-at` /
+`ui-ribbon-label-slider`. "How much/many" → ribbon, "how strongly/which
+way" → grip.
 Node scripts (`viewport.scm`, `toolbar.scm`, `terragen.scm`, `lights.scm`) derive every
 `Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
 name are content widths expressed as grid multiples (e.g.

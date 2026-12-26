@@ -91,7 +91,8 @@
       ;; Row 3 — BRUSH radius slider (label column + control column).
       ;; min = 1.0 — one cell, the smallest stamp that changes any cell
       ;; (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
-      (ui-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 3)
+      ;; BRUSH radius is an amount (cells) -> ribbon slider
+      (ui-ribbon-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 3)
                        ui-slider-w 2.5 1.0 8.0 0.25 0.05)
       ;; Rows 5..6 — the brush-mode radio group 1 (the core enforces
       ;; exclusivity).
