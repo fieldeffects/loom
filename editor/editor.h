@@ -1788,26 +1788,20 @@ static void editor_cursor_grab_begin(Editor* restrict ed, float win_x, float win
     ed->grab_y = win_y;
     ed->virt_x = win_x;
     ed->virt_y = win_y;
-    if (ed->window)
-        SDL_SetWindowRelativeMouseMode(ed->window, true);  /* hides + freezes the cursor */
+    if (ed->window && !SDL_SetWindowRelativeMouseMode(ed->window, true))
+        LOOM_ERR("[editor] relative mouse mode refused on slider grab: %s\n", SDL_GetError());
 }
 
-/** @brief Advance the virtual cursor during a grab by a motion delta
- *  (xrel/yrel keep flowing precisely because the real cursor is frozen).
- *  Clamped to the window (to the field in headless); returned via ox/oy. */
+/** @brief Advance the virtual cursor during a grab by a motion delta.
+ *  xrel/yrel keep flowing even at the window edge precisely because the real
+ *  cursor is frozen in relative mode — so the virtual cursor is deliberately
+ *  NOT clamped to the window: the slider is delta-driven and clamps its value
+ *  to its own range, so dragging past the edge must keep moving it.
+ *  Returned via ox/oy. */
 static void editor_cursor_grab_motion(Editor* restrict ed, float xrel, float yrel,
                                       float* restrict ox, float* restrict oy) {
-    int ww = 0, wh = 0;
-    if (ed->window) SDL_GetWindowSize(ed->window, &ww, &wh);
-    else { ww = (int)ed->field->width; wh = (int)ed->field->height; }
-    if (ww < 1) ww = 1;
-    if (wh < 1) wh = 1;
     ed->virt_x += xrel;
     ed->virt_y += yrel;
-    if (ed->virt_x < 0.0f) ed->virt_x = 0.0f;
-    else if (ed->virt_x > (float)(ww - 1)) ed->virt_x = (float)(ww - 1);
-    if (ed->virt_y < 0.0f) ed->virt_y = 0.0f;
-    else if (ed->virt_y > (float)(wh - 1)) ed->virt_y = (float)(wh - 1);
     if (ox) *ox = ed->virt_x;
     if (oy) *oy = ed->virt_y;
 }
@@ -3310,10 +3304,41 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_cursor_grab_motion(&ed, 30.0f, -10.0f, &vx, &vy);
         CHECK(vx == 130.0f && vy == 50.0f, "virtual cursor accumulates motion deltas");
         editor_cursor_grab_motion(&ed, -10000.0f, -10000.0f, &vx, &vy);
-        CHECK(vx == 0.0f && vy == 0.0f, "virtual cursor clamped at the window origin");
+        CHECK(vx == -9870.0f && vy == -9950.0f,
+              "virtual cursor NOT clamped at the window edge (drag keeps moving the slider)");
         ed.field->pressed = nullptr;
         editor_cursor_grab_end(&ed);
         CHECK(!ed.slider_grab, "grab ends on release (cursor restored at press point)");
+
+        /* slider limit hysteresis: over-dragging past a range limit must not
+         * bank distance — reversing the drag has to move the value off the
+         * limit immediately (field_set_slider rebases its drag base at the
+         * clamp, like the encoder does) */
+        {
+            Entity* s = ed.tg_maxh;
+            auto* sx = (Slider*)s->extension;
+            const int cx = (s->bounds.l + s->bounds.r) / 2;
+            const int cy = (s->bounds.t + s->bounds.b) / 2;
+            const float lo = sx->range[0], hi = sx->range[1];
+            s->value[CP_COARSE] = (lo + hi) * 0.5f;
+            field_hit_test_down(ed.field, cx, cy, LMB);
+            CHECK(ed.field->pressed == s, "press grabbed the max-height slider");
+            for (int i = 1; i <= 40; ++i) field_hit_test_drag(ed.field, cx - i * 10, cy);
+            const float lim1 = s->value[CP_COARSE];
+            CHECK(lim1 == lo || lim1 == hi, "long drag clamped at a range limit");
+            field_hit_test_drag(ed.field, cx - 400 + 20, cy);   /* reverse 20 px */
+            CHECK(s->value[CP_COARSE] != lim1,
+                  "no hysteresis: value leaves the limit as soon as the drag reverses");
+            const int xn = cx - 400 + 20;
+            for (int i = 1; i <= 80; ++i) field_hit_test_drag(ed.field, xn + i * 10, cy);
+            const float lim2 = s->value[CP_COARSE];
+            CHECK((lim2 == lo || lim2 == hi) && lim2 != lim1,
+                  "drag clamped at the opposite limit");
+            field_hit_test_drag(ed.field, xn + 800 - 20, cy);   /* reverse 20 px */
+            CHECK(s->value[CP_COARSE] != lim2, "no hysteresis at the opposite limit either");
+            field_hit_test_up(ed.field, xn + 780, cy, LMB);
+            CHECK(ed.field->pressed == nullptr, "release cleared the slider press");
+        }
         ed.tg_maxh->value[CP_COARSE]    = 14.0f;
         ed.tg_feature->value[CP_COARSE] = 22.0f;
         ed.tg_seed->value[CP_COARSE]    = 424242.0f;
