@@ -38,6 +38,7 @@
 (define editor-sub-uid      tb-sub-uid)
 (define editor-snets-uid    tb-snets-uid)
 (define editor-dcon-uid     tb-dcon-uid)
+(define editor-texture-uid  tb-texture-uid)
 (define editor-brush-uid     tb-brush-uid)
 (define editor-view-uid      tb-view-uid)
 (define editor-mode-uid      tb-mode-uid)

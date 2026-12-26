@@ -56,6 +56,7 @@
 #include "viewport.h"
 #include "meshsw.h"
 #include "manifold_io.h"  /* .manifold save/load (manifold/ submodule format) */
+#include "texture.h"      /* PNG loader (stb_image) for mesh textures (TEXTURE checkbox) */
 #if defined(LOOM_RENDERER_VULKAN)
     #include "mesh_gpu.h"   /* the mesh render path (no-op stub otherwise) */
 #endif
@@ -165,6 +166,10 @@ typedef struct {
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
     Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
+    Entity*     texture_box;               ///< TEXTURE toggle checkbox
+    bool        textured;                  ///< TEXTURE checkbox state
+    uint8_t*    tex_px;                    ///< decoded albedo PNG (RGBA8), owned; null = none
+    uint32_t    tex_w, tex_h;              ///< albedo texture dimensions
     Entity*     brush_slider;
     Entity*     norm_slider;                ///< gradient step h slider (shared by both extractors)
     Entity*     view_btn, *save_btn, *load_btn;
@@ -289,20 +294,41 @@ static float*  g_sw_zbuf = nullptr;
  *        --headless and the OpenGL backend; the Vulkan backend renders the
  *        same meshes on the GPU instead (editor/mesh_gpu.h).
  */
+/** @brief The albedo texture + uv transform for the software raster, from the
+ *  editor state (null px = texturing off). uv spans the world bounds once. */
+static SwTex editor_sw_tex(const Editor* restrict ed) {
+    SwTex t = { nullptr, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f };
+    if (ed->textured && ed->tex_px) {
+        t.px = ed->tex_px;
+        t.w = ed->tex_w;
+        t.h = ed->tex_h;
+        t.min_x = (float)ed->world.bmin.x;
+        t.min_y = (float)ed->world.bmin.y;
+        const float ex = (float)(ed->world.bmax.x - ed->world.bmin.x);
+        const float ey = (float)(ed->world.bmax.y - ed->world.bmin.y);
+        t.inv_w = ex > 0.5f ? 1.0f / ex : 0.05f;   /* degenerate world: tile */
+        t.inv_h = ey > 0.5f ? 1.0f / ey : 0.05f;
+    }
+    return t;
+}
+
 static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bounds,
                               const ViewTrig* restrict vt) {
     Editor* ed = g_sw_ed;
     if (!ed) return;
-    /* voxel mode: the viewport plugin draws raw cells into NG itself */
-    if (((Viewport*)ed->viewport->extension)->mode == VP_MODE_VOXELS) return;
+    /* voxel/SDF debug modes: the viewport plugin draws its own overlay into
+     * NG — the mesh raster must not cover it */
+    const int vmode = ((Viewport*)ed->viewport->extension)->mode;
+    if (vmode == VP_MODE_VOXELS || vmode == VP_MODE_SDF) return;
     EditorCam cam;
     editor_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!g_sw_zbuf)
         g_sw_zbuf = malloc((size_t)layer->width * layer->height * sizeof(float));
+    const SwTex t = editor_sw_tex(ed);
     meshsw_raster(&cam, &ed->light, ed->points, ed->point_count, editor_sw_palette,
                   ed->meshes, ed->world.chunk_count,
                   nullptr, 0,
-                  layer, bounds, g_sw_zbuf);
+                  layer, bounds, g_sw_zbuf, t.px ? &t : nullptr);
 }
 
 /* --- UI construction --------------------------------------------------------- */
@@ -456,6 +482,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
     ed->snets_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-snets-uid"));
     ed->dcon_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-dcon-uid"));
+    ed->texture_box   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-texture-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
@@ -858,6 +885,60 @@ static void editor_set_view_mode(Editor* restrict ed, int32_t mode) {
 static void editor_sync_readouts(const Node* restrict node);   /* defined with the slider helpers below */
 
 /** @brief Poll the toolbar controls: radio modes, sliders, buttons. */
+/** @brief TEXTURE checkbox handler: decode the albedo PNG once (probing the
+ *  LOOM_TEXTURE env path, then assets/test.png, then ../assets/test.png so
+ *  both the repo-root and the build-dir CWD work) and push the state to both
+ *  mesh render paths — the Vulkan mesh (binding 2) and the software raster.
+ *  The decoded pixels are owned by the Editor; the GPU upload copies them. */
+static void editor_set_texture(Editor* restrict ed, bool on) {
+    if (on == ed->textured) return;
+    ed->textured = on;
+    ++field_viewport_tex_gen;   /* viewport full-redraw signature: re-raster the mesh overlay */
+    if (on && !ed->tex_px) {
+        /* probe CWD-relative and executable-relative candidates — the app may
+         * be launched from the repo root, a build dir, or anywhere else */
+        char exedir[1024];
+        texture_exe_dir(exedir, sizeof exedir);
+        char c[6][1200];
+        int nc = 0;
+        const char* env = getenv("LOOM_TEXTURE");
+        if (env && env[0]) snprintf(c[nc++], sizeof c[0], "%s", env);
+        snprintf(c[nc++], sizeof c[0], "assets/test.png");
+        snprintf(c[nc++], sizeof c[0], "../assets/test.png");
+        if (exedir[0]) {
+            snprintf(c[nc++], sizeof c[0], "%sassets/test.png", exedir);
+            snprintf(c[nc++], sizeof c[0], "%s../assets/test.png", exedir);
+            snprintf(c[nc++], sizeof c[0], "%s../../assets/test.png", exedir);
+        }
+        for (int i = 0; i < nc && !ed->tex_px; ++i) {
+            int w = 0, h = 0;
+            uint8_t* px = texture_load_png(c[i], &w, &h);
+            if (px && w >= 1 && h >= 1) {
+                ed->tex_px = px;
+                ed->tex_w = (uint32_t)w;
+                ed->tex_h = (uint32_t)h;
+                LOOM_ERR("[editor] TEXTURE: decoded %s (%ux%u RGBA8)\n",
+                         c[i], ed->tex_w, ed->tex_h);
+            } else {
+                free(px);
+                LOOM_ERR("[editor] TEXTURE: cannot decode %s\n", c[i]);
+            }
+        }
+        if (!ed->tex_px)
+            LOOM_ERR("[editor] TEXTURE ON but no PNG decoded — plain materials stay\n");
+    }
+    const bool eff = on && ed->tex_px != nullptr;
+#if defined(LOOM_RENDERER_VULKAN)
+    mesh_gpu_set_texture(&ed->mesh_gpu, &ed->renderer,
+                         ed->tex_px, ed->tex_w, ed->tex_h, eff);
+#endif
+    /* force the viewport to re-raster (its full-redraw signature includes
+     * the tex generation, so the software overlay picks the change up) */
+    if (ed->viewport) ed->viewport->repaint = true;
+    ed->field->repaint = true;
+    LOOM_ERR("[editor] TEXTURE %s\n", eff ? "ON" : "OFF");
+}
+
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
@@ -867,6 +948,13 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         const int want = (ed->dcon_box && ed->dcon_box->value[CP_COARSE] > 0.5f)
                          ? EXT_DCON : EXT_SNETS;
         if (want != ed->extractor) editor_set_extractor(ed, want);
+    }
+    /* TEXTURE toggle: ON decodes the PNG once and enables the albedo texture
+     * on the mesh renderer (textures live on the net mesh, not on the plane
+     * layers); OFF drops back to plain material colours. Edge-triggered. */
+    if (ed->texture_box) {
+        const bool on = ed->texture_box->value[CP_COARSE] > 0.5f;
+        if (on != ed->textured) editor_set_texture(ed, on);
     }
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
@@ -2381,6 +2469,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
+    free(ed.tex_px);
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
@@ -2474,7 +2563,8 @@ static int editor_bench(uint32_t w, uint32_t h) {
         Frame* ng = ed.field->layer[NG];
         const double t0 = editor_now_dbg();
         meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
-                      ed.meshes, ed.world.chunk_count, nullptr, 0, ng, nullptr, zbuf);
+                      ed.meshes, ed.world.chunk_count, nullptr, 0, ng, nullptr, zbuf,
+                      nullptr);
         const double ms = (editor_now_dbg() - t0) * 1e3;
         LOOM_ERR("[bench] software raster: %8.2f ms  (%ux%u, %llu tris)\n",
                ms, w, h, (unsigned long long)ed.tri_count);
@@ -2492,6 +2582,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
+    free(ed.tex_px);
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
@@ -2902,6 +2993,61 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_poll_toolbar(&ed);
         CHECK(ed.extractor == ext0, "and back to the previous extractor (%d)", ext0);
         editor_remesh_dirty(&ed);
+    }
+
+    /* TEXTURE toggle: a plain checkbox (not a radio) — each change flips the
+     * mesh albedo-texture state (the GPU path loads assets/test.png) */
+    {
+        CHECK(ed.texture_box != nullptr, "init.scm published the texture checkbox");
+        ed.texture_box->value[CP_COARSE] = 1.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.textured, "TEXTURE checkbox ON enables the mesh texture");
+        CHECK(ed.tex_px && ed.tex_w == 1024 && ed.tex_h == 1024,
+              "test.png decoded once into editor-owned pixels (1024x1024 RGBA8)");
+        /* software path proof: one synthetic on-screen triangle, rasterized
+         * with the texture off vs on — every covered pixel must change */
+        {
+            ViewTrig vt;
+            field_viewport_trig(ed.viewport, &vt);
+            vt.oy += 630.0f;   /* headless default cam puts the scene above the frame */
+            EditorCam cam;
+            editor_cam_from_trig(&cam, &vt, w, h);
+            SNVertex v[3] = {
+                { -30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1 },
+                {  30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1 },
+                {   0.0f,  30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1 },
+            };
+            float sx[3], sy[3], t[3];
+            for (int k = 0; k < 3; ++k)
+                editor_cam_project(&cam, v[k].px, v[k].py, v[k].pz, &sx[k], &sy[k], &t[k]);
+            (void)((sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0])); /* winding-agnostic now */
+            SNMesh m = { .v = v, .vert_count = 3, .tri_count = 1 };
+            const SNMesh* mm[1] = { &m };
+            Frame fa, fb;
+            field_frame_init(&fa, w, h);
+            field_frame_init(&fb, w, h);
+            float* zb = malloc((size_t)w * h * sizeof(float));
+            const SwTex st = { ed.tex_px, ed.tex_w, ed.tex_h, 0.0f, 0.0f, 0.05f, 0.05f };
+            meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
+                          nullptr, 0, mm, 1, &fa, nullptr, zb, nullptr);
+            meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
+                          nullptr, 0, mm, 1, &fb, nullptr, zb, &st);
+            uint64_t mpx = 0, diff = 0;
+            for (uint32_t i = 0; i < w * h; ++i) {
+                if (fa.data[i]) ++mpx;
+                if (fa.data[i] != fb.data[i]) ++diff;
+            }
+            CHECK(mpx > 1000, "sw raster draws the synthetic triangle (%llu px)",
+                  (unsigned long long)mpx);
+            CHECK(diff == mpx, "sw raster: texture recolors every mesh pixel (%llu of %llu differ)",
+                  (unsigned long long)diff, (unsigned long long)mpx);
+            free(zb);
+            field_frame_flush(&fa);
+            field_frame_flush(&fb);
+        }
+        ed.texture_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(!ed.textured, "TEXTURE checkbox OFF disables it again (pixels stay cached)");
     }
 
     /* BRUSH slider: values below the minimal usable radius clamp to it (the

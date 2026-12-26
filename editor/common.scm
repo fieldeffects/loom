@@ -145,6 +145,19 @@
             Width: ui-label-w Height: ui-row-h
             Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
 
+;; A PLAIN toggle checkbox at (x, row) with its caption right of it — no
+;; RADIO flag, so it does not join a radio group; each click flips it.
+(define (ui-toggle-label node check-uid label-uid text x row dv)
+  (list
+    (sector ID: check-uid NodeID: node
+            Left: x Top: row Width: ui-check Height: ui-check
+            Type: ST_CHECKBOX DefaultValue: dv
+            CoreType: F_CT_CONTROL Flags: 0)
+    (sector ID: label-uid NodeID: node
+            Left: (ui-next-x x ui-check) Top: row
+            Width: ui-label-w Height: ui-row-h
+            Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
+
 ;; A slider at (x, row) with width w.
 ;; Slider visual styles (field SubType): SS_GRIP draws a grip thumb at the
 ;; value — for sliders that TUNE a parameter (rates, directions, colours,

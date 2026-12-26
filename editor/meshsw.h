@@ -421,13 +421,23 @@ static bool sw_pick(const SwRay* restrict r,
  *
  * @param zbuf  fw*fh floats (scratch, reused between frames).
  */
+/** @brief Albedo texture + uv transform for the software raster: uv is
+ *  normalized by the world bounds, so the image stretches ONCE across the
+ *  terrain (world xy — z is the up axis; xz would draw contour lines). */
+typedef struct {
+    const uint8_t* px;    ///< RGBA8 pixels, null = texturing off
+    uint32_t w, h;        ///< texture dimensions
+    float min_x, min_y;   ///< world bounds min (uv origin)
+    float inv_w, inv_h;  ///< 1 / world extent (uv scale)
+} SwTex;
+
 static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* restrict light,
                           const EditorPointLight* restrict points, uint32_t point_count,
                           uint32_t (*palette)(uint8_t),
                           const SNMesh* restrict meshes, uint32_t mesh_count,
                           const SNMesh* restrict* restrict extra, uint32_t extra_count,
                           Frame* restrict layer, const ltrb32u* restrict vb,
-                          float* restrict zbuf) {
+                          float* restrict zbuf, const SwTex* restrict tex) {
     const uint32_t fw = layer->width, fh = layer->height;
     const int32_t cl = vb ? (int32_t)vb->l : 0;
     const int32_t cr = vb ? (int32_t)vb->r : (int32_t)fw - 1;
@@ -459,7 +469,10 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 if (x0 > x1 || y0 > y1) continue;
                 const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
                 if (fabsf(area) < 1e-9f) continue;
-                const float inv_area = 1.0f / area;
+                /* the w_i below are the negated sub-areas (cross((p-s1),(s2-s1))
+                 * vs cross((s1-s0),(s2-s0))), so interior pixels come out with
+                 * all b_i < 0 for area > 0 — negate to get the usual 0..1 weights */
+                const float inv_area = -1.0f / area;
                 /* flat shade from the first vertex normal (smooth enough at
                  * capture resolution; the GPU interpolates per pixel).
                  * Sun term is grayscale Lambert; point lights add their colour
@@ -468,7 +481,22 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 const SNVertex* nv = &m->v[i];
                 const float ndl = fmaxf(0.0f, nv->nx * lx + nv->ny * ly + nv->nz * lz);
                 const float sun = fminf(1.0f, amb + (1.0f - amb) * ndl * light->intensity);
-                const uint32_t base = palette((uint8_t)nv->mat);
+                uint32_t base = palette((uint8_t)nv->mat);
+                if (tex && tex->px) {
+                    /* albedo texture (TEXTURE checkbox): uv = (world.xy - min) *
+                     * inv_extent, wrapped into the texture — same mapping as the
+                     * GPU path; flat per triangle at the first vertex */
+                    int iu = (int)floorf((nv->px - tex->min_x) * tex->inv_w * (float)tex->w);
+                    int iv = (int)floorf((nv->py - tex->min_y) * tex->inv_h * (float)tex->h);
+                    iu = ((iu % (int)tex->w) + (int)tex->w) % (int)tex->w;
+                    iv = ((iv % (int)tex->h) + (int)tex->h) % (int)tex->h;
+                    const uint8_t* tp = tex->px + ((size_t)iv * tex->w + (size_t)iu) * 4;
+                    const float br = ((base >> 24) & 0xFF) * (tp[0] * (1.0f / 255.0f));
+                    const float bg = ((base >> 16) & 0xFF) * (tp[1] * (1.0f / 255.0f));
+                    const float bb = ((base >>  8) & 0xFF) * (tp[2] * (1.0f / 255.0f));
+                    base = (base & 0xFFu) | ((uint32_t)br << 24) |
+                           ((uint32_t)bg << 16) | ((uint32_t)bb << 8);
+                }
                 float r = ((base >> 24) & 0xFF) * sun;
                 float g = ((base >> 16) & 0xFF) * sun;
                 float b = ((base >>  8) & 0xFF) * sun;

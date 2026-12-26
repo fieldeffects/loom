@@ -128,6 +128,7 @@ typedef struct Viewport {
     int32_t  sig_mode;
     float    sig_slice_z;
     uint64_t sig_rev;
+    uint64_t sig_tex;    ///< albedo-texture generation seen at last full redraw
 } Viewport;
 
 /** @brief The registered sector type id. */
@@ -164,6 +165,11 @@ typedef struct {
  */
 static void (*field_viewport_mesh_sw)(Frame* restrict layer, const ltrb32u* restrict bounds,
                                       const ViewTrig* restrict vt);
+
+/** @brief Albedo-texture generation counter: the host bumps it whenever the
+ *  mesh texture changes (TEXTURE checkbox), so the viewport's full-redraw
+ *  signature notices and the software mesh overlay is re-rasterized. */
+static uint64_t field_viewport_tex_gen;
 
 /** @brief Host hook: material id -> 0xRRGGBBAA colour (used by the voxel
  *         debug view, VP_MODE_VOXELS). Null = fall back to vp_col_highlight. */
@@ -524,7 +530,8 @@ static void field_viewport_draw(Entity* restrict entity) {
                       ext->sig_rot != ext->rot || ext->sig_zoom != ext->zoom ||
                       ext->sig_pan_x != ext->pan_x || ext->sig_pan_y != ext->pan_y ||
                       ext->sig_mode != ext->mode || ext->sig_slice_z != ext->slice_z ||
-                      ext->sig_rev != vol_rev;
+                      ext->sig_rev != vol_rev ||
+                      ext->sig_tex != field_viewport_tex_gen;
 
     if (full) {
         ext->sig_valid  = true;
@@ -537,6 +544,7 @@ static void field_viewport_draw(Entity* restrict entity) {
         ext->sig_mode   = ext->mode;
         ext->sig_slice_z = ext->slice_z;
         ext->sig_rev    = vol_rev;
+        ext->sig_tex    = field_viewport_tex_gen;
 
         { LOOM_ZONE("vp:bg_grid");
         field_viewport_fill_rect(layer, b, vp_col_background);

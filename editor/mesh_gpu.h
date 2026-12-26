@@ -32,6 +32,7 @@
 
 #include "meshsw.h"
 #include "viewport.h"
+#include "texture.h"  /* texture_load_png — albedo texture (TEXTURE checkbox) */
 
 #include <stddef.h>   /* offsetof */
 #include <time.h>     /* clock() — upload-phase budget + LOOM_PERF phase timers */
@@ -85,6 +86,8 @@ typedef struct {
     float mats[8][4];    /* rgb albedo + a roughness, per material id */
     float points[EDITOR_MAX_POINT_LIGHTS][4];  /* xyz world pos, w intensity */
     float pcols[EDITOR_MAX_POINT_LIGHTS][4];   /* rgb colour */
+    float tex[4];        /* x: albedo texture on (0/1), yz: world min xy (z is up) */
+    float tex2[4];       /* xy: 1/world extent xy — uv normalized, texture stretches once */
 } MeshUBO;
 
 /** @brief One host-visible vertex buffer per chunk / extra mesh, with one
@@ -158,6 +161,20 @@ typedef struct {
     VkPipeline            overlay_pipeline;
     VkDescriptorSet       overlay_set;
     VkSampler             sn_sampler;
+
+    /* albedo texture (TEXTURE checkbox): 1x1 white default, test.png once
+     * loaded; bound at mesh descriptor binding 2, gated by ubo.tex.x */
+    VkSampler      tex_sampler;
+    VkImage        tex_img;
+    VkDeviceMemory tex_mem;
+    VkImageView    tex_view;
+    /* replaced image kept alive until shutdown (may be sampled in flight) */
+    VkImage        tex_old_img;
+    VkDeviceMemory tex_old_mem;
+    VkImageView    tex_old_view;
+    bool           tex_on;
+    bool           tex_loaded;
+    uint32_t       tex_w, tex_h;
 
     /* persistent per-mesh vertex buffers (parallel to the volume's chunks,
      * plus slots for extra regular meshes) */
@@ -529,19 +546,167 @@ static bool mesh_gpu_create_shadow(MeshGpu* restrict g, RendererContext* restric
     return true;
 }
 
+/** @brief (Re)create the albedo texture image from tightly packed RGBA8
+ *  pixels and point every frame's mesh descriptor set (binding 2) at it.
+ *  One-shot staging-buffer upload; the queue is waited on before return. */
+static bool mesh_gpu_create_tex_image(MeshGpu* restrict g, RendererContext* restrict ctx,
+                                      const uint8_t* restrict px, uint32_t w, uint32_t h) {
+    VkDevice dev = ctx->device;
+    /* the previous image is NOT destroyed here: it may still be sampled by an
+     * in-flight frame (the toggle happens mid-frame from the UI poll). It is
+     * retired to tex_old_* and released in mesh_gpu_destroy. */
+    if (g->tex_view) { g->tex_old_view = g->tex_view; g->tex_view = VK_NULL_HANDLE; }
+    if (g->tex_img)  { g->tex_old_img  = g->tex_img;  g->tex_img  = VK_NULL_HANDLE; }
+    if (g->tex_mem)  { g->tex_old_mem  = g->tex_mem;  g->tex_mem  = VK_NULL_HANDLE; }
+
+    VkImageCreateInfo img = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = { w, h, 1 },
+        .mipLevels = 1, .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(dev, &img, nullptr, &g->tex_img) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(dev, g->tex_img, &mr);
+    VkMemoryAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = vk_find_memory_type(ctx->physical_device, mr.memoryTypeBits,
+                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+    };
+    if (ai.memoryTypeIndex == UINT32_MAX) return false;
+    if (vkAllocateMemory(dev, &ai, nullptr, &g->tex_mem) != VK_SUCCESS) return false;
+    vkBindImageMemory(dev, g->tex_img, g->tex_mem, 0);
+
+    VkImageViewCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = g->tex_img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    if (vkCreateImageView(dev, &vi, nullptr, &g->tex_view) != VK_SUCCESS) return false;
+
+    /* staging buffer + one-shot upload (same pattern as renderer_upload_layer) */
+    const VkDeviceSize size = (VkDeviceSize)w * h * 4;
+    VkBuffer sbuf = VK_NULL_HANDLE;
+    VkDeviceMemory smem = VK_NULL_HANDLE;
+    if (!vk_create_buffer(dev, ctx->physical_device, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          &sbuf, &smem))
+        return false;
+    void* map = nullptr;
+    vkMapMemory(dev, smem, 0, size, 0, &map);
+    memcpy(map, px, (size_t)size);
+    vkUnmapMemory(dev, smem);
+
+    VkCommandBufferAllocateInfo cai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = ctx->command_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cmd;
+    vkAllocateCommandBuffers(dev, &cai, &cmd);
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    vkBeginCommandBuffer(cmd, &bi);
+    VkImageMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = g->tex_img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &bar);
+    VkBufferImageCopy region = {
+        .bufferOffset = 0, .bufferRowLength = 0, .bufferImageHeight = 0,
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageOffset = { 0, 0, 0 },
+        .imageExtent = { w, h, 1 },
+    };
+    vkCmdCopyBufferToImage(cmd, sbuf, g->tex_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &bar);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cmd,
+    };
+    vkQueueSubmit(ctx->graphics_queue, 1, &si, VK_NULL_HANDLE);
+    vkQueueWaitIdle(ctx->graphics_queue);
+    vkFreeCommandBuffers(dev, ctx->command_pool, 1, &cmd);
+    vkDestroyBuffer(dev, sbuf, nullptr);
+    vkFreeMemory(dev, smem, nullptr);
+
+    /* point every frame's mesh set at the new texture (binding 2) */
+    for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
+        VkDescriptorImageInfo ii = { g->tex_sampler, g->tex_view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet ws = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = g->sets[i],
+            .dstBinding = 2, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &ii,
+        };
+        vkUpdateDescriptorSets(dev, 1, &ws, 0, nullptr);
+    }
+    g->tex_w = w;
+    g->tex_h = h;
+    return true;
+}
+
+/** @brief TEXTURE checkbox handler: toggle the mesh albedo texture.
+ *  `on` flips the shader flag immediately; the RGBA8 pixels (decoded and
+ *  owned by the editor) are uploaded once, on the first enable. Without a
+ *  live device (headless) only the flag is tracked. */
+static void mesh_gpu_set_texture(MeshGpu* restrict g, RendererContext* restrict ctx,
+                                 const uint8_t* restrict px, uint32_t w, uint32_t h, bool on) {
+    g->tex_on = on;
+    if (!g->ok || !ctx->device) return;
+    if (on && px && !g->tex_loaded) {
+        if (mesh_gpu_create_tex_image(g, ctx, px, w, h)) {
+            g->tex_loaded = true;
+            fprintf(stderr, "[mesh] albedo texture %ux%u uploaded to mesh binding 2\n", w, h);
+        } else {
+            g->tex_on = false;
+            fprintf(stderr, "[mesh] albedo texture upload failed\n");
+        }
+    }
+}
+
 /** @brief Fill the shared graphics-pipeline state both pipelines need. */
 static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* restrict ctx) {
     VkDevice dev = ctx->device;
 
-    /* mesh + shadow descriptor: UBO + shadow sampler */
-    VkDescriptorSetLayoutBinding b[2] = {
+    /* mesh + shadow descriptor: UBO + shadow sampler + albedo texture */
+    VkDescriptorSetLayoutBinding b[3] = {
         { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
         { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+        { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
     };
     VkDescriptorSetLayoutCreateInfo dl = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 2, .pBindings = b,
+        .bindingCount = 3, .pBindings = b,
     };
     if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &g->dsl) != VK_SUCCESS) return false;
 
@@ -788,7 +953,7 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     VkDescriptorPoolSize ps[3] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * VK_MAX_FRAMES_IN_FLIGHT },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-          2 * VK_MAX_FRAMES_IN_FLIGHT + 3 },
+          3 * VK_MAX_FRAMES_IN_FLIGHT + 3 },   /* mesh sets: shadow + albedo; overlay: sn */
     };
     VkDescriptorPoolCreateInfo dp = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -828,25 +993,43 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     };
     if (vkCreateSampler(dev, &rsi, nullptr, &g->resolve_sampler) != VK_SUCCESS) return false;
     if (vkCreateSampler(dev, &rsi, nullptr, &g->sn_sampler) != VK_SUCCESS) return false;
+    /* albedo texture sampler: REPEAT — the uv comes from world xz, not [0,1] */
+    VkSamplerCreateInfo tsi = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    };
+    if (vkCreateSampler(dev, &tsi, nullptr, &g->tex_sampler) != VK_SUCCESS) return false;
+    /* default albedo texture: 1x1 white (TEXTURE off = no visible change) */
+    static const uint8_t white[4] = { 255, 255, 255, 255 };
+    if (!mesh_gpu_create_tex_image(g, ctx, white, 1, 1)) return false;
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i)
         if (!mesh_gpu_buffer(ctx, sizeof(MeshUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                              &g->ubo_buf[i], &g->ubo_mem[i], &g->ubo_map[i]))
             return false;
 
-    /* write the mesh sets (UBO + shadow sampler) */
+    /* write the mesh sets (UBO + shadow sampler + albedo texture) */
     for (int i = 0; i < VK_MAX_FRAMES_IN_FLIGHT; ++i) {
         VkDescriptorBufferInfo bi = { g->ubo_buf[i], 0, sizeof(MeshUBO) };
         VkDescriptorImageInfo sii = { g->shadow_sampler, g->shadow_view,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkWriteDescriptorSet ws[2] = {
+        VkDescriptorImageInfo tii = { g->tex_sampler, g->tex_view,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet ws[3] = {
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->sets[i],
               .dstBinding = 0, .descriptorCount = 1,
               .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi },
             { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->sets[i],
               .dstBinding = 1, .descriptorCount = 1,
               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &sii },
+            { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->sets[i],
+              .dstBinding = 2, .descriptorCount = 1,
+              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &tii },
         };
-        vkUpdateDescriptorSets(dev, 2, ws, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 3, ws, 0, nullptr);
     }
     return true;
 }
@@ -1027,6 +1210,16 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
     ubo->params[1] = (float)debug_mode;
     ubo->params[2] = (float)g->time;
     ubo->params[3] = (float)(point_count > EDITOR_MAX_POINT_LIGHTS ? EDITOR_MAX_POINT_LIGHTS : point_count);
+    ubo->tex[0] = g->tex_on ? 1.0f : 0.0f;   /* TEXTURE checkbox */
+    ubo->tex[1] = (float)world->bmin.x;     /* uv = (world.xy - min) * inv_extent */
+    ubo->tex[2] = (float)world->bmin.y;
+    ubo->tex[3] = 0.0f;
+    const float wex = (float)(world->bmax.x - world->bmin.x);
+    const float wey = (float)(world->bmax.y - world->bmin.y);
+    ubo->tex2[0] = wex > 0.5f ? 1.0f / wex : 0.05f;   /* degenerate world: tile */
+    ubo->tex2[1] = wey > 0.5f ? 1.0f / wey : 0.05f;
+    ubo->tex2[2] = 0.0f;
+    ubo->tex2[3] = 0.0f;
     for (int i = 0; i < 8; ++i) {
         ubo->mats[i][0] = mats[i].r;
         ubo->mats[i][1] = mats[i].g;
@@ -1336,6 +1529,13 @@ static void mesh_gpu_destroy(MeshGpu* restrict g, RendererContext* restrict ctx)
     vkDestroySampler(dev, g->resolve_sampler, nullptr);
     vkDestroySampler(dev, g->sn_sampler, nullptr);
     vkDestroySampler(dev, g->shadow_sampler, nullptr);
+    vkDestroySampler(dev, g->tex_sampler, nullptr);
+    vkDestroyImageView(dev, g->tex_view, nullptr);
+    vkDestroyImage(dev, g->tex_img, nullptr);
+    vkFreeMemory(dev, g->tex_mem, nullptr);
+    if (g->tex_old_view) vkDestroyImageView(dev, g->tex_old_view, nullptr);
+    if (g->tex_old_img)  vkDestroyImage(dev, g->tex_old_img, nullptr);
+    if (g->tex_old_mem)  vkFreeMemory(dev, g->tex_old_mem, nullptr);
     vkDestroyImageView(dev, g->shadow_view, nullptr);
     vkDestroyImage(dev, g->shadow_img, nullptr);
     vkFreeMemory(dev, g->shadow_mem, nullptr);

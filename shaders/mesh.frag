@@ -24,9 +24,13 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4  mats[8];
     vec4  points[4];  /* xyz world position, w intensity */
     vec4  pcols[4];   /* rgb colour */
+    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy (z is up) */
+    vec4  tex2;       /* xy: 1/world extent xy — uv = (world.xy - min) * inv, i.e. the
+                         texture stretches ONCE across the whole terrain */
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D shadowTex;
+layout(set = 0, binding = 2) uniform sampler2D albedoTex;   /* TEXTURE checkbox: test.png */
 
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
@@ -94,6 +98,15 @@ void main() {
 
     vec4 m = ubo.mats[min(vMat, 7u)];
     vec3 albedo = m.rgb;
+    /* TEXTURE on: modulate by the mesh albedo texture. uv from world xy —
+     * z is the up axis, so xz would smear the texture into height-contour
+     * lines; normalized by the world bounds so the image stretches once
+     * across the terrain instead of tiling. No uv channel in the vertex
+     * format yet. */
+    if (ubo.tex.x > 0.5) {
+        vec2 tuv = (vWorld.xy - ubo.tex.yz) * ubo.tex2.xy;
+        albedo *= texture(albedoTex, tuv).rgb;
+    }
     float rough = clamp(m.a, 0.0, 1.0);
     vec3 n = normalize(vNormal);
     vec3 l = normalize(ubo.sun.xyz);

@@ -213,6 +213,13 @@ endif()
 # header-only style like the field library itself.
 add_executable(loom main.c)
 
+# editor/texture.h decodes PNGs (assets/test.png for the mesh TEXTURE
+# checkbox) with the vanilla stb_image copy vendored in the tracy submodule —
+# the same copy utility/png2manifold uses. Add its dir when present.
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src/stb_image.h")
+    target_include_directories(loom PRIVATE "${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src")
+endif()
+
 # Core data-level tests (small TU — the fast iteration loop for the volume
 # and meshing code; visual checks live in `loom --headless`). Tracy zones in
 # the headers compile to no-ops here (no LOOM_TRACY), so no client is linked.

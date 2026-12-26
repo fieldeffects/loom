@@ -19,6 +19,8 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4  mats[8];    /* per material: rgb albedo, a: roughness */
     vec4  points[4];  /* per point light: xyz world position, w intensity */
     vec4  pcols[4];   /* per point light: rgb colour */
+    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy (z is up) */
+    vec4  tex2;       /* xy: 1/world extent xy (uv normalization) */
 } ubo;
 
 layout(push_constant) uniform PC {

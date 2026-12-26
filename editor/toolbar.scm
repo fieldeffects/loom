@@ -14,7 +14,8 @@
  | Button rows exactly fill the content width. No magic numbers.
  |
  | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..6 ADD/SUB radio,
- | 8 VIEW + mode label, 9 NORM slider, 11..12 MESH radio, 13 SAVE/LOAD.
+ | 8 VIEW + mode label, 9 NORM slider, 11..12 MESH radio, 13 SAVE/LOAD,
+ | 15 TEXTURE toggle.
  |
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB — radio group 1: the active brush (draw / carve)
@@ -26,6 +27,9 @@
  |   NORM   — normal gradient step h slider (cells; both extractors)
  |   SNETS / DCON — radio group 2: the iso-extractor (Naive Surface Nets
  |            or Dual Contouring with QEF); switching queues a full remesh
+ |   TEXTURE — plain toggle: ON loads assets/test.png as the albedo
+ |            texture on the extracted mesh (textures live on the net
+ |            mesh, not on the plane layers)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
  |   FPS / STATS — per-frame readout lines (the host sets them via
  |            field_set_text_data)
@@ -54,6 +58,8 @@
 (define tb-dcon-uid      #x218)
 (define tb-snets-label-uid #x219)
 (define tb-dcon-label-uid  #x21a)
+(define tb-texture-uid      #x21b)
+(define tb-texture-label-uid #x21c)
 
 ;; Widest text line: TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px) = 248px,
 ;; named as a grid multiple (ui-u 124).
@@ -61,9 +67,9 @@
 ;; Content width = widest of the text lines and the label+slider+readout column.
 (define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w)))
 ;; Panel size from the rules: content width + side padding; height = top of
-;; the last row (SAVE/LOAD on ui-row 13) + button height + bottom padding.
+;; the last row (TEXTURE on ui-row 15) + element height + bottom padding.
 (define toolbar-width  (+ ui-pad tb-content-w ui-pad))
-(define toolbar-height (+ (ui-row 13) ui-btn-h ui-pad))
+(define toolbar-height (+ (ui-row 15) ui-check ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
 ;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
@@ -113,4 +119,7 @@
       (ui-check-label toolbar-id tb-dcon-uid tb-dcon-label-uid "DCON" ui-pad (ui-row 12) 2 0)
       ;; Row 13 — SAVE / LOAD, filling the content row.
       (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 13) tb-btn-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 13) tb-btn-w))))
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 13) tb-btn-w)
+      ;; Row 15 — TEXTURE: plain toggle (not a radio) — ON loads test.png
+      ;; onto the mesh renderer as the albedo texture.
+      (ui-toggle-label toolbar-id tb-texture-uid tb-texture-label-uid "TEXTURE" ui-pad (ui-row 15) 0))))
