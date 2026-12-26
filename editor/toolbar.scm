@@ -6,16 +6,14 @@
  |
  | LAYOUT: same vertical organization as lights.scm / terragen.scm — every
  | Left/Top/Width/Height derives from the layout rules in common.scm (ui-pad,
- | ui-row, ui-gap, ui-btn-h, ui-next-x, …). Unlike the slider panels, the
- | toolbar's widest row is a TEXT line: FPS / stats show up to TEXTBOX_SIZE-1
- | glyphs at ui-text-h (8px) each, so the panel width is
- |   max(text line, label+gap+slider+gap+value-readout) + side padding
- | with the text line named as a grid multiple — the only named length.
+ | ui-row, ui-gap, ui-btn-h, ui-next-x, …). The panel width is the
+ | label+gap+slider+gap+value-readout column + side padding (the wide
+ | FPS/stats text lines live in stats.scm, not here).
  | Button rows exactly fill the content width. No magic numbers.
  |
- | Row map: 0 FPS, 1 stats, 3 BRUSH slider, 5..6 ADD/SUB radio,
- | 8 VIEW + mode label, 9 NORM slider, 11..12 MESH radio, 13 SAVE/LOAD,
- | 15 TEXTURE toggle.
+ | Row map: 1 BRUSH slider, 3..4 ADD/SUB radio, 6 VIEW + mode label,
+ | 7 NORM slider, 9..10 MESH radio, 11 SAVE/LOAD, 13 TEXTURE toggle.
+ | (FPS/stats readouts moved to the dedicated stats panel — stats.scm.)
  |
  | Controls (the C host polls these; see editor/editor.h):
  |   ADD / SUB — radio group 1: the active brush (draw / carve)
@@ -31,15 +29,14 @@
  |            texture on the extracted mesh (textures live on the net
  |            mesh, not on the plane layers)
  |   SAVE/LOAD — write/read the volume as a .manifold asset (loom-save.manifold/)
- |   FPS / STATS — per-frame readout lines (the host sets them via
- |            field_set_text_data)
  |   Terrain generation lives in the dedicated terragen node (terragen.scm).
+ |   FPS / stats readouts live in the dedicated stats panel (stats.scm),
+ |   toggled from the sidebar with the graph icon.
  |#
 
 (define toolbar-id     #x200)
 (define tb-norm-uid      #x203)
 (define tb-norm-label-uid #x207)
-(define tb-fps-uid     #x204)
 (define tb-add-uid     #x205)
 (define tb-sub-uid     #x206)
 (define tb-brush-uid   #x208)
@@ -47,7 +44,6 @@
 (define tb-view-uid    #x20c)
 (define tb-save-uid    #x20d)
 (define tb-load-uid    #x20e)
-(define tb-stats-uid   #x20f)
 (define tb-add-label-uid  #x210)
 (define tb-sub-label-uid  #x211)
 (define tb-view-cap-uid  #x213)
@@ -61,15 +57,13 @@
 (define tb-texture-uid      #x21b)
 (define tb-texture-label-uid #x21c)
 
-;; Widest text line: TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px) = 248px,
-;; named as a grid multiple (ui-u 124).
-(define tb-line-w    (ui-u 124))
-;; Content width = widest of the text lines and the label+slider+readout column.
-(define tb-content-w (max tb-line-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w)))
+;; Content width = the label+slider+readout column (the wide FPS/stats text
+;; lines moved to stats.scm).
+(define tb-content-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
 ;; Panel size from the rules: content width + side padding; height = top of
-;; the last row (TEXTURE on ui-row 15) + element height + bottom padding.
+;; the last row (TEXTURE on ui-row 13) + element height + bottom padding.
 (define toolbar-width  (+ ui-pad tb-content-w ui-pad))
-(define toolbar-height (+ (ui-row 15) ui-check ui-pad))
+(define toolbar-height (+ (ui-row 13) ui-check ui-pad))
 (define toolbar-anchors ANCHOR_NONE)
 
 ;; The button rows exactly fill the content row: (width - 2*pad - gap) / 2.
@@ -90,36 +84,32 @@
           Label:   "TOOLBAR"
           Flags:   0
         ))
-      ;; Row 0 — FPS readout; row 1 — per-frame stats line (both span the full
-      ;; content row; the host sets them via field_set_text_data).
-      (list (ui-text toolbar-id tb-fps-uid "FPS --" ui-pad (ui-row 0) tb-content-w))
-      (list (ui-text toolbar-id tb-stats-uid "" ui-pad (ui-row 1) tb-content-w))
-      ;; Row 3 — BRUSH radius slider (label column + control column).
+      ;; Row 1 — BRUSH radius slider (label column + control column).
       ;; min = 1.0 — one cell, the smallest stamp that changes any cell
       ;; (matches EDITOR_BRUSH_RADIUS_MIN in editor.h)
       ;; BRUSH radius is an amount (cells) -> ribbon slider
-      (ui-ribbon-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 3)
+      (ui-ribbon-label-slider toolbar-id tb-brush-label-uid tb-brush-uid "BRUSH" (ui-row 1)
                        ui-slider-w 2.5 1.0 8.0 0.25 0.05)
-      ;; Rows 5..6 — the brush-mode radio group 1 (the core enforces
+      ;; Rows 3..4 — the brush-mode radio group 1 (the core enforces
       ;; exclusivity).
-      (ui-check-label toolbar-id tb-add-uid tb-add-label-uid "ADD" ui-pad (ui-row 5) 1 1)
-      (ui-check-label toolbar-id tb-sub-uid tb-sub-label-uid "SUB" ui-pad (ui-row 6) 1 0)
-      ;; Row 8 — VIEW button + the current mode label, filling the content row.
-      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 8) tb-btn-w)
-      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 8) tb-btn-w))
-      ;; Row 9 — NORM: the normal gradient step h (cells; label column +
+      (ui-check-label toolbar-id tb-add-uid tb-add-label-uid "ADD" ui-pad (ui-row 3) 1 1)
+      (ui-check-label toolbar-id tb-sub-uid tb-sub-label-uid "SUB" ui-pad (ui-row 4) 1 0)
+      ;; Row 6 — VIEW button + the current mode label, filling the content row.
+      (ui-button toolbar-id tb-view-uid tb-view-cap-uid "VIEW" ui-pad (ui-row 6) tb-btn-w)
+      (list (ui-text toolbar-id tb-mode-uid "LIT" tb-mode-x (ui-row 6) tb-btn-w))
+      ;; Row 7 — NORM: the normal gradient step h (cells; label column +
       ;; control column, like BRUSH). The host copies it into the active
       ;; extractor's scratch (SNetsCtx / DConCtx) on every remesh.
-      (ui-label-slider toolbar-id tb-norm-label-uid tb-norm-uid "NORM" (ui-row 9)
+      (ui-label-slider toolbar-id tb-norm-label-uid tb-norm-uid "NORM" (ui-row 7)
                        ui-slider-w 0.5 0.1 2.0 0.05 0.01)
-      ;; Rows 11..12 — the extractor radio group 2 (the core enforces
+      ;; Rows 9..10 — the extractor radio group 2 (the core enforces
       ;; exclusivity): SNETS = Naive Surface Nets (default), DCON = Dual
       ;; Contouring with QEF. The host switches on change (full remesh).
-      (ui-check-label toolbar-id tb-snets-uid tb-snets-label-uid "SNETS" ui-pad (ui-row 11) 2 1)
-      (ui-check-label toolbar-id tb-dcon-uid tb-dcon-label-uid "DCON" ui-pad (ui-row 12) 2 0)
-      ;; Row 13 — SAVE / LOAD, filling the content row.
-      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 13) tb-btn-w)
-      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 13) tb-btn-w)
-      ;; Row 15 — TEXTURE: plain toggle (not a radio) — ON loads test.png
+      (ui-check-label toolbar-id tb-snets-uid tb-snets-label-uid "SNETS" ui-pad (ui-row 9) 2 1)
+      (ui-check-label toolbar-id tb-dcon-uid tb-dcon-label-uid "DCON" ui-pad (ui-row 10) 2 0)
+      ;; Row 11 — SAVE / LOAD, filling the content row.
+      (ui-button toolbar-id tb-save-uid tb-save-cap-uid "SAVE" tb-save-x (ui-row 11) tb-btn-w)
+      (ui-button toolbar-id tb-load-uid tb-load-cap-uid "LOAD" tb-load-x (ui-row 11) tb-btn-w)
+      ;; Row 13 — TEXTURE: plain toggle (not a radio) — ON loads test.png
       ;; onto the mesh renderer as the albedo texture.
-      (ui-toggle-label toolbar-id tb-texture-uid tb-texture-label-uid "TEXTURE" ui-pad (ui-row 15) 0))))
+      (ui-toggle-label toolbar-id tb-texture-uid tb-texture-label-uid "TEXTURE" ui-pad (ui-row 13) 0))))

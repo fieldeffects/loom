@@ -36,6 +36,12 @@ Core concepts:
   `memory[SP_CURSOR_PRIOR]` …).
 - **Node** — a positioned rectangle on the canvas holding an array of
   entities; has `uid`, `anchors` (resize behaviour), `visible`.
+  `field_set_node_visible(field, node, bool)` shows/hides a node at runtime:
+  hiding erases its rect from the visual layers, then the SC/SN hit-test
+  stencils are rebuilt from the visible nodes (`field_rebuild_stencils`), so a
+  hidden node's rect falls through to the node beneath it and a shown node
+  re-stamps its entity stencil (a plain buffer copy cannot — `copy_at` skips
+  zero pixels, i.e. TRANSPARENT labels).
 - **Entity** — one widget inside a node, created from a **SectorDescriptor**;
   has `uid`, `type` (sector type), `bounds` (l/t + r/b), `flags`, `repaint`.
 - **Layers** (bottom → top): `BG` background grid, `NG` node backgrounds,
@@ -57,8 +63,13 @@ order):
 ```
 editor/common.scm     — shared helpers: encode-uid, control-counter, sector macro
 editor/viewport.scm    — one file per node type: <prefix>-width/-height/-id/
-editor/toolbar.scm       <prefix>-anchors + (<prefix>-descriptor) → list of
-                         sector descriptors
+editor/sidebar.scm       <prefix>-anchors + (<prefix>-descriptor) → list of
+editor/toolbar.scm       sector descriptors. sidebar.scm is the left-edge
+editor/stats.scm         strip (18 px wide, LEFT|TOP|BOTTOM anchored = full
+                         window height) whose sprite-checkbox toggles
+                         (pencil/graph icons) show/hide the other left-docked
+                         panels (toolbar, stats). stats.scm is the FPS/stats
+                         readout panel docked top-left, right of the strip
 editor/init.scm        — entry point: (load-module "<prefix>") + (place-node …)
                          per node; publishes handles for the C host
 ```
@@ -117,7 +128,7 @@ positions, indices — e.g. SIZE X/Y, ROCKS, BRUSH, PT SEL/X/Y/Z) use the
 ribbon style (`SS_RIBBON`, filled track up to the value) via `ui-ribbon-at` /
 `ui-ribbon-label-slider`. "How much/many" → ribbon, "how strongly/which
 way" → grip.
-Node scripts (`viewport.scm`, `toolbar.scm`, `terragen.scm`, `lights.scm`) derive every
+Node scripts (`viewport.scm`, `sidebar.scm`, `stats.scm`, `toolbar.scm`, `terragen.scm`, `lights.scm`) derive every
 `Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
 name are content widths expressed as grid multiples (e.g.
 `(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the

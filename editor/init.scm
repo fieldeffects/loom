@@ -15,10 +15,20 @@
 (define editor-viewport-node (load-module "viewport"))
 (place-node editor-viewport-node 0 0)
 
-;; Panels are docked with the shared layout margin (common.scm); the
-;; terragen panel hugs the right edge (clamped so it stays on screen).
+;; The sidebar strip: glued to the left window border, full window height
+;; (sidebar-anchors = LEFT|TOP|BOTTOM). Placed at (0,0).
+(define editor-sidebar-node (load-module "sidebar"))
+(place-node editor-sidebar-node 0 0)
+
+;; Panels are docked with the shared layout margin (common.scm), right of the
+;; sidebar strip: the stats panel at the top-left, the toolbar below it;
+;; the terragen panel hugs the right edge (clamped so it stays on screen).
+(define editor-stats-node (load-module "stats"))
+(place-node editor-stats-node (+ sidebar-width ui-margin) ui-margin)
+
 (define editor-toolbar-node (load-module "toolbar"))
-(place-node editor-toolbar-node ui-margin ui-margin)
+(place-node editor-toolbar-node (+ sidebar-width ui-margin)
+            (+ ui-margin stats-height ui-gap))
 
 (define editor-terragen-node (load-module "terragen"))
 (place-node editor-terragen-node
@@ -33,7 +43,9 @@
 
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
-(define editor-fps-uid      tb-fps-uid)
+(define editor-sidebar-tb-uid sb-tb-uid)
+(define editor-sidebar-stats-uid sb-stats-uid)
+(define editor-fps-uid      st-fps-uid)
 (define editor-add-uid      tb-add-uid)
 (define editor-sub-uid      tb-sub-uid)
 (define editor-snets-uid    tb-snets-uid)
@@ -45,7 +57,7 @@
 (define editor-norm-uid      tb-norm-uid)
 (define editor-save-uid      tb-save-uid)
 (define editor-load-uid      tb-load-uid)
-(define editor-stats-uid     tb-stats-uid)
+(define editor-stats-uid     st-stats-uid)
 (define editor-tg-sizex-uid  tg-sizex-uid)
 (define editor-tg-sizey-uid  tg-sizey-uid)
 (define editor-tg-maxh-uid   tg-maxh-uid)

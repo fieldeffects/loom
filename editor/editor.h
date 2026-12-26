@@ -103,7 +103,7 @@ enum {
  *   common.scm   — shared helpers (sector macro, …)
  *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
  *   palette.scm  — THE UI palette (all UI colours; see editor_read_palette)
- *   viewport.scm, toolbar.scm, terragen.scm, lights.scm — one file per node type
+ *   viewport.scm, sidebar.scm, toolbar.scm, terragen.scm, lights.scm — one file per node
  *   init.scm     — entry point: load-module + place-node per node
  * See docs/gui.md. */
 static const char editor_common_scm[] = {
@@ -120,6 +120,14 @@ static const char editor_palette_scm[] = {
 };
 static const char editor_viewport_scm[] = {
     #embed "viewport.scm"
+    , 0
+};
+static const char editor_sidebar_scm[] = {
+    #embed "sidebar.scm"
+    , 0
+};
+static const char editor_stats_scm[] = {
+    #embed "stats.scm"
     , 0
 };
 static const char editor_toolbar_scm[] = {
@@ -159,7 +167,12 @@ typedef struct {
     Field*      field;
     s7_scheme*  s7;               ///< Scheme interpreter that built the UI.
     Node*       viewport_node;     ///< Filled from init.scm's editor-viewport-node.
+    Node*       sidebar_node;      ///< Left-edge strip (anchored LEFT|TOP|BOTTOM).
+    Node*       toolbar_node;      ///< The toolbar panel (shown/hidden by the sidebar).
+    Node*       stats_node;        ///< The stats panel (FPS/stats readouts; sidebar graph toggle).
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
+    Entity*     sidebar_tb;         ///< Sidebar toolbar toggle (editor-sidebar-tb-uid).
+    Entity*     sidebar_stats;      ///< Sidebar stats toggle (editor-sidebar-stats-uid).
 
     /* toolbar controls (uids published by init.scm) */
     Entity*     fps_box;
@@ -438,6 +451,8 @@ static void editor_read_tuning(Editor* restrict ed) {
  * @brief Create the field, then build the whole editor UI from s7 and grab
  *        the handles the host drives directly.
  */
+static void editor_sidebar_attach_sprite(Editor* restrict ed);   /* defined with the polls below */
+
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     LOOM_ERR("[editor] build_ui: field\n");
     Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
@@ -459,6 +474,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         { "editor/tuning.scm",   editor_tuning_scm,   (s7_int)(sizeof(editor_tuning_scm) - 1)   },
         { "editor/palette.scm",  editor_palette_scm,  (s7_int)(sizeof(editor_palette_scm) - 1)  },
         { "editor/viewport.scm", editor_viewport_scm, (s7_int)(sizeof(editor_viewport_scm) - 1) },
+        { "editor/sidebar.scm",  editor_sidebar_scm,  (s7_int)(sizeof(editor_sidebar_scm) - 1)  },
+        { "editor/stats.scm",    editor_stats_scm,    (s7_int)(sizeof(editor_stats_scm) - 1)  },
         { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
         { "editor/terragen.scm", editor_terragen_scm, (s7_int)(sizeof(editor_terragen_scm) - 1) },
         { "editor/lights.scm",   editor_lights_scm,   (s7_int)(sizeof(editor_lights_scm) - 1)   },
@@ -475,6 +492,14 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     /* Fetch the handles the host drives directly. */
     s7_pointer vn = s7_name_to_value(s7, "editor-viewport-node");
     ed->viewport_node = s7_is_c_pointer(vn) ? (Node*)s7_c_pointer(vn) : nullptr;
+    s7_pointer sn = s7_name_to_value(s7, "editor-sidebar-node");
+    ed->sidebar_node  = s7_is_c_pointer(sn) ? (Node*)s7_c_pointer(sn) : nullptr;
+    s7_pointer tn = s7_name_to_value(s7, "editor-toolbar-node");
+    ed->toolbar_node  = s7_is_c_pointer(tn) ? (Node*)s7_c_pointer(tn) : nullptr;
+    s7_pointer stn = s7_name_to_value(s7, "editor-stats-node");
+    ed->stats_node    = s7_is_c_pointer(stn) ? (Node*)s7_c_pointer(stn) : nullptr;
+    ed->sidebar_tb    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-tb-uid"));
+    ed->sidebar_stats = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-stats-uid"));
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
     ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
@@ -522,7 +547,9 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     /* with no point lights yet, the sun is the selected light (light_sel = -1) */
     ed->light_sel = -1;
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
-    if (!ed->viewport_node || !ed->viewport || !ed->fps_box || !ed->stats_box ||
+    if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node ||
+        !ed->sidebar_tb || !ed->sidebar_stats ||
+        !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->add_box || !ed->sub_box || !ed->snets_box || !ed->dcon_box ||
         !ed->brush_slider || !ed->norm_slider ||
         !ed->view_btn || !ed->mode_box ||
@@ -531,6 +558,9 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
         !ed->tg_gen || !ed->tg_clear)
         LOOM_ERR("[editor] init.scm did not publish the expected handles\n");
+
+    /* attach the brush-glyph sprite to the sidebar's sprite checkbox */
+    editor_sidebar_attach_sprite(ed);
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -885,6 +915,31 @@ static void editor_set_view_mode(Editor* restrict ed, int32_t mode) {
 static void editor_sync_readouts(const Node* restrict node);   /* defined with the slider helpers below */
 
 /** @brief Poll the toolbar controls: radio modes, sliders, buttons. */
+/** @brief Resolve an asset path independent of the process CWD: tries the
+ *  relative path from the CWD and its parent, then relative to the executable
+ *  dir (and its parent / grandparent). Returns a malloc'd path of an existing
+ *  file, or nullptr. */
+static char* editor_find_asset(const char* restrict rel) {
+    char cand[1200];
+    static const char* cwd_pre[] = { "", "../" };
+    for (int i = 0; i < 2; ++i) {
+        snprintf(cand, sizeof cand, "%s%s", cwd_pre[i], rel);
+        FILE* f = fopen(cand, "rb");
+        if (f) { fclose(f); return strdup(cand); }
+    }
+    char exedir[1024];
+    texture_exe_dir(exedir, sizeof exedir);
+    if (exedir[0]) {
+        static const char* exe_pre[] = { "", "../", "../../" };
+        for (int i = 0; i < 3; ++i) {
+            snprintf(cand, sizeof cand, "%s%s%s", exedir, exe_pre[i], rel);
+            FILE* f = fopen(cand, "rb");
+            if (f) { fclose(f); return strdup(cand); }
+        }
+    }
+    return nullptr;
+}
+
 /** @brief TEXTURE checkbox handler: decode the albedo PNG once (probing the
  *  LOOM_TEXTURE env path, then assets/test.png, then ../assets/test.png so
  *  both the repo-root and the build-dir CWD work) and push the state to both
@@ -895,37 +950,31 @@ static void editor_set_texture(Editor* restrict ed, bool on) {
     ed->textured = on;
     ++field_viewport_tex_gen;   /* viewport full-redraw signature: re-raster the mesh overlay */
     if (on && !ed->tex_px) {
-        /* probe CWD-relative and executable-relative candidates — the app may
-         * be launched from the repo root, a build dir, or anywhere else */
-        char exedir[1024];
-        texture_exe_dir(exedir, sizeof exedir);
-        char c[6][1200];
-        int nc = 0;
+        /* LOOM_TEXTURE wins; else resolve assets/test.png CWD- and
+         * exe-relative (the app may be launched from anywhere) */
         const char* env = getenv("LOOM_TEXTURE");
-        if (env && env[0]) snprintf(c[nc++], sizeof c[0], "%s", env);
-        snprintf(c[nc++], sizeof c[0], "assets/test.png");
-        snprintf(c[nc++], sizeof c[0], "../assets/test.png");
-        if (exedir[0]) {
-            snprintf(c[nc++], sizeof c[0], "%sassets/test.png", exedir);
-            snprintf(c[nc++], sizeof c[0], "%s../assets/test.png", exedir);
-            snprintf(c[nc++], sizeof c[0], "%s../../assets/test.png", exedir);
+        char* path = nullptr;
+        if (env && env[0]) {
+            FILE* f = fopen(env, "rb");
+            if (f) { fclose(f); path = strdup(env); }
         }
-        for (int i = 0; i < nc && !ed->tex_px; ++i) {
+        if (!path) path = editor_find_asset("assets/test.png");
+        if (path) {
             int w = 0, h = 0;
-            uint8_t* px = texture_load_png(c[i], &w, &h);
+            uint8_t* px = texture_load_png(path, &w, &h);
             if (px && w >= 1 && h >= 1) {
                 ed->tex_px = px;
                 ed->tex_w = (uint32_t)w;
                 ed->tex_h = (uint32_t)h;
-                LOOM_ERR("[editor] TEXTURE: decoded %s (%ux%u RGBA8)\n",
-                         c[i], ed->tex_w, ed->tex_h);
+                LOOM_ERR("[editor] TEXTURE: decoded %s (%ux%u RGBA8)\n", path, ed->tex_w, ed->tex_h);
             } else {
                 free(px);
-                LOOM_ERR("[editor] TEXTURE: cannot decode %s\n", c[i]);
+                LOOM_ERR("[editor] TEXTURE: cannot decode %s\n", path);
             }
+            free(path);
         }
         if (!ed->tex_px)
-            LOOM_ERR("[editor] TEXTURE ON but no PNG decoded — plain materials stay\n");
+            LOOM_ERR("[editor] TEXTURE ON but assets/test.png not found/decodable — plain materials stay\n");
     }
     const bool eff = on && ed->tex_px != nullptr;
 #if defined(LOOM_RENDERER_VULKAN)
@@ -937,6 +986,154 @@ static void editor_set_texture(Editor* restrict ed, bool on) {
     if (ed->viewport) ed->viewport->repaint = true;
     ed->field->repaint = true;
     LOOM_ERR("[editor] TEXTURE %s\n", eff ? "ON" : "OFF");
+}
+
+/* --- sidebar toggle icons ----------------------------------------------------
+ * The sidebar's toggles are ST_SPRITE_CHECKBOXes: the host attaches a 2-frame
+ * sprite (off/on) per toggle. Frames are (button − 2) px — the icon is 2 px
+ * smaller than the button it belongs to — and the core draws the sprite
+ * centred inside the widget bounds. Each frame carries widget bg + border
+ * plus the icon PNG box-downscaled to fill the whole frame, tinted per
+ * state from the palette: ON = pal-gray (#x546E7A), OFF = pal-icon-dim
+ * (#x3A4E58, still brighter than the button bg #x2E3C43). copy_at skips
+ * zero pixels, so the frame composites cleanly over the widget. */
+static Sprite g_sidebar_spr[2];                 ///< toggle sprites: [0]=toolbar(pencil), [1]=stats(graph)
+static bool   g_sidebar_spr_ok[2];
+static bool   g_sidebar_spr_icon[2];            ///< true when the PNG icon was used
+
+/** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
+ *  bg + border in both frames, plus the glyph. Glyph = the icon PNG
+ *  (icon_rel, e.g. assets/ui/icons/pencil.png) box-downscaled to fill the
+ *  WHOLE side×side frame (the icon is 2 px smaller than the button, and the
+ *  sprite is what gets drawn centred in it) and tinted with tint_rgba (the
+ *  icons are black-on-transparent, so RGB is replaced by the tint, alpha
+ *  kept), blitted into BOTH frames — off tinted with tint_off (a dimmer
+ *  palette grey), on with tint_on (pal-gray). Fallback: procedural filled
+ *  circle in the on-frame. */
+static void editor_sidebar_build_sprite(Sprite* restrict spr, bool* restrict icon_used,
+                                        const char* restrict icon_rel, uint32_t side,
+                                        uint32_t tint_off, uint32_t tint_on) {
+    spr->data = (Frame*)calloc(2, sizeof(Frame));
+    spr->width = side;
+    spr->height = side;
+    spr->nframes = 2;
+    for (uint32_t f = 0; f < 2; ++f) {
+        Frame* fr = &spr->data[f];
+        field_frame_init(fr, side, side);
+        field_draw_ltrb_f(fr, &(ltrb32u){ 0, 0, side, side }, BUTTONS);
+        field_draw_ltrb_o(fr, &(ltrb32u){ 0, 0, side, side }, BORDER);
+    }
+    char* icon_path = editor_find_asset(icon_rel);
+    int iw = 0, ih = 0;
+    uint8_t* ipx = icon_path ? texture_load_png(icon_path, &iw, &ih) : nullptr;
+    if (ipx && iw >= (int)side && ih >= (int)side) {
+        uint8_t* glyph = (uint8_t*)malloc((size_t)side * side * 4);
+        for (uint32_t gy = 0; gy < side; ++gy)
+            for (uint32_t gx = 0; gx < side; ++gx) {
+                const uint32_t x0 = gx * (uint32_t)iw / side, x1 = (gx + 1) * (uint32_t)iw / side;
+                const uint32_t y0 = gy * (uint32_t)ih / side, y1 = (gy + 1) * (uint32_t)ih / side;
+                uint64_t sa = 0;
+                for (uint32_t y = y0; y < y1; ++y)
+                    for (uint32_t x = x0; x < x1; ++x)
+                        sa += ipx[((size_t)y * (uint32_t)iw + x) * 4 + 3];
+                uint8_t* o = glyph + ((size_t)gy * side + gx) * 4;
+                const uint64_t n = (uint64_t)(x1 - x0) * (y1 - y0);
+                o[3] = sa ? (uint8_t)(sa / n) : 0;   /* alpha only; rgb is tinted below */
+                o[0] = o[1] = o[2] = 0;
+            }
+        for (uint32_t f = 0; f < 2; ++f) {
+            const uint32_t tint = (f == 0 ? tint_off : tint_on) >> 8;   /* 0xRRGGBBAA -> rgb */
+            const uint32_t tr = (tint >> 16) & 0xFF, tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
+            for (uint32_t gy = 0; gy < side; ++gy)
+                for (uint32_t gx = 0; gx < side; ++gx) {
+                    const uint8_t* p = glyph + ((size_t)gy * side + gx) * 4;
+                    if (p[3])   /* tint: replace the icon's black rgb, keep its alpha */
+                        field_frame_set(&spr->data[f], gx, gy,
+                            (uint32_t)p[3] |
+                            ((uint32_t)tb << 8) |
+                            ((uint32_t)tg << 16) |
+                            ((uint32_t)tr << 24));
+                }
+        }
+        *icon_used = true;
+        LOOM_ERR("[editor] sidebar: icon %s (%dx%d -> %ux%u sprite, off tint %06x / on tint %06x)\n",
+                 icon_path, iw, ih, side, side, tint_off >> 8, tint_on >> 8);
+        free(glyph);
+    } else {
+        const int32_t c = (int32_t)side / 2, r = (int32_t)side / 2 - 2;
+        for (int32_t dy = -r; dy <= r; ++dy)
+            for (int32_t dx = -r; dx <= r; ++dx)
+                if (dx * dx + dy * dy <= r * r)
+                    field_frame_set(&spr->data[1],
+                                    (uint32_t)(c + dx), (uint32_t)(c + dy), ACCENT);
+    }
+    free(ipx);
+    free(icon_path);
+}
+
+static void editor_sidebar_attach_sprite(Editor* restrict ed) {
+    if (g_sidebar_spr_ok[0] || !ed->sidebar_tb) return;
+    const uint32_t sbw = editor_s7_uid(ed, "sidebar-width");
+    const uint32_t btn = sbw >= 4 ? sbw - 4 : 0;      /* the checkbox (button) side */
+    const uint32_t side = btn >= 18 ? btn - 2 : btn;  /* icon = button - 2 px, centred on draw */
+    if (side < 16) return;
+    /* tints from the palette: ON = pal-gray (#x546E7A), OFF (dimmed) =
+     * pal-icon-dim (#x3A4E58, between pal-second-background and pal-highlight,
+     * still brighter than the button bg pal-buttons #x2E3C43). pal-icon-dim
+     * is editor-side only, so read it back from palette.scm. */
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    const uint32_t tint_on = (uint32_t)GRAY;
+    editor_sidebar_build_sprite(&g_sidebar_spr[0], &g_sidebar_spr_icon[0],
+                                "assets/ui/icons/pencil.png", side, tint_off, tint_on);
+    ((Checkbox*)ed->sidebar_tb->extension)->sprite = &g_sidebar_spr[0];
+    ed->sidebar_tb->repaint = true;
+    g_sidebar_spr_ok[0] = true;
+    if (ed->sidebar_stats) {
+        editor_sidebar_build_sprite(&g_sidebar_spr[1], &g_sidebar_spr_icon[1],
+                                    "assets/ui/icons/graph.png", side, tint_off, tint_on);
+        ((Checkbox*)ed->sidebar_stats->extension)->sprite = &g_sidebar_spr[1];
+        ed->sidebar_stats->repaint = true;
+        g_sidebar_spr_ok[1] = true;
+    }
+}
+
+static void editor_sidebar_free_sprite(void) {
+    for (int i = 0; i < 2; ++i) {
+        if (!g_sidebar_spr_ok[i]) continue;
+        for (uint32_t f = 0; f < g_sidebar_spr[i].nframes; ++f)
+            field_frame_flush(&g_sidebar_spr[i].data[f]);
+        free(g_sidebar_spr[i].data);
+        g_sidebar_spr[i].data = nullptr;
+        g_sidebar_spr_ok[i] = false;
+        g_sidebar_spr_icon[i] = false;
+    }
+}
+
+/** @brief Sidebar strip poll: its toggle checkbox shows/hides the toolbar
+ *  node (the other left-docked panels will follow the same pattern). */
+static void editor_poll_sidebar(Editor* restrict ed) {
+    const struct { Entity* box; Node* node; const char* name; } toggles[2] = {
+        { ed->sidebar_tb,    ed->toolbar_node, "toolbar" },
+        { ed->sidebar_stats, ed->stats_node,   "stats"   },
+    };
+    for (int i = 0; i < 2; ++i) {
+        if (!toggles[i].box || !toggles[i].node) continue;
+        const bool show = toggles[i].box->value[CP_COARSE] > 0.5f;
+        if (show == toggles[i].node->visible) continue;
+        /* erases/restores the node's rect in all layers + stencils */
+        field_set_node_visible(ed->field, toggles[i].node, show);
+        /* force a FULL viewport rebuild so the freed/covered rect is repainted
+         * (a plain repaint flag alone would skip the NG rebuild: signature
+         * unchanged) */
+        if (ed->viewport) {
+            auto* vext = (Viewport*)ed->viewport->extension;
+            vext->sig_valid = false;
+            ed->viewport->repaint = true;
+        }
+        ed->field->repaint = true;
+        LOOM_ERR("[editor] sidebar: %s panel %s\n", toggles[i].name, show ? "shown" : "hidden");
+    }
 }
 
 static void editor_poll_toolbar(Editor* restrict ed) {
@@ -1022,7 +1219,7 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         }
         ed->load_btn_was = down;
     }
-    editor_sync_readouts(ed->stats_box ? ed->stats_box->parent : nullptr);
+    editor_sync_readouts(ed->toolbar_node);
 }
 
 /**
@@ -2210,6 +2407,7 @@ static int editor_run(uint32_t w, uint32_t h) {
         const double mid_t0 = editor_now();
 #endif
         editor_apply_pending_resize(&ed);
+        editor_poll_sidebar(&ed);
         editor_poll_toolbar(&ed);
         editor_poll_terragen(&ed);
         editor_poll_lights(&ed);
@@ -2470,6 +2668,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     free(ed.meshes);
     free(ed.mesh_aabb);
     free(ed.tex_px);
+    editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
@@ -2583,6 +2782,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
     free(ed.meshes);
     free(ed.mesh_aabb);
     free(ed.tex_px);
+    editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
     sfield_free(&ed.world);
@@ -2676,7 +2876,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const uint32_t btnh  = editor_s7_uid(&ed, "ui-btn-h");
         const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
         const uint32_t labelw = editor_s7_uid(&ed, "ui-label-w");
-        const Node* tb = ed.stats_box ? ed.stats_box->parent : nullptr;
+        const Node* tb = ed.toolbar_node;
+        const Node* st = ed.stats_node;
         const Node* tg = ed.tg_gen   ? ed.tg_gen->parent   : nullptr;
         CHECK(gap == 4 && texth == 8 && rowh == texth + unit && btnh == rowh &&
               pitch == rowh + gap,
@@ -2684,20 +2885,30 @@ static int editor_headless(uint32_t w, uint32_t h) {
               " (want 2/4/8/10/10/14)",
               unit, gap, texth, rowh, btnh, pitch);
         /* a text line spans its full element row (core centres the glyph);
-         * the toolbar's mode label (tb-mode-uid) sits on ui-row 8 of the
+         * the toolbar's mode label (tb-mode-uid) sits on ui-row 6 of the
          * vertical toolbar (toolbar.scm) */
         CHECK(tb && ed.mode_box &&
               ed.mode_box->bounds.b - ed.mode_box->bounds.t == (int32_t)rowh &&
-              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 8 * pitch),
+              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 6 * pitch),
               "text line spans its element row (h=%d want %u, t-off=%d want %u)",
               ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
               ed.mode_box && tb ? (int)(ed.mode_box->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 8 * pitch);
-        CHECK(tb && tb->at[0].bounds.l == (int32_t)m && tb->at[0].bounds.t == (int32_t)m &&
+              pad + 6 * pitch);
+        /* the stats panel docks top-left, right of the sidebar strip; the
+         * toolbar docks right of the sidebar, below the stats panel */
+        const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
+        const uint32_t sth = editor_s7_uid(&ed, "stats-height");
+        CHECK(st && ed.stats_box && ed.stats_box->parent == st &&
+              st->at[0].bounds.l == (int32_t)(sbw + m) && st->at[0].bounds.t == (int32_t)m &&
+              st->at[0].bounds.r - st->at[0].bounds.l == (int32_t)st->width,
+              "stats panel docked at (%u,%u), holds the stats readout, %ux%u",
+              sbw + m, m, st ? st->width : 0, st ? st->height : 0);
+        CHECK(tb && tb->at[0].bounds.l == (int32_t)(sbw + m) &&
+              tb->at[0].bounds.t == (int32_t)(m + sth + gap) &&
               tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
               tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
-              "toolbar docked at (margin,margin)=(%u,%u), frame matches node %ux%u",
-              m, m, tb ? tb->width : 0, tb ? tb->height : 0);
+              "toolbar docked right of the sidebar, below the stats panel at (%u,%u), frame matches node %ux%u",
+              sbw + m, m + sth + gap, tb ? tb->width : 0, tb ? tb->height : 0);
         CHECK(tg && tg->at[0].bounds.t == (int32_t)m &&
               tg->at[0].bounds.r == (int32_t)w - (int32_t)m &&
               tg->at[0].bounds.r - tg->at[0].bounds.l == (int32_t)tg->width,
@@ -2761,25 +2972,25 @@ static int editor_headless(uint32_t w, uint32_t h) {
               editor_slider_val(ed.norm_slider), ed.norm_slider->value[CP_FINE]);
         CHECK(ed.brush_slider && fabsf(editor_slider_val(ed.brush_slider) - 2.5f) < 1e-6f,
               "BRUSH slider initial value folded (%.2f)", editor_slider_val(ed.brush_slider));
-        /* the toolbar's BRUSH slider sits in the control column on the grid */
+        /* the toolbar's BRUSH slider sits in the control column on ui-row 1 */
         CHECK(ed.brush_slider && tb &&
-              ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
+              ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
               ed.brush_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.brush_slider->bounds.b - ed.brush_slider->bounds.t == (int32_t)rowh,
               "toolbar BRUSH slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 3 * pitch,
+              pad + 1 * pitch,
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.l - tb->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.brush_slider ? (int)(ed.brush_slider->bounds.b - ed.brush_slider->bounds.t) : -1, rowh);
-        /* the NORM slider sits on ui-row 9 in the same control column */
+        /* the NORM slider sits on ui-row 7 in the same control column */
         CHECK(ed.norm_slider && tb &&
-              ed.norm_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 9 * pitch) &&
+              ed.norm_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 7 * pitch) &&
               ed.norm_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.norm_slider->bounds.b - ed.norm_slider->bounds.t == (int32_t)rowh,
               "toolbar NORM slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
               ed.norm_slider && tb ? (int)(ed.norm_slider->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 9 * pitch,
+              pad + 7 * pitch,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.l - tb->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.b - ed.norm_slider->bounds.t) : -1, rowh);
@@ -2817,6 +3028,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
             { "pal-socket-in", SOCKET_IN }, { "pal-socket-out", SOCKET_OUT },
             { "pal-tree", 0x546E7A70u },   /* editor-side only (has alpha) */
             { "pal-editor-bg", 0x141A1FFFu }, { "pal-grid", 0x2E3C43FFu },  /* editor-side only */
+            { "pal-icon-dim", 0x3A4E58FFu },   /* editor-side only: sidebar icon OFF tint */
             /* axis markers alias the RGB entries (pal-axis-x = pal-red, ...) */
             { "pal-axis-x", RED }, { "pal-axis-y", GREEN }, { "pal-axis-z", BLUE },
         };
@@ -3048,6 +3260,169 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.texture_box->value[CP_COARSE] = 0.0f;
         editor_poll_toolbar(&ed);
         CHECK(!ed.textured, "TEXTURE checkbox OFF disables it again (pixels stay cached)");
+    }
+
+    /* sidebar strip: anchored to the left window border, 18 px wide, full
+     * window height; its toggle checkbox shows/hides the toolbar node */
+    {
+        CHECK(ed.sidebar_node && ed.toolbar_node && ed.stats_node &&
+              ed.sidebar_tb && ed.sidebar_stats,
+              "init.scm published the sidebar handles");
+        CHECK(ed.sidebar_node->anchors == (LEFT | TOP | BOTTOM),
+              "sidebar anchored LEFT|TOP|BOTTOM (left border, full height)");
+        const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
+        const Entity* sn = &ed.sidebar_node->at[0];
+        CHECK(sn->bounds.r - sn->bounds.l == (int32_t)sbw, "sidebar is sidebar-width px wide (%d)",
+              (int)(sn->bounds.r - sn->bounds.l));
+        CHECK(sn->bounds.b - sn->bounds.t == (int32_t)h,
+              "sidebar height == window height (%d)", (int)(sn->bounds.b - sn->bounds.t));
+        const Entity* tbx = ed.sidebar_tb;
+        CHECK(tbx->bounds.r - tbx->bounds.l == (int32_t)sbw - 4 &&
+              tbx->bounds.b - tbx->bounds.t == (int32_t)sbw - 4,
+              "sidebar checkbox is a square, side = panel width - 4 (%dx%d)",
+              (int)(tbx->bounds.r - tbx->bounds.l), (int)(tbx->bounds.b - tbx->bounds.t));
+        CHECK(tbx->bounds.l - sn->bounds.l == sn->bounds.r - tbx->bounds.r,
+              "sidebar checkbox centered horizontally (l-off %d, r-off %d)",
+              (int)(tbx->bounds.l - sn->bounds.l), (int)(sn->bounds.r - tbx->bounds.r));
+        /* the sprite checkbox carries the 2-frame icon sprite, 2 px smaller
+         * than the button (side = sbw-4) and drawn centred inside it */
+        const Sprite* spr = ((const Checkbox*)ed.sidebar_tb->extension)->sprite;
+        CHECK(spr && spr->nframes == 2 && spr->width == sbw - 6 && spr->height == sbw - 6,
+              "sidebar icon sprite is 2 px smaller than the button: %ux%u (button %u)",
+              spr ? spr->width : 0, spr ? spr->height : 0, sbw - 4);
+        if (spr && spr->width == sbw - 6) {
+            /* draw the ON frame and verify the 1 px centred inset in FG */
+            field_draw_ltrb_f(ed.field->layer[FG], &tbx->bounds, 0x0);
+            draw_entity[ST_SPRITE_CHECKBOX](ed.sidebar_tb);
+            const int32_t inset = (int32_t)((sbw - 4) - spr->width) / 2;
+            CHECK(field_frame_get(ed.field->layer[FG], tbx->bounds.l, tbx->bounds.t) == 0 &&
+                  field_frame_get(ed.field->layer[FG],
+                                  tbx->bounds.l + (uint32_t)inset, tbx->bounds.t + (uint32_t)inset) == (uint32_t)BORDER &&
+                  field_frame_get(ed.field->layer[FG],
+                                  tbx->bounds.l + (uint32_t)inset + 1, tbx->bounds.t + (uint32_t)inset + 1) == (uint32_t)BUTTONS,
+                  "icon sprite drawn centred in the button (inset %d px, corner untouched)", inset);
+        }
+        if (spr && spr->nframes == 2) {
+            /* ink = pixels that are neither widget bg nor border outline */
+            uint64_t ink_off = 0, ink_on = 0, a_off = 0, a_on = 0, lum_off = 0, lum_on = 0;
+            uint64_t rr = 0, gg = 0, bb = 0;   /* ON-frame ink rgb sums (tint check) */
+            uint64_t r0 = 0, g0 = 0, b0 = 0;   /* OFF-frame ink rgb sums */
+            int32_t mnx = 1 << 30, mny = 1 << 30, mxx = -1, mxy = -1;
+            for (uint32_t y = 0; y < spr->height; ++y)
+                for (uint32_t x = 0; x < spr->width; ++x) {
+                    const uint32_t p0 = field_frame_get(&spr->data[0], x, y);
+                    const uint32_t p1 = field_frame_get(&spr->data[1], x, y);
+                    if (p0 && p0 != (uint32_t)BUTTONS && p0 != (uint32_t)BORDER) {
+                        ++ink_off;
+                        a_off += p0 & 0xFF;
+                        lum_off += ((p0 >> 24) & 0xFF) + ((p0 >> 16) & 0xFF) + ((p0 >> 8) & 0xFF);
+                        r0 += (p0 >> 24) & 0xFF;
+                        g0 += (p0 >> 16) & 0xFF;
+                        b0 += (p0 >> 8) & 0xFF;
+                    }
+                    if (p1 && p1 != (uint32_t)BUTTONS && p1 != (uint32_t)BORDER) {
+                        ++ink_on;
+                        a_on += p1 & 0xFF;
+                        lum_on += ((p1 >> 24) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p1 >> 8) & 0xFF);
+                        rr += (p1 >> 24) & 0xFF;
+                        gg += (p1 >> 16) & 0xFF;
+                        bb += (p1 >> 8) & 0xFF;
+                        if ((int32_t)x < mnx) mnx = (int32_t)x;
+                        if ((int32_t)x > mxx) mxx = (int32_t)x;
+                        if ((int32_t)y < mny) mny = (int32_t)y;
+                        if ((int32_t)y > mxy) mxy = (int32_t)y;
+                    }
+                }
+            if (g_sidebar_spr_icon[0]) {
+                CHECK(ink_off > 50, "icon visible in the OFF frame too (%llu px, dimmed grey)",
+                      (unsigned long long)ink_off);
+                CHECK(ink_on > 50 && ink_on == ink_off && lum_on > lum_off,
+                      "ON frame same glyph, brighter than OFF (%llu px, lum %llu vs %llu)",
+                      (unsigned long long)ink_on,
+                      (unsigned long long)lum_on, (unsigned long long)lum_off);
+                CHECK(ink_on > 0 && rr / ink_on == 0x54 && gg / ink_on == 0x6E && bb / ink_on == 0x7A,
+                      "ON-frame tint is pal-gray #x546E7AFF (got %02llx%02llx%02llx, want 546e7a)",
+                      ink_on ? (unsigned long long)(rr / ink_on) : 0,
+                      ink_on ? (unsigned long long)(gg / ink_on) : 0,
+                      ink_on ? (unsigned long long)(bb / ink_on) : 0);
+                CHECK(ink_off > 0 && r0 / ink_off == 0x3A && g0 / ink_off == 0x4E && b0 / ink_off == 0x58,
+                      "OFF-frame (dimmed) tint is pal-icon-dim #x3A4E58FF (got %02llx%02llx%02llx, want 3a4e58)",
+                      ink_off ? (unsigned long long)(r0 / ink_off) : 0,
+                      ink_off ? (unsigned long long)(g0 / ink_off) : 0,
+                      ink_off ? (unsigned long long)(b0 / ink_off) : 0);
+                /* the glyph fills the whole frame now: the ink bbox must span
+                 * nearly the full sprite, centred within a couple of px */
+                const int32_t cx_err = mnx + mxx - ((int32_t)spr->width - 1);
+                const int32_t cy_err = mny + mxy - ((int32_t)spr->height - 1);
+                CHECK(mnx >= 0 && mxx - mnx >= (int32_t)spr->width - 10 &&
+                      mxy - mny >= (int32_t)spr->height - 10 &&
+                      cx_err >= -2 && cx_err <= 3 && cy_err >= -2 && cy_err <= 3,
+                      "icon fills the sprite frame, centred (bbox %d..%d, %d..%d in %ux%u)",
+                      mnx, mxx, mny, mxy, spr->width, spr->height);
+            } else {
+                CHECK(ink_off == 0, "fallback: off-frame has no glyph");
+                CHECK(ink_on > 100, "fallback: on-frame carries the procedural glyph (%llu px)",
+                      (unsigned long long)ink_on);
+            }
+        }
+        CHECK(ed.toolbar_node->visible, "toolbar starts visible");
+        /* stencil probe at the centre of the ADD checkbox: hit while visible,
+         * erased while hidden, restored on show */
+        const int32_t px = (ed.add_box->bounds.l + ed.add_box->bounds.r) / 2;
+        const int32_t py = (ed.add_box->bounds.t + ed.add_box->bounds.b) / 2;
+        const uint32_t sc_before = field_frame_get(ed.field->layer[SC], px, py);
+        CHECK(sc_before != 0, "toolbar control present in the SC stencil while visible");
+        ed.sidebar_tb->value[CP_COARSE] = 0.0f;
+        editor_poll_sidebar(&ed);
+        CHECK(!ed.toolbar_node->visible, "sidebar toggle hides the toolbar");
+        CHECK(field_frame_get(ed.field->layer[SN], px, py) == ed.viewport_node->index &&
+              field_frame_get(ed.field->layer[SC], px, py) == ed.viewport->index,
+              "hidden toolbar falls through to the viewport in SC/SN (no stale hit area)");
+        ed.sidebar_tb->value[CP_COARSE] = 1.0f;
+        editor_poll_sidebar(&ed);
+        CHECK(ed.toolbar_node->visible, "and shows it again");
+        CHECK(field_frame_get(ed.field->layer[SC], px, py) == sc_before,
+              "SC stencil restored on show");
+        /* second toggle (row 1, graph icon) mirrors the first: square,
+         * centered, pitched one checkbox below it, and hides/shows the
+         * stats panel */
+        const Entity* sx = ed.sidebar_stats;
+        const uint32_t sbx = editor_s7_uid(&ed, "sb-check-x");
+        const uint32_t sbp = editor_s7_uid(&ed, "sb-pitch");
+        CHECK(sx->bounds.r - sx->bounds.l == (int32_t)sbw - 4 &&
+              sx->bounds.b - sx->bounds.t == (int32_t)sbw - 4,
+              "stats checkbox is a square, side = panel width - 4 (%dx%d)",
+              (int)(sx->bounds.r - sx->bounds.l), (int)(sx->bounds.b - sx->bounds.t));
+        CHECK(sx->bounds.l - sn->bounds.l == (int32_t)sbx &&
+              sn->bounds.r - sx->bounds.r == (int32_t)sbx,
+              "stats checkbox centered horizontally (x-off %d)", (int)(sx->bounds.l - sn->bounds.l));
+        CHECK(sx->bounds.t - sn->bounds.t == (int32_t)(sbx + sbp) &&
+              sx->bounds.t - tbx->bounds.t == (int32_t)sbp,
+              "stats checkbox one pitch below the toolbar toggle (t-off %d want %d)",
+              (int)(sx->bounds.t - sn->bounds.t), (int)(sbx + sbp));
+        const Sprite* sspr = ((const Checkbox*)ed.sidebar_stats->extension)->sprite;
+        CHECK(sspr == &g_sidebar_spr[1] && sspr && sspr->nframes == 2 &&
+              sspr->width == sbw - 6 && sspr->height == sbw - 6,
+              "stats checkbox carries its own 2-frame graph-icon sprite, also 2 px smaller than the button (%ux%u)",
+              sspr ? sspr->width : 0, sspr ? sspr->height : 0);
+        CHECK(ed.stats_node->visible, "stats panel starts visible");
+        const int32_t qx = (ed.fps_box->bounds.l + ed.fps_box->bounds.r) / 2;
+        const int32_t qy = (ed.fps_box->bounds.t + ed.fps_box->bounds.b) / 2;
+        const uint32_t st_before = field_frame_get(ed.field->layer[SC], qx, qy);
+        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.stats_node->index,
+              "stats panel stamped in the SN stencil while visible");
+        ed.sidebar_stats->value[CP_COARSE] = 0.0f;
+        editor_poll_sidebar(&ed);
+        CHECK(!ed.stats_node->visible, "stats toggle hides the stats panel");
+        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.viewport_node->index,
+              "hidden stats panel falls through to the viewport in SN");
+        ed.sidebar_stats->value[CP_COARSE] = 1.0f;
+        editor_poll_sidebar(&ed);
+        CHECK(ed.stats_node->visible, "and shows it again");
+        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.stats_node->index &&
+              field_frame_get(ed.field->layer[SC], qx, qy) == st_before,
+              "SC/SN stencils restored on show");
+        CHECK(ed.toolbar_node->visible, "toolbar toggle untouched by the stats toggle");
     }
 
     /* BRUSH slider: values below the minimal usable radius clamp to it (the
@@ -3954,7 +4329,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
              * terragen top-right, lights bottom-right): derive the drag row
              * from the toolbar's actual bottom so layout growth (extra rows
              * in toolbar.scm) can never cover the drag target */
-            const Node* tb = ed.stats_box ? ed.stats_box->parent : nullptr;
+            const Node* tb = ed.toolbar_node;
             const int tb_bottom = tb ? tb->at[0].bounds.b : 0;
             const int farx = px > 640 ? 200 : 900;
             const int fary = tb_bottom + 60 > 260 ? tb_bottom + 60 : 260;

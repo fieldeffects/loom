@@ -56,6 +56,9 @@
 ;; editor canvas + viewport grid (editor-side only, not in the library enum)
 (define pal-editor-bg            #x141A1FFF)  ; editor canvas background — darker than pal-contrast
 (define pal-grid                 #x2E3C43FF)  ; viewport ground grid MAJOR lines (every 4 cells)
+;; sidebar icon OFF-state tint: a grey between pal-second-background and
+;; pal-highlight, still brighter than the button bg (editor-side only)
+(define pal-icon-dim             #x3A4E58FF)
 ;; light markers (point lights + sun gizmo): pal-green = selected, pal-accent = non-selected
 ;; coordinate-axis markers drawn on the field at the selected light (Blender
 ;; convention): X = red, Y = green, Z = blue — aliases of the entries above
