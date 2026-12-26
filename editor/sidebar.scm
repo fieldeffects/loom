@@ -19,9 +19,9 @@
  | brighter than the button bg #x2E3C43), ON tinted pal-gray (#x546E7A); a
  | procedural circle is the fallback when the PNG is absent.
  |#
-(define sidebar-id     #x500)
-(define sb-tb-uid      #x501)   ; toolbar toggle (pencil icon)
-(define sb-stats-uid   #x502)   ; stats panel toggle (graph icon)
+(define sidebar-id     (encode-uid mt-sidebar 0 pt-node 0))
+(define sb-tb-uid      (encode-uid mt-sidebar 0 pt-control 1))   ; toolbar toggle (pencil icon)
+(define sb-stats-uid   (encode-uid mt-sidebar 0 pt-control 2))   ; stats panel toggle (graph icon)
 
 (define sidebar-width  (ui-u 18))             ; 36 px strip
 (define sidebar-height *editor-height*)       ; re-anchored to the window height anyway

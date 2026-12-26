@@ -10,8 +10,8 @@
  | of sector descriptors; init.scm instantiates it with (load-module "viewport").
  |#
 
-(define viewport-id      #x100)
-(define viewport-uid     #x102)
+(define viewport-id      (encode-uid mt-viewport 0 pt-node 0))
+(define viewport-uid     (encode-uid mt-viewport 0 pt-control 0))
 (define viewport-width  *editor-width*)
 (define viewport-height *editor-height*)
 (define viewport-anchors ANCHOR_ALL)

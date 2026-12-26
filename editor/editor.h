@@ -2861,6 +2861,25 @@ static int editor_headless(uint32_t w, uint32_t h) {
     field_viewport_mat_color = editor_sw_palette; /* voxel debug-view colours */
     editor_meshes_sync(&ed);
     CHECK(ed.viewport && ed.add_box && ed.stats_box, "init.scm published all handles");
+    /* rule 21: every UID is unique and carries a known module byte (AA) —
+     * UIDs must come from encode-uid with the mt-…/pt-… constants, never raw hex */
+    {
+        uint32_t seen[512];
+        uint32_t nseen = 0;
+        bool dup = false, badmt = false;
+        for (uint32_t n = 1; n < ed.field->nodes && !dup; ++n)   /* node 0 = canvas, uid 0 */
+            for (uint32_t i = 0; i < ed.field->node[n].entities; ++i) {
+                const uint32_t u = ed.field->node[n].at[i].uid;
+                if (!u) continue;
+                const uint32_t mt = u >> 24;
+                if (mt < 1 || mt > 6) badmt = true;   /* mt-viewport..mt-stats */
+                for (uint32_t k = 0; k < nseen; ++k)
+                    if (seen[k] == u) { dup = true; break; }
+                if (!dup && nseen < 512) seen[nseen++] = u;
+            }
+        CHECK(!dup && !badmt, "all %u entity UIDs unique with a valid mt-* module byte (dup=%d badmt=%d)",
+              nseen, (int)dup, (int)badmt);
+    }
 
     /* Layout rules (editor/common.scm): read the grid back from s7 and pin
      * the derived geometry — dense grid (ui-gap=2, all heights == ui-text-h),

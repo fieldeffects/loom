@@ -28,6 +28,26 @@
         (logand #xff data)))          ; pp
 
 ;;--------------------------------------------------------------------------
+;; Standard UID namespaces — the ONLY way to write a UID (AGENTS.md rule 21:
+;; a raw hex UID literal is a bug). AA = module id (mt-* below), BB = position,
+;; CC = parameter type (pt-* below), DD = sequential param id within that
+;; (module, position, type). Decode any UID back with decode-uid.
+;;--------------------------------------------------------------------------
+
+;; AA — module / node type.
+(define mt-viewport #x01)
+(define mt-toolbar  #x02)
+(define mt-terragen #x03)
+(define mt-lights   #x04)
+(define mt-sidebar  #x05)
+(define mt-stats    #x06)
+
+;; CC — parameter type within a module.
+(define pt-node    #x00)   ; the ST_NODE carrier entity
+(define pt-control #x01)   ; interactive control: slider, checkbox, button, viewport sector
+(define pt-text    #x02)   ; text: title, label, caption, value readout
+
+;;--------------------------------------------------------------------------
 ;; Small utilities.
 ;;--------------------------------------------------------------------------
 

@@ -10,9 +10,9 @@
  | Width: the widest line is TEXTBOX_SIZE-1 = 31 glyphs * ui-text-h (8px)
  | = 248px, named as a grid multiple (ui-u 124) — the only named length.
  |#
-(define stats-id     #x510)
-(define st-fps-uid   #x511)
-(define st-stats-uid #x512)
+(define stats-id     (encode-uid mt-stats 0 pt-node 0))
+(define st-fps-uid   (encode-uid mt-stats 0 pt-text 1))
+(define st-stats-uid (encode-uid mt-stats 0 pt-text 2))
 
 (define st-line-w    (ui-u 124))                       ; 31 glyphs * 8 px
 (define stats-width  (+ ui-pad st-line-w ui-pad))

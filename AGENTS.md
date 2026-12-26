@@ -434,6 +434,7 @@ When working in this repository, coding agents should:
 18. Debug info lives in `loom-debug.log` next to the loom binary (LOOM_LOG=<path> overrides) — see §8.1. Read that file for `[editor]`/`[stats]`/`[perf]`/`[mesh]` output; do not scrape IDE consoles, and never pipe loom's stderr through a console that can block.
 19. Slider style rule (docs/gui.md): sliders that tune a parameter keep the grip style (`SS_GRIP`, `ui-slider-at`/`ui-label-slider`); sliders representing an amount — sizes, counts, positions, indices — use the ribbon style (`SS_RIBBON`, `ui-ribbon-at`/`ui-ribbon-label-slider`). "How much/many" → ribbon, "how strongly/which way" → grip.
 20. The field GUI library (`field/` submodule) is work in progress: when a change is rational there, modify `field` directly (e.g. node visibility must erase the node's rect from all layers and stencils — `field_set_node_visible`) instead of working around it in the host. Commit in the submodule, push it, then bump the pointer in loom.
+21. Never use magic UIDs. Every standard UID is built with `encode-uid` and read back with `decode-uid` (both in `editor/common.scm`): a 32-bit UID is `[ AA BB CC DD ]` — AA module id (`mt-viewport`, `mt-toolbar`, …), BB position, CC param type (`pt-node`/`pt-control`/`pt-text`), DD sequential param id. A raw hex UID literal (`#x200`, …) anywhere in the project is a bug; palette/colour hex literals are the only allowed `#x…` values in `.scm` files.
 
 ### Change proposals
 

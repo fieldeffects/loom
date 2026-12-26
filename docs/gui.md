@@ -44,6 +44,24 @@ Core concepts:
   zero pixels, i.e. TRANSPARENT labels).
 - **Entity** — one widget inside a node, created from a **SectorDescriptor**;
   has `uid`, `type` (sector type), `bounds` (l/t + r/b), `flags`, `repaint`.
+
+### UIDs
+
+A UID is a 32-bit identifier `[ AA BB CC DD ]` — **never write a raw hex UID
+literal** (AGENTS.md rule 21). Build every UID with `encode-uid` and decode
+with `decode-uid` (both in `common.scm`):
+
+- **AA** — module / node type: `mt-viewport`, `mt-toolbar`, `mt-terragen`,
+  `mt-lights`, `mt-sidebar`, `mt-stats` (one `mt-*` per node-type `.scm`).
+- **BB** — position (0 for a single instance of the module).
+- **CC** — parameter type: `pt-node` (the ST_NODE carrier), `pt-control`
+  (slider/checkbox/button/viewport), `pt-text` (title/label/caption/readout).
+- **DD** — sequential param id within that (module, position, type).
+
+```scheme
+(define tb-brush-uid (encode-uid mt-toolbar 0 pt-control 4))
+```
+
 - **Layers** (bottom → top): `BG` background grid, `NG` node backgrounds,
   `FG` foreground widgets, `TL` text, `ST` staging (drag preview), plus the
   hit-test stencils `SC` (entity ids) and `SN` (node ids). `field_composite`
@@ -61,7 +79,8 @@ Files (all in `editor/`, `#embed`ed and evaluated by `editor_build_ui` in this
 order):
 
 ```
-editor/common.scm     — shared helpers: encode-uid, control-counter, sector macro
+editor/common.scm     — shared helpers: sector macro, control-counter, and the
+                       UID codec encode-uid/decode-uid (see "UIDs" below)
 editor/viewport.scm    — one file per node type: <prefix>-width/-height/-id/
 editor/sidebar.scm       <prefix>-anchors + (<prefix>-descriptor) → list of
 editor/toolbar.scm       sector descriptors. sidebar.scm is the left-edge
