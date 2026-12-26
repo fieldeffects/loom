@@ -22,10 +22,14 @@
 
 ;; Material table: (id red green blue roughness metallic).
 ;; roughness 0 = mirror-sharp specular, 1 = diffuse-only.
+;; Texture-index materials 1 and 2 share one neutral grey albedo on purpose:
+;; the albedo multiplies the per-slot texture (1.png / 2.png), so distinct
+;; colours would tint the textures differently — the texture itself should
+;; speak. A real material editor comes later.
 (define loom-materials
   (list
-    (list 1 0.88 0.55 0.82 0.55 0.0)   ; biolume pink
-    (list 2 0.76 0.91 0.55 0.70 0.0)  ; moss green
+    (list 1 0.75 0.75 0.75 0.55 0.0)   ; grey (texture index 1)
+    (list 2 0.75 0.75 0.75 0.70 0.0)  ; grey (texture index 2)
     (list 3 0.51 0.67 1.00 0.45 0.1)  ; wet stone blue
     (list 4 1.00 0.80 0.42 0.60 0.0)  ; amber
     (list 5 0.97 0.55 0.42 0.50 0.0)  ; coral

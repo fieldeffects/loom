@@ -84,11 +84,19 @@ editor/common.scm     — shared helpers: sector macro, control-counter, and the
 editor/viewport.scm    — one file per node type: <prefix>-width/-height/-id/
 editor/sidebar.scm       <prefix>-anchors + (<prefix>-descriptor) → list of
 editor/toolbar.scm       sector descriptors. sidebar.scm is the left-edge
-editor/stats.scm         strip (18 px wide, LEFT|TOP|BOTTOM anchored = full
-                         window height) whose sprite-checkbox toggles
-                         (pencil/graph icons) show/hide the other left-docked
-                         panels (toolbar, stats). stats.scm is the FPS/stats
-                         readout panel docked top-left, right of the strip
+editor/mesh.scm         strip (18 px wide, LEFT|TOP|BOTTOM anchored = full
+editor/texture.scm      window height) whose sprite-checkbox toggles (pencil /
+editor/stats.scm         chart-candle / background / graph icons) show/hide the
+                         other left-docked panels: the brush widget
+                         (toolbar.scm: BRUSH + ADD/SUB + TEX 1/2), the
+                         mesh/tools widget
+                         (mesh.scm: VIEW/NORM/SNETS/DCON/SAVE/LOAD), the
+                         texture widget (texture.scm: TEXTURE switch + the
+                         PLANAR/TRIPLANAR uv-mapping radio + the BLEND toggle
+                         and BLEND width slider for the 1/2 texture border)
+                         and
+                         the stats panel (stats.scm: FPS/stats readouts),
+                         stacked top-left right of the strip
 editor/init.scm        — entry point: (load-module "<prefix>") + (place-node …)
                          per node; publishes handles for the C host
 ```
@@ -147,7 +155,7 @@ positions, indices — e.g. SIZE X/Y, ROCKS, BRUSH, PT SEL/X/Y/Z) use the
 ribbon style (`SS_RIBBON`, filled track up to the value) via `ui-ribbon-at` /
 `ui-ribbon-label-slider`. "How much/many" → ribbon, "how strongly/which
 way" → grip.
-Node scripts (`viewport.scm`, `sidebar.scm`, `stats.scm`, `toolbar.scm`, `terragen.scm`, `lights.scm`) derive every
+Node scripts (`viewport.scm`, `sidebar.scm`, `stats.scm`, `toolbar.scm`, `mesh.scm`, `texture.scm`, `terragen.scm`, `lights.scm`) derive every
 `Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
 name are content widths expressed as grid multiples (e.g.
 `(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the

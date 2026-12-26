@@ -213,11 +213,20 @@ endif()
 # header-only style like the field library itself.
 add_executable(loom main.c)
 
-# editor/texture.h decodes PNGs (assets/test.png for the mesh TEXTURE
-# checkbox) with the vanilla stb_image copy vendored in the tracy submodule —
+# editor/texture.h decodes PNGs (assets/1.png, assets/2.png for the mesh
+# TEXTURE checkbox) with the vanilla stb_image copy vendored in the tracy submodule —
 # the same copy utility/png2manifold uses. Add its dir when present.
 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src/stb_image.h")
     target_include_directories(loom PRIVATE "${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src")
+endif()
+
+# editor/svg_icon.h rasterizes the UI icons from their SVG sources at the
+# exact sprite size with nanosvg (vendored, public domain, header-only —
+# implementation compiled inside loom's single TU). Purpose: the exported
+# PNGs carry transparent padding, so icons came out smaller than their
+# buttons; the SVG viewBox maps 1:1 onto the sprite. Add its dir when present.
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/nanosvg/nanosvg.h")
+    target_include_directories(loom PRIVATE "${CMAKE_SOURCE_DIR}/third_party/nanosvg")
 endif()
 
 # Core data-level tests (small TU — the fast iteration loop for the volume

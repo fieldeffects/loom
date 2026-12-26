@@ -41,6 +41,8 @@
 (define mt-lights   #x04)
 (define mt-sidebar  #x05)
 (define mt-stats    #x06)
+(define mt-mesh     #x07)
+(define mt-texture  #x08)
 
 ;; CC — parameter type within a module.
 (define pt-node    #x00)   ; the ST_NODE carrier entity

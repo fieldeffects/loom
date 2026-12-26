@@ -120,9 +120,16 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
 4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
    uploads are counted per frame in the stats line.
 
-Edits are driven from the toolbar (s7-declared): ADD/SUB radio group,
-brush-radius and material sliders, applied at the picked surface point
-(orthographic ray vs the extracted triangles, Möller–Trumbore).
+Edits are driven from the toolbar (s7-declared): ADD/SUB radio group, the
+TEX 1/2 radio (the texture index the brush stamps as the cells' material id —
+net parts drawn with 1 render with `assets/1.png`, with 2 with `assets/2.png`
+when the TEXTURE switch is on) and the brush-radius slider, applied at the
+picked surface point (orthographic ray vs the extracted triangles,
+Möller–Trumbore). The texture widget's BLEND toggle smooths the border
+between the two texture slots: extraction bakes a per-vertex blend weight
+(fraction of slot-2 material in a cell neighbourhood, radius set by the
+BLEND slider) that the renderers interpolate, instead of the hard per-quad
+material pick.
 
 ## Rendering and engine integration
 
@@ -224,7 +231,7 @@ IDE builds share artifacts. Note the Debug profile is `-O0` — use
 
 - `png2manifold` (built alongside everything else, `utility/png2manifold.c`) —
   extrude a PNG's colour data into a `.manifold` voxel asset:
-  `./build/linux-Release/png2manifold assets/test.png out.manifold 8 [name]`
+  `./build/linux-Release/png2manifold assets/1.png out.manifold 8 [name]`
   writes the folder form (`out.manifold/manifest.scm` + one identical
   `layers/NNN.plane` per z slice; dims `png_w × png_h × depth`, axis z,
   encoding rgba). Rule: every PNG pixel becomes the same colour in **all**
@@ -281,7 +288,8 @@ confirms, **RMB/Esc** cancels. Controls: **LMB** brush
 quit. The **wheel** over a slider adjusts it by its fine step (the readout
 and grip follow); over the viewport it scrolls the SDF slice in SDF mode.
 Every slider (toolbar, terragen, lights) is narrow and followed by a
-value readout field. Toolbar: ADD/SUB brush radio, BRUSH radius, NORM slider
+value readout field. Toolbar: ADD/SUB brush radio, TEX 1/2 texture-index
+radio, BRUSH radius, NORM slider
 (surface-nets normal gradient step h, in cells), VIEW
 debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
 stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).

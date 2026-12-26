@@ -2,8 +2,9 @@
 /**
  * @file editor/texture.h
  * @brief Header-only PNG loader for mesh textures (the TEXTURE checkbox loads
- *        assets/test.png onto the extracted mesh — textures live on the net
- *        mesh, never on the field's plane layers).
+ *        assets/1.png and assets/2.png — one per texture index — onto the
+ *        extracted mesh; a net part whose material id is n uses n.png.
+ *        Textures live on the net mesh, never on the field's plane layers).
  *
  * Decoding uses the vanilla stb_image copy vendored in the tracy submodule
  * (third_party/tracy/profiler/src/stb_image.h) — the same copy

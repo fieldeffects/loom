@@ -24,18 +24,25 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4  mats[8];
     vec4  points[4];  /* xyz world position, w intensity */
     vec4  pcols[4];   /* rgb colour */
-    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy (z is up) */
-    vec4  tex2;       /* xy: 1/world extent xy — uv = (world.xy - min) * inv, i.e. the
-                         texture stretches ONCE across the whole terrain */
+    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy, w: mapping
+                         mode (0 planar XY, 1 triplanar) */
+    vec4  tex2;       /* xyz: 1/world extent per axis (uv normalization), w: world min z */
+    vec4  tex3;       /* x: texture-border blend on (0/1) — mix slot1/slot2 by vTw
+                         instead of the hard flat material-id pick */
 } ubo;
 
 layout(set = 0, binding = 1) uniform sampler2D shadowTex;
-layout(set = 0, binding = 2) uniform sampler2D albedoTex;   /* TEXTURE checkbox: test.png */
+/* TEXTURE checkbox: one albedo texture per texture index — binding 2+n holds
+ * assets/<n+1>.png; a fragment whose (flat) material id is n+1 samples slot
+ * n (mat 1 -> 1.png, mat 2 -> 2.png; any other material falls back to slot 1) */
+layout(set = 0, binding = 2) uniform sampler2D albedoTex1;
+layout(set = 0, binding = 3) uniform sampler2D albedoTex2;
 
 layout(location = 0) in vec3 vWorld;
 layout(location = 1) in vec3 vNormal;
 layout(location = 2) flat in uint vMat;
 layout(location = 3) in vec4 vLightClip;
+layout(location = 4) in float vTw;   /* interpolated texture blend weight */
 
 layout(push_constant) uniform PC {
     vec4 flash;
@@ -98,17 +105,44 @@ void main() {
 
     vec4 m = ubo.mats[min(vMat, 7u)];
     vec3 albedo = m.rgb;
-    /* TEXTURE on: modulate by the mesh albedo texture. uv from world xy —
-     * z is the up axis, so xz would smear the texture into height-contour
-     * lines; normalized by the world bounds so the image stretches once
-     * across the terrain instead of tiling. No uv channel in the vertex
-     * format yet. */
+    vec3 n = normalize(vNormal);
+    /* TEXTURE on: modulate by the mesh albedo texture. No uv channel in the
+     * vertex format — uv comes from world position, normalized by the world
+     * bounds so the image stretches once across the terrain (sampler is
+     * REPEAT, so any scale works). The texture SLOT comes from the flat
+     * material id: mat 2 -> albedoTex2 (2.png), anything else -> albedoTex1
+     * (1.png). With the border BLEND on (ubo.tex3.x), the two slots are mixed
+     * by the interpolated per-vertex weight vTw (fraction of slot-2 material
+     * around the vertex, baked in at extraction), so the 1/2 texture border
+     * is smooth instead of a hard per-quad step. Mapping mode (ubo.tex.w):
+     *   0 PLANAR    — one projection on world XY (z is up)
+     *   1 TRIPLANAR — XY/XZ/YZ blended by the normal's dominant axis, so steep
+     *                 faces are not smeared into height-contour lines */
     if (ubo.tex.x > 0.5) {
-        vec2 tuv = (vWorld.xy - ubo.tex.yz) * ubo.tex2.xy;
-        albedo *= texture(albedoTex, tuv).rgb;
+        vec3 w = vWorld - vec3(ubo.tex.yz, ubo.tex2.w);
+        vec3 inv = ubo.tex2.xyz;
+        vec3 t1, t2;
+        if (ubo.tex.w < 0.5) {
+            vec2 uv = w.xy * inv.xy;
+            t1 = texture(albedoTex1, uv).rgb;
+            t2 = texture(albedoTex2, uv).rgb;
+        } else {
+            vec3 an = pow(abs(n), vec3(4.0));
+            an /= (an.x + an.y + an.z);
+            vec2 uv_yz = w.yz * inv.yz, uv_xz = w.xz * inv.xz, uv_xy = w.xy * inv.xy;
+            t1 = texture(albedoTex1, uv_yz).rgb * an.x
+               + texture(albedoTex1, uv_xz).rgb * an.y
+               + texture(albedoTex1, uv_xy).rgb * an.z;
+            t2 = texture(albedoTex2, uv_yz).rgb * an.x
+               + texture(albedoTex2, uv_xz).rgb * an.y
+               + texture(albedoTex2, uv_xy).rgb * an.z;
+        }
+        vec3 t = (ubo.tex3.x > 0.5)
+               ? mix(t1, t2, clamp(vTw, 0.0, 1.0))
+               : ((vMat == 2u) ? t2 : t1);
+        albedo *= t;
     }
     float rough = clamp(m.a, 0.0, 1.0);
-    vec3 n = normalize(vNormal);
     vec3 l = normalize(ubo.sun.xyz);
     float ndl = max(dot(n, l), 0.0);
     float shadow = shadow_pcf(vLightClip.xyz / max(vLightClip.w, 1e-6));

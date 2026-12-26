@@ -56,6 +56,12 @@ typedef struct {
 /** @brief Max simultaneous point lights (the LIGHTS panel's ADD POINT caps here). */
 #define EDITOR_MAX_POINT_LIGHTS 4
 
+/** @brief Albedo texture slots (TEXTURE checkbox). Slot n is assets/<n>.png and
+ *         is applied to net-mesh parts whose cells carry material id n — the
+ *         brush's TEX radio picks the index. Just 1..2 for now; arrays are
+ *         1-based (slot 0 unused) so slot == material id. */
+#define EDITOR_TEX_MAX 2
+
 /** @brief A point light: world position + colour + intensity. Unshadowed
  *         (the directional shadow map stays sun-only for now). Driven by the
  *         LIGHTS panel (editor/lights.scm) through editor/editor.h. */
@@ -78,8 +84,8 @@ static inline void editor_materials_default(MaterialParams mats[8]) {
     memset(mats, 0, 8 * sizeof(MaterialParams));
     static const MaterialParams def[8] = {
         { 0.0f,  0.0f,  0.0f,  1.0f, 0.0f },
-        { 0.88f, 0.55f, 0.82f, 0.55f, 0.0f },   /* 1 biolume pink */
-        { 0.76f, 0.91f, 0.55f, 0.70f, 0.0f },   /* 2 moss green   */
+        { 0.75f, 0.75f, 0.75f, 0.55f, 0.0f },   /* 1 grey (texture index 1) */
+        { 0.75f, 0.75f, 0.75f, 0.70f, 0.0f },   /* 2 grey (texture index 2) */
         { 0.51f, 0.67f, 1.00f, 0.45f, 0.1f },   /* 3 wet stone    */
         { 1.00f, 0.80f, 0.42f, 0.60f, 0.0f },   /* 4 amber        */
         { 0.97f, 0.55f, 0.42f, 0.50f, 0.0f },   /* 5 coral        */
@@ -421,15 +427,72 @@ static bool sw_pick(const SwRay* restrict r,
  *
  * @param zbuf  fw*fh floats (scratch, reused between frames).
  */
-/** @brief Albedo texture + uv transform for the software raster: uv is
- *  normalized by the world bounds, so the image stretches ONCE across the
- *  terrain (world xy — z is the up axis; xz would draw contour lines). */
+/** @brief Albedo textures + uv transform for the software raster: uv is
+ *  normalized by the world bounds, so each image stretches ONCE across the
+ *  terrain (world xy — z is the up axis; xz would draw contour lines).
+ *  px[n]/w[n]/h[n] is texture slot n (assets/<n>.png); a net triangle whose
+ *  material id is n samples slot n (slot 0/other ids fall back to slot 1). */
 typedef struct {
-    const uint8_t* px;    ///< RGBA8 pixels, null = texturing off
-    uint32_t w, h;        ///< texture dimensions
+    const uint8_t* px[EDITOR_TEX_MAX + 1];   ///< RGBA8 pixels per slot, null = none
+    uint32_t w[EDITOR_TEX_MAX + 1], h[EDITOR_TEX_MAX + 1];   ///< slot dimensions
     float min_x, min_y;   ///< world bounds min (uv origin)
     float inv_w, inv_h;  ///< 1 / world extent (uv scale)
+    float min_z, inv_z;   ///< world z bounds (triplanar XZ projection)
+    int   mode;          ///< uv mapping: 0 planar XY, 1 triplanar
+    int   blend;         ///< 1 = smooth the slot-1/slot-2 border by the vertex tw
 } SwTex;
+
+/** @brief Texture slot for a material id: 1..EDITOR_TEX_MAX map straight
+ *  through (slot == material id), anything else falls back to slot 1. */
+static inline int sw_tex_slot(uint32_t mat) {
+    return (mat >= 1 && mat <= EDITOR_TEX_MAX) ? (int)mat : 1;
+}
+
+/** @brief True when at least one texture slot has pixels (texturing active). */
+static inline bool sw_tex_any(const SwTex* restrict t) {
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n)
+        if (t->px[n]) return true;
+    return false;
+}
+
+/** @brief Sample one albedo slot with wrap (REPEAT), uv in world-normalized
+ *  [0,1]-across-the-world units. */
+static inline const uint8_t* sw_tex_pick(const uint8_t* restrict px,
+                                         uint32_t tw, uint32_t th,
+                                         float u, float v) {
+    int iu = (int)floorf(u * (float)tw);
+    int iv = (int)floorf(v * (float)th);
+    iu = ((iu % (int)tw) + (int)tw) % (int)tw;
+    iv = ((iv % (int)th) + (int)th) % (int)th;
+    return px + ((size_t)iv * tw + (size_t)iu) * 4;
+}
+
+/** @brief Sample slot @p slot of @p tex at the vertex's world uv (planar XY or
+ *  triplanar per tex->mode), writing rgb 0..255 into out[3]. */
+static inline void sw_tex_sample(const SwTex* restrict tex, int slot,
+                                 const SNVertex* restrict nv,
+                                 float ux, float uy, float uz,
+                                 float out[3]) {
+    const uint8_t* tpx = tex->px[slot];
+    const uint32_t tw = tex->w[slot], th = tex->h[slot];
+    float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+    if (tex->mode == 0) {
+        const uint8_t* tp = sw_tex_pick(tpx, tw, th, ux, uy);
+        tr = tp[0]; tg = tp[1]; tb = tp[2];
+    } else {
+        float ax = fabsf(nv->nx), ay = fabsf(nv->ny), az = fabsf(nv->nz);
+        ax = ax * ax * ax * ax; ay = ay * ay * ay * ay; az = az * az * az * az;
+        const float s = ax + ay + az > 1e-6f ? 1.0f / (ax + ay + az) : 1.0f;
+        ax *= s; ay *= s; az *= s;
+        const uint8_t* py_ = sw_tex_pick(tpx, tw, th, uy, uz);   /* YZ plane, weight x */
+        const uint8_t* pz_ = sw_tex_pick(tpx, tw, th, ux, uz);   /* XZ plane, weight y */
+        const uint8_t* pxy = sw_tex_pick(tpx, tw, th, ux, uy);   /* XY plane, weight z */
+        tr = py_[0] * ax + pz_[0] * ay + pxy[0] * az;
+        tg = py_[1] * ax + pz_[1] * ay + pxy[1] * az;
+        tb = py_[2] * ax + pz_[2] * ay + pxy[2] * az;
+    }
+    out[0] = tr; out[1] = tg; out[2] = tb;
+}
 
 static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* restrict light,
                           const EditorPointLight* restrict points, uint32_t point_count,
@@ -482,18 +545,38 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 const float ndl = fmaxf(0.0f, nv->nx * lx + nv->ny * ly + nv->nz * lz);
                 const float sun = fminf(1.0f, amb + (1.0f - amb) * ndl * light->intensity);
                 uint32_t base = palette((uint8_t)nv->mat);
-                if (tex && tex->px) {
-                    /* albedo texture (TEXTURE checkbox): uv = (world.xy - min) *
-                     * inv_extent, wrapped into the texture — same mapping as the
-                     * GPU path; flat per triangle at the first vertex */
-                    int iu = (int)floorf((nv->px - tex->min_x) * tex->inv_w * (float)tex->w);
-                    int iv = (int)floorf((nv->py - tex->min_y) * tex->inv_h * (float)tex->h);
-                    iu = ((iu % (int)tex->w) + (int)tex->w) % (int)tex->w;
-                    iv = ((iv % (int)tex->h) + (int)tex->h) % (int)tex->h;
-                    const uint8_t* tp = tex->px + ((size_t)iv * tex->w + (size_t)iu) * 4;
-                    const float br = ((base >> 24) & 0xFF) * (tp[0] * (1.0f / 255.0f));
-                    const float bg = ((base >> 16) & 0xFF) * (tp[1] * (1.0f / 255.0f));
-                    const float bb = ((base >>  8) & 0xFF) * (tp[2] * (1.0f / 255.0f));
+                const int tslot = tex ? sw_tex_slot(nv->mat) : 0;
+                if (tex && tex->px[tslot]) {
+                    /* albedo texture (TEXTURE checkbox): the triangle's
+                     * material id picks the texture slot (mat 1 -> 1.png,
+                     * mat 2 -> 2.png); uv from world position normalized by
+                     * the world bounds, wrapped into the texture — same
+                     * mapping as the GPU path; flat per triangle at the
+                     * first vertex. mode: 0 planar (XY), 1 triplanar
+                     * (XY/XZ/YZ blended by the dominant normal axis).
+                     * With blend on, the two slots are mixed by the vertex's
+                     * tw (fraction of slot-2 material around the vertex,
+                     * baked in at extraction) — a smooth 1/2 texture border
+                     * instead of a hard step. */
+                    const float ux = (nv->px - tex->min_x) * tex->inv_w;
+                    const float uy = (nv->py - tex->min_y) * tex->inv_h;
+                    const float uz = (nv->pz - tex->min_z) * tex->inv_z;
+                    float t1[3], t2[3];
+                    sw_tex_sample(tex, tslot, nv, ux, uy, uz, t1);
+                    float tr = t1[0], tg = t1[1], tb = t1[2];
+                    if (tex->blend && tex->px[1] && tex->px[2]) {
+                        const int oslot = tslot == 2 ? 1 : 2;
+                        sw_tex_sample(tex, oslot, nv, ux, uy, uz, t2);
+                        float w = nv->tw;
+                        if (w < 0.0f) w = 0.0f;
+                        if (w > 1.0f) w = 1.0f;
+                        tr = tr * (1.0f - w) + t2[0] * w;
+                        tg = tg * (1.0f - w) + t2[1] * w;
+                        tb = tb * (1.0f - w) + t2[2] * w;
+                    }
+                    const float br = ((base >> 24) & 0xFF) * (tr * (1.0f / 255.0f));
+                    const float bg = ((base >> 16) & 0xFF) * (tg * (1.0f / 255.0f));
+                    const float bb = ((base >>  8) & 0xFF) * (tb * (1.0f / 255.0f));
                     base = (base & 0xFFu) | ((uint32_t)br << 24) |
                            ((uint32_t)bg << 16) | ((uint32_t)bb << 8);
                 }
@@ -513,7 +596,7 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 if (r > 255.0f) r = 255.0f;
                 if (g > 255.0f) g = 255.0f;
                 if (b > 255.0f) b = 255.0f;
-                const uint32_t col = 0xFFu | ((uint32_t)b << 8) | ((uint32_t)g << 16) | (uint32_t)r;
+                const uint32_t col = 0xFFu | ((uint32_t)b << 8) | ((uint32_t)g << 16) | ((uint32_t)r << 24);
 
                 for (int32_t y = y0; y <= y1; ++y) {
                     float* restrict zrow = zbuf + (size_t)y * fw;

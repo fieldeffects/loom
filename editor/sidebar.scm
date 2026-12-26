@@ -8,20 +8,25 @@
  | Width 36 px = (ui-u 18) — a grid multiple, no magic number.
  |
  | Purpose: show/hide the other left-docked panels. Toggles: sb-tb-uid
- | (toolbar panel) and sb-stats-uid (stats panel). The C host polls them
+ | (brush widget, pencil icon), sb-mesh-uid (mesh/tools widget,
+ | chart-candle icon), sb-tex-uid (texture widget, background icon) and
+ | sb-stats-uid (stats panel, graph icon). The C host polls them
  | (editor_poll_sidebar in editor/editor.h) and flips the panel nodes'
  | visibility. Each toggle is an ST_SPRITE_CHECKBOX: the host attaches a
- | 2-frame sprite whose frames show the icon assets/ui/icons/<name>.png
- | (pencil.png / graph.png; box-downscaled to fill the whole sprite frame,
- | recolored since the icons are black-on-transparent). The sprite is 2 px
+ | 2-frame sprite whose frames show the icon assets/ui/icons/<name>.svg
+ | (#embed'ed — rasterized at exactly the sprite size so the icon fills
+ | the frame with its own proportions; on-disk SVG/PNG are fallbacks).
+ | The glyph is recolored since the icons are black-on-transparent. The sprite is 2 px
  | smaller than the toggle button and drawn centred in it; the glyph shows
  | in BOTH states — OFF tinted pal-icon-dim (#x3A4E58, dimmed but still
  | brighter than the button bg #x2E3C43), ON tinted pal-gray (#x546E7A); a
- | procedural circle is the fallback when the PNG is absent.
+ | procedural circle is the last fallback when no icon loads.
  |#
 (define sidebar-id     (encode-uid mt-sidebar 0 pt-node 0))
-(define sb-tb-uid      (encode-uid mt-sidebar 0 pt-control 1))   ; toolbar toggle (pencil icon)
-(define sb-stats-uid   (encode-uid mt-sidebar 0 pt-control 2))   ; stats panel toggle (graph icon)
+(define sb-tb-uid      (encode-uid mt-sidebar 0 pt-control 1))   ; brush widget toggle (pencil icon)
+(define sb-mesh-uid   (encode-uid mt-sidebar 0 pt-control 2))   ; mesh widget toggle (chart-candle icon)
+(define sb-tex-uid     (encode-uid mt-sidebar 0 pt-control 3))   ; texture widget toggle (background icon)
+(define sb-stats-uid   (encode-uid mt-sidebar 0 pt-control 4))   ; stats panel toggle (graph icon)
 
 (define sidebar-width  (ui-u 18))             ; 36 px strip
 (define sidebar-height *editor-height*)       ; re-anchored to the window height anyway
@@ -57,10 +62,24 @@
                 Width: sb-check-side Height: sb-check-side
                 Type: ST_SPRITE_CHECKBOX DefaultValue: 1
                 CoreType: F_CT_CONTROL Flags: 0))
-      ;; Row 1 — the stats panel show/hide toggle (graph icon).
+      ;; Row 1 — the mesh/tools widget toggle (chart-candle icon).
+      (list
+        (sector ID: sb-mesh-uid NodeID: sidebar-id
+                Left: sb-check-x Top: (sb-row 1)
+                Width: sb-check-side Height: sb-check-side
+                Type: ST_SPRITE_CHECKBOX DefaultValue: 1
+                CoreType: F_CT_CONTROL Flags: 0))
+      ;; Row 2 — the texture widget toggle (background icon).
+      (list
+        (sector ID: sb-tex-uid NodeID: sidebar-id
+                Left: sb-check-x Top: (sb-row 2)
+                Width: sb-check-side Height: sb-check-side
+                Type: ST_SPRITE_CHECKBOX DefaultValue: 1
+                CoreType: F_CT_CONTROL Flags: 0))
+      ;; Row 3 — the stats panel show/hide toggle (graph icon).
       (list
         (sector ID: sb-stats-uid NodeID: sidebar-id
-                Left: sb-check-x Top: (sb-row 1)
+                Left: sb-check-x Top: (sb-row 3)
                 Width: sb-check-side Height: sb-check-side
                 Type: ST_SPRITE_CHECKBOX DefaultValue: 1
                 CoreType: F_CT_CONTROL Flags: 0)))))

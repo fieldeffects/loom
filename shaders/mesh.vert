@@ -9,6 +9,7 @@
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in uint aMat;
+layout(location = 3) in float aTw;   /* texture blend weight 0..1 (slot1 -> slot2), interpolated */
 
 layout(set = 0, binding = 0) uniform UBO {
     mat4  vp;
@@ -19,8 +20,11 @@ layout(set = 0, binding = 0) uniform UBO {
     vec4  mats[8];    /* per material: rgb albedo, a: roughness */
     vec4  points[4];  /* per point light: xyz world position, w intensity */
     vec4  pcols[4];   /* per point light: rgb colour */
-    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy (z is up) */
-    vec4  tex2;       /* xy: 1/world extent xy (uv normalization) */
+    vec4  tex;        /* x: albedo texture on (0/1), yz: world min xy, w: mapping
+                         mode (0 planar XY, 1 triplanar) */
+    vec4  tex2;       /* xyz: 1/world extent per axis (uv normalization), w: world min z */
+    vec4  tex3;       /* x: texture-border blend on (0/1) — mix slot1/slot2 by vTw
+                         instead of the hard flat material-id pick */
 } ubo;
 
 layout(push_constant) uniform PC {
@@ -31,11 +35,13 @@ layout(location = 0) out vec3 vWorld;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) flat out uint vMat;
 layout(location = 3) out vec4 vLightClip;
+layout(location = 4) out float vTw;
 
 void main() {
     vWorld  = aPos;
     vNormal = aNormal;
     vMat    = aMat;
+    vTw     = aTw;
     vLightClip = ubo.light_vp * vec4(aPos, 1.0);
     gl_Position = ubo.vp * vec4(aPos, 1.0);
 }

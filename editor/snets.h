@@ -37,8 +37,11 @@
  *  - MATERIALS are never interpolated: a quad carries the material of the
  *    SOLID cell of its bracketing pair (deterministic). Vertices are
  *    non-indexed (6 per quad) so per-quad materials need no provoking-
- *    vertex support. Triplanar coordinates are derived in the shader from
- *    world position (no UV attribute).
+ *    vertex support. The ONE interpolated texturing attribute is the blend
+ *    weight SNVertex.tw (fraction of slot-2 material around the vertex,
+ *    see sn_tex_weight) — it smooths the texture-slot border when BLEND is
+ *    on without interpolating material ids. Triplanar coordinates are
+ *    derived in the shader from world position (no UV attribute).
  *
  *  - Chunks whose halo is uniformly solid or uniformly empty produce no
  *    geometry at all (skip test in the copy pass).
@@ -63,12 +66,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/** @brief One mesh vertex: position + gradient normal + material id.
- *         28 bytes; meshes are non-indexed triangle soups. */
+/** @brief One mesh vertex: position + gradient normal + material id +
+ *         texture blend weight. 32 bytes; meshes are non-indexed triangle
+ *         soups. @p tw is the per-vertex blend between texture slot 1 and
+ *         slot 2 (0 = 1.png, 1 = 2.png), computed at extraction from the
+ *         material neighbourhood (see sn_tex_weight); the material id stays
+ *         FLAT per quad — tw is the only interpolated attribute that touches
+ *         texturing, so the 1/2 texture border can be smoothed without
+ *         interpolating materials. */
 typedef struct {
     float    px, py, pz;
     float    nx, ny, nz;
     uint32_t mat;
+    float    tw;
 } SNVertex;
 
 /** @brief One chunk's extracted mesh (derived cache, rebuildable). */
@@ -90,6 +100,8 @@ typedef struct {
     /* tunables (host-driven, e.g. toolbar sliders; defaults = classic snets) */
     float     iso;           ///< iso level: solid = sdf < iso (default 0.0)
     float     h;             ///< normal gradient central-difference step (default 0.5)
+    float     tex_blend;     ///< texture-border blend radius in cells (0 = hard
+                             ///< border; the BLEND width slider in texture.scm)
 } SNetsCtx;
 
 static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
@@ -97,6 +109,7 @@ static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
     c->n = n;
     c->iso = 0.0f;
     c->h = 0.5f;
+    c->tex_blend = 0.0f;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
     c->mat  = malloc((size_t)g * g * g);
@@ -117,6 +130,42 @@ static inline void snets_ctx_free(SNetsCtx* restrict c) {
 static inline uint32_t sn_grid_index(uint32_t n, int32_t lx, int32_t ly, int32_t lz) {
     const uint32_t g = n + 4;
     return (uint32_t)lx + g * ((uint32_t)lz + g * (uint32_t)ly);
+}
+
+/** @brief Texture blend weight for the dual cell at local sample (dx,dy,dz):
+ *  the fraction of SOLID cells in the (2R+1)^3 neighbourhood (R = ceil(radius),
+ *  clamped to the halo grid) whose material id is the texture-2 index (2).
+ *  0 = pure slot 1 (1.png), 1 = pure slot 2 (2.png); radius <= 0 falls back to
+ *  the cell's own material, i.e. a hard border. Vertices near a 1/2 material
+ *  border get intermediate weights, which the renderers interpolate across
+ *  the quad to smooth the texture border. Shared by both extractors (dcon's
+ *  halo grid uses the same sn_grid_index layout). */
+static inline float sn_tex_weight(const uint8_t* restrict mat, const float* restrict sdf,
+                                  uint32_t n, float iso,
+                                  int32_t dx, int32_t dy, int32_t dz, float radius) {
+    const uint32_t g = n + 4;
+    if (radius <= 0.0f) {
+        const uint32_t i = sn_grid_index(n, dx, dy, dz);
+        return (sdf[i] < iso && mat[i] == 2) ? 1.0f : 0.0f;
+    }
+    const int32_t r = (int32_t)ceilf(radius);
+    const int32_t x0 = dx - r < 0 ? 0 : dx - r;
+    const int32_t y0 = dy - r < 0 ? 0 : dy - r;
+    const int32_t z0 = dz - r < 0 ? 0 : dz - r;
+    const int32_t x1 = dx + r > (int32_t)g - 1 ? (int32_t)g - 1 : dx + r;
+    const int32_t y1 = dy + r > (int32_t)g - 1 ? (int32_t)g - 1 : dy + r;
+    const int32_t z1 = dz + r > (int32_t)g - 1 ? (int32_t)g - 1 : dz + r;
+    uint32_t solid = 0, tex2 = 0;
+    for (int32_t z = z0; z <= z1; ++z)
+        for (int32_t y = y0; y <= y1; ++y)
+            for (int32_t x = x0; x <= x1; ++x) {
+                const uint32_t i = sn_grid_index(n, x, y, z);
+                if (sdf[i] < iso) {
+                    ++solid;
+                    if (mat[i] == 2) ++tex2;
+                }
+            }
+    return solid ? (float)tex2 / (float)solid : 0.0f;
 }
 
 /** @brief Trilinear sample of the local halo grid at LOCAL float coordinates
@@ -321,6 +370,10 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     sv->px = vx; sv->py = vy; sv->pz = vz;
                     sv->nx = nx; sv->ny = ny; sv->nz = nz;
                     sv->mat = 0;   /* set per quad below (non-indexed soup) */
+                    /* texture blend weight from the material neighbourhood —
+                     * the smooth 1/2 texture border when BLEND is on */
+                    sv->tw = sn_tex_weight(ctx->mat, ctx->sdf, n, iso,
+                                           dx, dy, dz, ctx->tex_blend);
                     ctx->vmap[(size_t)(dx) + (n + 3) * ((size_t)dz + (n + 3) * (size_t)dy)] =
                         (int32_t)mesh->vert_count;
                     ++mesh->vert_count;

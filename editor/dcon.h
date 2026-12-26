@@ -73,6 +73,7 @@ typedef struct {
     float     h;             ///< gradient central-difference step (default 0.5)
     float     lambda;        ///< QEF Tikhonov weight relative to crossing count (default 0.01; 0 = raw)
     bool      clamp;         ///< clamp the QEF vertex into its dual cell (default true)
+    float     tex_blend;     ///< texture-border blend radius in cells (0 = hard border; same as SNetsCtx)
 } DConCtx;
 
 static inline bool dcon_ctx_init(DConCtx* restrict c, uint32_t n) {
@@ -365,6 +366,10 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                     sv->px = vx; sv->py = vy; sv->pz = vz;
                     sv->nx = nx; sv->ny = ny; sv->nz = nz;
                     sv->mat = 0;   /* set per quad below (non-indexed soup) */
+                    /* texture blend weight (shared helper; the dcon halo grid
+                     * uses the same sn_grid_index layout) */
+                    sv->tw = sn_tex_weight(ctx->mat, ctx->sdf, n, iso,
+                                           dx, dy, dz, ctx->tex_blend);
                     ctx->vmap[(size_t)(dx) + (n + 3) * ((size_t)dz + (n + 3) * (size_t)dy)] =
                         (int32_t)mesh->vert_count;
                     ++mesh->vert_count;

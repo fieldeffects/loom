@@ -57,6 +57,7 @@
 #include "meshsw.h"
 #include "manifold_io.h"  /* .manifold save/load (manifold/ submodule format) */
 #include "texture.h"      /* PNG loader (stb_image) for mesh textures (TEXTURE checkbox) */
+#include "svg_icon.h"     /* SVG icon rasterizer (nanosvg) for sidebar toggle icons */
 #if defined(LOOM_RENDERER_VULKAN)
     #include "mesh_gpu.h"   /* the mesh render path (no-op stub otherwise) */
 #endif
@@ -142,9 +143,44 @@ static const char editor_lights_scm[] = {
     #embed "lights.scm"
     , 0
 };
+static const char editor_mesh_scm[] = {
+    #embed "mesh.scm"
+    , 0
+};
+static const char editor_texture_scm[] = {
+    #embed "texture.scm"
+    , 0
+};
 static const char editor_init_scm[] = {
     #embed "init.scm"
     , 0
+};
+
+/* Sidebar toggle icons: the SVG sources from assets/ui/icons are #embed'ed,
+ * so the icons render even with no asset files on disk (the .svg files remain
+ * the source of truth — re-exporting an icon is a recompile). The host looks
+ * them up by basename ("pencil", "chart-candle", …); see editor_icons_svg. */
+static const char editor_icon_pencil_svg[] = {
+    #embed "../assets/ui/icons/pencil.svg"
+    , 0
+};
+static const char editor_icon_chart_candle_svg[] = {
+    #embed "../assets/ui/icons/chart-candle.svg"
+    , 0
+};
+static const char editor_icon_background_svg[] = {
+    #embed "../assets/ui/icons/background.svg"
+    , 0
+};
+static const char editor_icon_graph_svg[] = {
+    #embed "../assets/ui/icons/graph.svg"
+    , 0
+};
+static const struct { const char* name; const char* data; } editor_icons_svg[] = {
+    { "pencil",       editor_icon_pencil_svg       },
+    { "chart-candle", editor_icon_chart_candle_svg },
+    { "background",   editor_icon_background_svg   },
+    { "graph",        editor_icon_graph_svg        },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -168,21 +204,36 @@ typedef struct {
     s7_scheme*  s7;               ///< Scheme interpreter that built the UI.
     Node*       viewport_node;     ///< Filled from init.scm's editor-viewport-node.
     Node*       sidebar_node;      ///< Left-edge strip (anchored LEFT|TOP|BOTTOM).
-    Node*       toolbar_node;      ///< The toolbar panel (shown/hidden by the sidebar).
+    Node*       toolbar_node;      ///< The brush widget (shown/hidden by the sidebar pencil toggle).
+    Node*       mesh_node;         ///< The mesh/tools widget (sidebar chart-candle toggle).
+    Node*       texture_node;      ///< The texture widget (sidebar background toggle).
     Node*       stats_node;        ///< The stats panel (FPS/stats readouts; sidebar graph toggle).
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
-    Entity*     sidebar_tb;         ///< Sidebar toolbar toggle (editor-sidebar-tb-uid).
+    Entity*     sidebar_tb;         ///< Sidebar brush-widget toggle (editor-sidebar-tb-uid).
+    Entity*     sidebar_mesh;      ///< Sidebar mesh-widget toggle (editor-sidebar-mesh-uid).
+    Entity*     sidebar_tex;       ///< Sidebar texture-widget toggle (editor-sidebar-tex-uid).
     Entity*     sidebar_stats;      ///< Sidebar stats toggle (editor-sidebar-stats-uid).
 
     /* toolbar controls (uids published by init.scm) */
     Entity*     fps_box;
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
+    Entity*     tex1_box, *tex2_box;      ///< TEX 1/2 radio (brush widget): texture index the brush stamps
     Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
     Entity*     texture_box;               ///< TEXTURE toggle checkbox
+    Entity*     tex_planar_box;            ///< PLANAR mapping radio (texture widget)
+    Entity*     tex_tri_box;               ///< TRIPLANAR mapping radio
+    Entity*     blend_box;                 ///< BLEND toggle (texture widget): smooth 1/2 texture border
+    Entity*     blend_slider;              ///< BLEND width slider: blend radius in cells
     bool        textured;                  ///< TEXTURE checkbox state
-    uint8_t*    tex_px;                    ///< decoded albedo PNG (RGBA8), owned; null = none
-    uint32_t    tex_w, tex_h;              ///< albedo texture dimensions
+    int         tex_mode;                   ///< uv mapping: 0 planar, 1 triplanar
+    bool        tex_blend_on;              ///< BLEND toggle state
+    float       tex_blend_r;               ///< BLEND width (cells, 0..2) — pushed into the extractors' tex_blend
+    /** @brief Decoded albedo textures, one per texture index (owned; null =
+     *  slot not loaded). 1-based: tex_px[n] is assets/<n>.png, applied to net
+     *  parts whose material id is n (the brush's TEX radio picks n). */
+    uint8_t*    tex_px[EDITOR_TEX_MAX + 1];
+    uint32_t    tex_w[EDITOR_TEX_MAX + 1], tex_h[EDITOR_TEX_MAX + 1];
     Entity*     brush_slider;
     Entity*     norm_slider;                ///< gradient step h slider (shared by both extractors)
     Entity*     view_btn, *save_btn, *load_btn;
@@ -296,6 +347,13 @@ static uint32_t editor_sw_palette(uint8_t mat) {
     return 0xFFu | (b << 8) | (g << 16) | (r << 24);
 }
 
+/** @brief All-white palette (tests only): a constant base colour, so any
+ *  raster pixel difference isolates the texture-slot contribution. */
+static uint32_t editor_white_palette(uint8_t mat) {
+    (void)mat;
+    return 0xFFFFFFFFu;
+}
+
 /** @brief The editor instance the software overlay hook renders (the windowed
  *         and headless paths both set it after their Editor is built). */
 static Editor* g_sw_ed = nullptr;
@@ -307,20 +365,30 @@ static float*  g_sw_zbuf = nullptr;
  *        --headless and the OpenGL backend; the Vulkan backend renders the
  *        same meshes on the GPU instead (editor/mesh_gpu.h).
  */
-/** @brief The albedo texture + uv transform for the software raster, from the
- *  editor state (null px = texturing off). uv spans the world bounds once. */
+/** @brief The albedo textures + uv transform for the software raster, from
+ *  the editor state (null slot px = that slot untextured). uv spans the world
+ *  bounds once. Slot n carries assets/<n>.png; the raster picks the slot by
+ *  the triangle's material id. */
 static SwTex editor_sw_tex(const Editor* restrict ed) {
-    SwTex t = { nullptr, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f };
-    if (ed->textured && ed->tex_px) {
-        t.px = ed->tex_px;
-        t.w = ed->tex_w;
-        t.h = ed->tex_h;
+    SwTex t;
+    memset(&t, 0, sizeof t);
+    if (ed->textured) {
+        for (int n = 1; n <= EDITOR_TEX_MAX; ++n) {
+            t.px[n] = ed->tex_px[n];
+            t.w[n] = ed->tex_w[n];
+            t.h[n] = ed->tex_h[n];
+        }
         t.min_x = (float)ed->world.bmin.x;
         t.min_y = (float)ed->world.bmin.y;
+        t.min_z = (float)ed->world.bmin.z;
         const float ex = (float)(ed->world.bmax.x - ed->world.bmin.x);
         const float ey = (float)(ed->world.bmax.y - ed->world.bmin.y);
+        const float ez = (float)(ed->world.bmax.z - ed->world.bmin.z);
         t.inv_w = ex > 0.5f ? 1.0f / ex : 0.05f;   /* degenerate world: tile */
         t.inv_h = ey > 0.5f ? 1.0f / ey : 0.05f;
+        t.inv_z = ez > 0.5f ? 1.0f / ez : 0.05f;
+        t.mode = ed->tex_mode;
+        t.blend = ed->tex_blend_on ? 1 : 0;   /* smooth the slot-1/slot-2 border by vertex tw */
     }
     return t;
 }
@@ -341,7 +409,7 @@ static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bou
     meshsw_raster(&cam, &ed->light, ed->points, ed->point_count, editor_sw_palette,
                   ed->meshes, ed->world.chunk_count,
                   nullptr, 0,
-                  layer, bounds, g_sw_zbuf, t.px ? &t : nullptr);
+                  layer, bounds, g_sw_zbuf, sw_tex_any(&t) ? &t : nullptr);
 }
 
 /* --- UI construction --------------------------------------------------------- */
@@ -477,6 +545,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         { "editor/sidebar.scm",  editor_sidebar_scm,  (s7_int)(sizeof(editor_sidebar_scm) - 1)  },
         { "editor/stats.scm",    editor_stats_scm,    (s7_int)(sizeof(editor_stats_scm) - 1)  },
         { "editor/toolbar.scm",  editor_toolbar_scm,  (s7_int)(sizeof(editor_toolbar_scm) - 1)  },
+        { "editor/mesh.scm",    editor_mesh_scm,    (s7_int)(sizeof(editor_mesh_scm) - 1)    },
+        { "editor/texture.scm",  editor_texture_scm,  (s7_int)(sizeof(editor_texture_scm) - 1)  },
         { "editor/terragen.scm", editor_terragen_scm, (s7_int)(sizeof(editor_terragen_scm) - 1) },
         { "editor/lights.scm",   editor_lights_scm,   (s7_int)(sizeof(editor_lights_scm) - 1)   },
         { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
@@ -498,16 +568,28 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->toolbar_node  = s7_is_c_pointer(tn) ? (Node*)s7_c_pointer(tn) : nullptr;
     s7_pointer stn = s7_name_to_value(s7, "editor-stats-node");
     ed->stats_node    = s7_is_c_pointer(stn) ? (Node*)s7_c_pointer(stn) : nullptr;
+    s7_pointer mn = s7_name_to_value(s7, "editor-mesh-node");
+    ed->mesh_node     = s7_is_c_pointer(mn) ? (Node*)s7_c_pointer(mn) : nullptr;
+    s7_pointer xn = s7_name_to_value(s7, "editor-texture-node");
+    ed->texture_node  = s7_is_c_pointer(xn) ? (Node*)s7_c_pointer(xn) : nullptr;
     ed->sidebar_tb    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-tb-uid"));
+    ed->sidebar_mesh  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-mesh-uid"));
+    ed->sidebar_tex   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-tex-uid"));
     ed->sidebar_stats = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-stats-uid"));
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
     ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
     ed->add_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-add-uid"));
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
+    ed->tex1_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex1-uid"));
+    ed->tex2_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex2-uid"));
     ed->snets_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-snets-uid"));
     ed->dcon_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-dcon-uid"));
     ed->texture_box   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-texture-uid"));
+    ed->tex_planar_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-planar-uid"));
+    ed->tex_tri_box    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-tri-uid"));
+    ed->blend_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-blend-uid"));
+    ed->blend_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-blendw-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
@@ -548,9 +630,13 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->light_sel = -1;
     ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node ||
-        !ed->sidebar_tb || !ed->sidebar_stats ||
+        !ed->mesh_node || !ed->texture_node ||
+        !ed->sidebar_tb || !ed->sidebar_mesh || !ed->sidebar_tex || !ed->sidebar_stats ||
         !ed->viewport || !ed->fps_box || !ed->stats_box ||
-        !ed->add_box || !ed->sub_box || !ed->snets_box || !ed->dcon_box ||
+        !ed->add_box || !ed->sub_box || !ed->tex1_box || !ed->tex2_box ||
+        !ed->snets_box || !ed->dcon_box ||
+        !ed->texture_box || !ed->tex_planar_box || !ed->tex_tri_box ||
+        !ed->blend_box || !ed->blend_slider ||
         !ed->brush_slider || !ed->norm_slider ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
@@ -628,6 +714,9 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     /* extractor tunable defaults (match the toolbar sliders' dv) */
     ed->snets_iso = 0.0f;
     ed->snets_h   = 0.5f;
+    /* texture-border blend defaults (match texture.scm's BLEND toggle/slider dv) */
+    ed->tex_blend_on = false;
+    ed->tex_blend_r  = 1.0f;
     ed->extractor = EXT_SNETS;
     if (seed_demo) sfield_scene_demo(&ed->world, 20260101u);
     /* LOOM_MESHER=dcon starts on the dual-contouring extractor (headless/tests) */
@@ -767,6 +856,10 @@ static void editor_remesh_dirty_impl(Editor* restrict ed, double budget_s) {
     ed->snctx.h     = ed->snets_h;
     ed->dconctx.iso = ed->snets_iso;
     ed->dconctx.h   = ed->snets_h;
+    /* the blend weight is baked into the vertices at extraction, so the
+     * BLEND state goes to the scratch too (0 = off -> hard border) */
+    ed->snctx.tex_blend  = ed->tex_blend_on ? ed->tex_blend_r : 0.0f;
+    ed->dconctx.tex_blend = ed->snctx.tex_blend;
     ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);   /* keep marking in sync with NORM */
     uint32_t dirty = 0;
     const double t0 = editor_now_dbg();
@@ -940,46 +1033,66 @@ static char* editor_find_asset(const char* restrict rel) {
     return nullptr;
 }
 
-/** @brief TEXTURE checkbox handler: decode the albedo PNG once (probing the
- *  LOOM_TEXTURE env path, then assets/test.png, then ../assets/test.png so
- *  both the repo-root and the build-dir CWD work) and push the state to both
- *  mesh render paths — the Vulkan mesh (binding 2) and the software raster.
+/** @brief TEXTURE checkbox handler: decode every albedo texture slot once
+ *  (texture index n: the LOOM_TEXTURE<n> env path wins, else assets/<n>.png,
+ *  resolved CWD- and exe-relative so the app may be launched from anywhere)
+ *  and push the state to both mesh render paths — the Vulkan mesh (bindings
+ *  2..2+EDITOR_TEX_MAX-1, one per slot) and the software raster (SwTex slots).
+ *  A net part whose cells carry material id n is drawn with texture n.
  *  The decoded pixels are owned by the Editor; the GPU upload copies them. */
 static void editor_set_texture(Editor* restrict ed, bool on) {
     if (on == ed->textured) return;
     ed->textured = on;
     ++field_viewport_tex_gen;   /* viewport full-redraw signature: re-raster the mesh overlay */
-    if (on && !ed->tex_px) {
-        /* LOOM_TEXTURE wins; else resolve assets/test.png CWD- and
-         * exe-relative (the app may be launched from anywhere) */
-        const char* env = getenv("LOOM_TEXTURE");
-        char* path = nullptr;
-        if (env && env[0]) {
-            FILE* f = fopen(env, "rb");
-            if (f) { fclose(f); path = strdup(env); }
-        }
-        if (!path) path = editor_find_asset("assets/test.png");
-        if (path) {
-            int w = 0, h = 0;
-            uint8_t* px = texture_load_png(path, &w, &h);
-            if (px && w >= 1 && h >= 1) {
-                ed->tex_px = px;
-                ed->tex_w = (uint32_t)w;
-                ed->tex_h = (uint32_t)h;
-                LOOM_ERR("[editor] TEXTURE: decoded %s (%ux%u RGBA8)\n", path, ed->tex_w, ed->tex_h);
-            } else {
-                free(px);
-                LOOM_ERR("[editor] TEXTURE: cannot decode %s\n", path);
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n) {
+        if (on && !ed->tex_px[n]) {
+            char envname[32];
+            snprintf(envname, sizeof envname, "LOOM_TEXTURE%d", n);
+            const char* env = getenv(envname);
+            char* path = nullptr;
+            if (env && env[0]) {
+                FILE* f = fopen(env, "rb");
+                if (f) { fclose(f); path = strdup(env); }
             }
-            free(path);
+            if (!path) {
+                char rel[64];
+                snprintf(rel, sizeof rel, "assets/%d.png", n);
+                path = editor_find_asset(rel);
+            }
+            if (path) {
+                int w = 0, h = 0;
+                uint8_t* px = texture_load_png(path, &w, &h);
+                if (px && w >= 1 && h >= 1) {
+                    ed->tex_px[n] = px;
+                    ed->tex_w[n] = (uint32_t)w;
+                    ed->tex_h[n] = (uint32_t)h;
+                    LOOM_ERR("[editor] TEXTURE: decoded %s -> slot %d (%ux%u RGBA8)\n",
+                             path, n, ed->tex_w[n], ed->tex_h[n]);
+                } else {
+                    free(px);
+                    LOOM_ERR("[editor] TEXTURE: cannot decode %s\n", path);
+                }
+                free(path);
+            }
         }
-        if (!ed->tex_px)
-            LOOM_ERR("[editor] TEXTURE ON but assets/test.png not found/decodable — plain materials stay\n");
     }
-    const bool eff = on && ed->tex_px != nullptr;
+    bool any = false;
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n)
+        if (ed->tex_px[n]) { any = true; break; }
+    if (on && !any)
+        LOOM_ERR("[editor] TEXTURE ON but no assets/<n>.png found/decodable — plain materials stay\n");
+    const bool eff = on && any;
 #if defined(LOOM_RENDERER_VULKAN)
-    mesh_gpu_set_texture(&ed->mesh_gpu, &ed->renderer,
-                         ed->tex_px, ed->tex_w, ed->tex_h, eff);
+    {
+        const uint8_t* px[EDITOR_TEX_MAX];
+        uint32_t w[EDITOR_TEX_MAX], h[EDITOR_TEX_MAX];
+        for (int s = 0; s < EDITOR_TEX_MAX; ++s) {
+            px[s] = ed->tex_px[s + 1];
+            w[s] = ed->tex_w[s + 1];
+            h[s] = ed->tex_h[s + 1];
+        }
+        mesh_gpu_set_textures(&ed->mesh_gpu, &ed->renderer, px, w, h, EDITOR_TEX_MAX, eff);
+    }
 #endif
     /* force the viewport to re-raster (its full-redraw signature includes
      * the tex generation, so the software overlay picks the change up) */
@@ -993,23 +1106,25 @@ static void editor_set_texture(Editor* restrict ed, bool on) {
  * sprite (off/on) per toggle. Frames are (button − 2) px — the icon is 2 px
  * smaller than the button it belongs to — and the core draws the sprite
  * centred inside the widget bounds. Each frame carries widget bg + border
- * plus the icon PNG box-downscaled to fill the whole frame, tinted per
+ * plus the icon SVG rasterized to fill the whole frame (PNG downscale as
+ * fallback), tinted per
  * state from the palette: ON = pal-gray (#x546E7A), OFF = pal-icon-dim
  * (#x3A4E58, still brighter than the button bg #x2E3C43). copy_at skips
  * zero pixels, so the frame composites cleanly over the widget. */
-static Sprite g_sidebar_spr[2];                 ///< toggle sprites: [0]=toolbar(pencil), [1]=stats(graph)
-static bool   g_sidebar_spr_ok[2];
-static bool   g_sidebar_spr_icon[2];            ///< true when the PNG icon was used
+static Sprite g_sidebar_spr[4];                 ///< toggle sprites: pencil/chart-candle/background/graph
+static bool   g_sidebar_spr_ok[4];
+static bool   g_sidebar_spr_icon[4];            ///< true when an icon glyph was used
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
- *  bg + border in both frames, plus the glyph. Glyph = the icon PNG
- *  (icon_rel, e.g. assets/ui/icons/pencil.png) box-downscaled to fill the
- *  WHOLE side×side frame (the icon is 2 px smaller than the button, and the
- *  sprite is what gets drawn centred in it) and tinted with tint_rgba (the
- *  icons are black-on-transparent, so RGB is replaced by the tint, alpha
- *  kept), blitted into BOTH frames — off tinted with tint_off (a dimmer
- *  palette grey), on with tint_on (pal-gray). Fallback: procedural filled
- *  circle in the on-frame. */
+ *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG twin
+ *  (icon_rel with .png -> .svg, e.g. assets/ui/icons/pencil.svg) rasterized at
+ *  exactly side×side so it fills the WHOLE frame with the icon's own
+ *  proportions (the icon is 2 px smaller than the button, and the sprite is
+ *  what gets drawn centred in it); the PNG box-downscaled to side×side is the
+ *  fallback. The glyph is tinted per frame — OFF with tint_off (a dimmer
+ *  palette grey), ON with tint_on (pal-gray): the icons are single-colour on
+ *  transparent, so RGB is replaced by the tint, alpha kept — blitted into BOTH
+ *  frames. Last fallback: procedural filled circle in the on-frame. */
 static void editor_sidebar_build_sprite(Sprite* restrict spr, bool* restrict icon_used,
                                         const char* restrict icon_rel, uint32_t side,
                                         uint32_t tint_off, uint32_t tint_on) {
@@ -1024,10 +1139,46 @@ static void editor_sidebar_build_sprite(Sprite* restrict spr, bool* restrict ico
         field_draw_ltrb_o(fr, &(ltrb32u){ 0, 0, side, side }, BORDER);
     }
     char* icon_path = editor_find_asset(icon_rel);
+    /* 1) embedded SVG (#embed'ed at compile time — works with no assets on
+     *    disk), looked up by basename of icon_rel without extension */
+    uint8_t* glyph = nullptr;
+    char used[256] = { 0 };
+    {
+        const char* base = strrchr(icon_rel, '/');
+        base = base ? base + 1 : icon_rel;
+        char stem[128];
+        size_t bl = strlen(base), sl = bl;
+        const char* dot = strrchr(base, '.');
+        if (dot && dot != base) sl = (size_t)(dot - base);
+        if (sl >= sizeof stem) sl = sizeof stem - 1;
+        memcpy(stem, base, sl);
+        stem[sl] = '\0';
+        for (size_t i = 0; i < sizeof(editor_icons_svg) / sizeof(editor_icons_svg[0]); ++i)
+            if (strcmp(editor_icons_svg[i].name, stem) == 0) {
+                glyph = svg_icon_parse_rgba(editor_icons_svg[i].data, side);
+                if (glyph) snprintf(used, sizeof used, "embedded:%s.svg", stem);
+                break;
+            }
+    }
+    /* 2) on-disk SVG twin of icon_rel: rasterized at exactly side x side, so
+     *    the glyph fills the sprite with the icon's own proportions (the
+     *    exported PNGs carry transparent padding). PNG box-downscale is the
+     *    last file fallback. */
+    if (!glyph && icon_path) {
+        const size_t l = strlen(icon_path);
+        if (l > 4 && strcmp(icon_path + l - 4, ".png") == 0) {
+            char* svg_path = (char*)malloc(l + 1);
+            memcpy(svg_path, icon_path, l - 4);
+            memcpy(svg_path + l - 4, ".svg", 5);
+            glyph = svg_icon_load_rgba(svg_path, side);
+            if (glyph) snprintf(used, sizeof used, "%s", svg_path);
+            free(svg_path);
+        }
+    }
     int iw = 0, ih = 0;
-    uint8_t* ipx = icon_path ? texture_load_png(icon_path, &iw, &ih) : nullptr;
-    if (ipx && iw >= (int)side && ih >= (int)side) {
-        uint8_t* glyph = (uint8_t*)malloc((size_t)side * side * 4);
+    uint8_t* ipx = (!glyph && icon_path) ? texture_load_png(icon_path, &iw, &ih) : nullptr;
+    if (!glyph && ipx && iw >= (int)side && ih >= (int)side) {
+        glyph = (uint8_t*)malloc((size_t)side * side * 4);
         for (uint32_t gy = 0; gy < side; ++gy)
             for (uint32_t gx = 0; gx < side; ++gx) {
                 const uint32_t x0 = gx * (uint32_t)iw / side, x1 = (gx + 1) * (uint32_t)iw / side;
@@ -1041,6 +1192,9 @@ static void editor_sidebar_build_sprite(Sprite* restrict spr, bool* restrict ico
                 o[3] = sa ? (uint8_t)(sa / n) : 0;   /* alpha only; rgb is tinted below */
                 o[0] = o[1] = o[2] = 0;
             }
+        snprintf(used, sizeof used, "%s", icon_path);
+    }
+    if (glyph) {
         for (uint32_t f = 0; f < 2; ++f) {
             const uint32_t tint = (f == 0 ? tint_off : tint_on) >> 8;   /* 0xRRGGBBAA -> rgb */
             const uint32_t tr = (tint >> 16) & 0xFF, tg = (tint >> 8) & 0xFF, tb = tint & 0xFF;
@@ -1056,8 +1210,8 @@ static void editor_sidebar_build_sprite(Sprite* restrict spr, bool* restrict ico
                 }
         }
         *icon_used = true;
-        LOOM_ERR("[editor] sidebar: icon %s (%dx%d -> %ux%u sprite, off tint %06x / on tint %06x)\n",
-                 icon_path, iw, ih, side, side, tint_off >> 8, tint_on >> 8);
+        LOOM_ERR("[editor] sidebar: icon %s -> %ux%u sprite, off tint %06x / on tint %06x\n",
+                 used[0] ? used : "?", side, side, tint_off >> 8, tint_on >> 8);
         free(glyph);
     } else {
         const int32_t c = (int32_t)side / 2, r = (int32_t)side / 2 - 2;
@@ -1084,22 +1238,28 @@ static void editor_sidebar_attach_sprite(Editor* restrict ed) {
     s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
     const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
     const uint32_t tint_on = (uint32_t)GRAY;
-    editor_sidebar_build_sprite(&g_sidebar_spr[0], &g_sidebar_spr_icon[0],
-                                "assets/ui/icons/pencil.png", side, tint_off, tint_on);
-    ((Checkbox*)ed->sidebar_tb->extension)->sprite = &g_sidebar_spr[0];
-    ed->sidebar_tb->repaint = true;
-    g_sidebar_spr_ok[0] = true;
-    if (ed->sidebar_stats) {
-        editor_sidebar_build_sprite(&g_sidebar_spr[1], &g_sidebar_spr_icon[1],
-                                    "assets/ui/icons/graph.png", side, tint_off, tint_on);
-        ((Checkbox*)ed->sidebar_stats->extension)->sprite = &g_sidebar_spr[1];
-        ed->sidebar_stats->repaint = true;
-        g_sidebar_spr_ok[1] = true;
+    /* one sprite per toggle, icon by name: brush widget, mesh widget,
+     * texture widget, stats panel */
+    const struct { Entity* box; const char* icon; } icons[4] = {
+        { ed->sidebar_tb,     "pencil"       },
+        { ed->sidebar_mesh,   "chart-candle" },
+        { ed->sidebar_tex,    "background"   },
+        { ed->sidebar_stats,  "graph"        },
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (!icons[i].box) continue;
+        char rel[128];
+        snprintf(rel, sizeof rel, "assets/ui/icons/%s.png", icons[i].icon);  /* basename drives the embedded SVG */
+        editor_sidebar_build_sprite(&g_sidebar_spr[i], &g_sidebar_spr_icon[i],
+                                    rel, side, tint_off, tint_on);
+        ((Checkbox*)icons[i].box->extension)->sprite = &g_sidebar_spr[i];
+        icons[i].box->repaint = true;
+        g_sidebar_spr_ok[i] = true;
     }
 }
 
 static void editor_sidebar_free_sprite(void) {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!g_sidebar_spr_ok[i]) continue;
         for (uint32_t f = 0; f < g_sidebar_spr[i].nframes; ++f)
             field_frame_flush(&g_sidebar_spr[i].data[f]);
@@ -1110,14 +1270,16 @@ static void editor_sidebar_free_sprite(void) {
     }
 }
 
-/** @brief Sidebar strip poll: its toggle checkbox shows/hides the toolbar
- *  node (the other left-docked panels will follow the same pattern). */
+/** @brief Sidebar strip poll: each toggle checkbox shows/hides its left-docked
+ *  panel node (brush widget / mesh widget / texture widget / stats). */
 static void editor_poll_sidebar(Editor* restrict ed) {
-    const struct { Entity* box; Node* node; const char* name; } toggles[2] = {
-        { ed->sidebar_tb,    ed->toolbar_node, "toolbar" },
-        { ed->sidebar_stats, ed->stats_node,   "stats"   },
+    const struct { Entity* box; Node* node; const char* name; } toggles[4] = {
+        { ed->sidebar_tb,     ed->toolbar_node, "brush"   },
+        { ed->sidebar_mesh,   ed->mesh_node,    "mesh"    },
+        { ed->sidebar_tex,    ed->texture_node, "texture" },
+        { ed->sidebar_stats,  ed->stats_node,   "stats"   },
     };
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (!toggles[i].box || !toggles[i].node) continue;
         const bool show = toggles[i].box->value[CP_COARSE] > 0.5f;
         if (show == toggles[i].node->visible) continue;
@@ -1136,27 +1298,80 @@ static void editor_poll_sidebar(Editor* restrict ed) {
     }
 }
 
+/** @brief Poll the brush widget (toolbar.scm): ADD/SUB radio, BRUSH radius,
+ *  and the TEX 1/2 radio — the texture index the brush stamps as the cells'
+ *  material id (net parts drawn with 1 render with 1.png, with 2 with 2.png). */
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
+    if (ed->tex2_box && ed->tex2_box->value[CP_COARSE] > 0.5f) ed->brush_material = 2;
+    else if (ed->tex1_box && ed->tex1_box->value[CP_COARSE] > 0.5f) ed->brush_material = 1;
+    if (ed->brush_slider) {
+        const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
+        /* the slider's min is the minimal usable radius — clamp, never dead-zone */
+        ed->brush_radius = v < EDITOR_BRUSH_RADIUS_MIN ? EDITOR_BRUSH_RADIUS_MIN : v;
+    }
+    editor_sync_readouts(ed->toolbar_node);
+}
+
+/** @brief Poll the texture widget (texture.scm): the TEXTURE toggle. ON
+ *  decodes the PNG once and enables the albedo texture on the mesh renderer
+ *  (textures live on the net mesh, not on the plane layers); OFF drops back
+ *  to plain material colours. Edge-triggered. */
+static void editor_poll_texture(Editor* restrict ed) {
+    if (ed->texture_box) {
+        const bool on = ed->texture_box->value[CP_COARSE] > 0.5f;
+        if (on != ed->textured) editor_set_texture(ed, on);
+    }
+    /* mapping radio (group 3): PLANAR (default) / TRIPLANAR */
+    const int want = (ed->tex_tri_box && ed->tex_tri_box->value[CP_COARSE] > 0.5f) ? 1 : 0;
+    if (want != ed->tex_mode) {
+        ed->tex_mode = want;
+        ed->mesh_gpu.tex_mode = want;
+        ++field_viewport_tex_gen;   /* software overlay must re-raster */
+        LOOM_ERR("[editor] texture mapping: %s\n", want == 1 ? "triplanar" : "planar");
+    }
+    /* BLEND toggle: smooth the border between texture slot 1 and slot 2. The
+     * blend weight is baked into the mesh vertices at extraction, so a change
+     * queues a full remesh (like the extractor switch). Edge-triggered. */
+    if (ed->blend_box) {
+        const bool on = ed->blend_box->value[CP_COARSE] > 0.5f;
+        if (on != ed->tex_blend_on) {
+            ed->tex_blend_on = on;
+            ed->mesh_gpu.tex_blend_on = on ? 1 : 0;
+            ++field_viewport_tex_gen;   /* software overlay must re-raster */
+            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+                ed->world.chunks[i].dirty = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] texture border BLEND %s (full remesh queued)\n",
+                     on ? "ON" : "OFF");
+        }
+    }
+    /* BLEND width slider: the material-neighbourhood radius (cells) the blend
+     * weight is computed over at extraction; 0..2 (halo-limited). Also a full
+     * remesh on change. */
+    if (ed->blend_slider) {
+        const float v = ed->blend_slider->value[CP_COARSE] + ed->blend_slider->value[CP_FINE];
+        const float c = v < 0.0f ? 0.0f : (v > 2.0f ? 2.0f : v);
+        if (c != ed->tex_blend_r) {
+            ed->tex_blend_r = c;
+            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+                ed->world.chunks[i].dirty = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] texture border blend width %.2f cells (full remesh queued)\n", c);
+        }
+    }
+}
+
+/** @brief Poll the mesh/tools widget (mesh.scm): SNETS/DCON extractor radio,
+ *  NORM gradient step, VIEW cycle, SAVE/LOAD. */
+static void editor_poll_mesh(Editor* restrict ed) {
     /* MESH radio (group 2): SNETS (default) / DCON — a change queues a full
      * remesh with the new extractor via editor_set_extractor */
     if (ed->snets_box || ed->dcon_box) {
         const int want = (ed->dcon_box && ed->dcon_box->value[CP_COARSE] > 0.5f)
                          ? EXT_DCON : EXT_SNETS;
         if (want != ed->extractor) editor_set_extractor(ed, want);
-    }
-    /* TEXTURE toggle: ON decodes the PNG once and enables the albedo texture
-     * on the mesh renderer (textures live on the net mesh, not on the plane
-     * layers); OFF drops back to plain material colours. Edge-triggered. */
-    if (ed->texture_box) {
-        const bool on = ed->texture_box->value[CP_COARSE] > 0.5f;
-        if (on != ed->textured) editor_set_texture(ed, on);
-    }
-    if (ed->brush_slider) {
-        const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
-        /* the slider's min is the minimal usable radius — clamp, never dead-zone */
-        ed->brush_radius = v < EDITOR_BRUSH_RADIUS_MIN ? EDITOR_BRUSH_RADIUS_MIN : v;
     }
     if (ed->norm_slider) {
         const float v = ed->norm_slider->value[CP_COARSE] + ed->norm_slider->value[CP_FINE];
@@ -1219,7 +1434,7 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         }
         ed->load_btn_was = down;
     }
-    editor_sync_readouts(ed->toolbar_node);
+    editor_sync_readouts(ed->mesh_node);
 }
 
 /**
@@ -2408,7 +2623,7 @@ static int editor_run(uint32_t w, uint32_t h) {
 #endif
         editor_apply_pending_resize(&ed);
         editor_poll_sidebar(&ed);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         editor_poll_terragen(&ed);
         editor_poll_lights(&ed);
         editor_remesh_frame(&ed, had_work);
@@ -2667,7 +2882,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
-    free(ed.tex_px);
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n) free(ed.tex_px[n]);
     editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
@@ -2781,7 +2996,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
-    free(ed.tex_px);
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n) free(ed.tex_px[n]);
     editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
     dcon_ctx_free(&ed.dconctx);
@@ -2872,7 +3087,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 const uint32_t u = ed.field->node[n].at[i].uid;
                 if (!u) continue;
                 const uint32_t mt = u >> 24;
-                if (mt < 1 || mt > 6) badmt = true;   /* mt-viewport..mt-stats */
+                if (mt < 1 || mt > 8) badmt = true;   /* mt-viewport..mt-texture */
                 for (uint32_t k = 0; k < nseen; ++k)
                     if (seen[k] == u) { dup = true; break; }
                 if (!dup && nseen < 512) seen[nseen++] = u;
@@ -2897,6 +3112,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const uint32_t labelw = editor_s7_uid(&ed, "ui-label-w");
         const Node* tb = ed.toolbar_node;
         const Node* st = ed.stats_node;
+        const Node* me = ed.mesh_node;
+        const Node* xn = ed.texture_node;
         const Node* tg = ed.tg_gen   ? ed.tg_gen->parent   : nullptr;
         CHECK(gap == 4 && texth == 8 && rowh == texth + unit && btnh == rowh &&
               pitch == rowh + gap,
@@ -2904,19 +3121,21 @@ static int editor_headless(uint32_t w, uint32_t h) {
               " (want 2/4/8/10/10/14)",
               unit, gap, texth, rowh, btnh, pitch);
         /* a text line spans its full element row (core centres the glyph);
-         * the toolbar's mode label (tb-mode-uid) sits on ui-row 6 of the
-         * vertical toolbar (toolbar.scm) */
-        CHECK(tb && ed.mode_box &&
+         * the mesh widget's mode label (me-mode-uid) sits on ui-row 0 of the
+         * mesh panel (mesh.scm) */
+        CHECK(me && ed.mode_box && ed.mode_box->parent == me &&
               ed.mode_box->bounds.b - ed.mode_box->bounds.t == (int32_t)rowh &&
-              ed.mode_box->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 6 * pitch),
+              ed.mode_box->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 0 * pitch),
               "text line spans its element row (h=%d want %u, t-off=%d want %u)",
               ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
-              ed.mode_box && tb ? (int)(ed.mode_box->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 6 * pitch);
-        /* the stats panel docks top-left, right of the sidebar strip; the
-         * toolbar docks right of the sidebar, below the stats panel */
+              ed.mode_box && me ? (int)(ed.mode_box->bounds.t - me->at[0].bounds.t) : -1,
+              pad + 0 * pitch);
+        /* the left-docked panels stack right of the sidebar strip, top to
+         * bottom: stats, brush widget (toolbar), mesh widget, texture widget */
         const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
         const uint32_t sth = editor_s7_uid(&ed, "stats-height");
+        const uint32_t tbh = editor_s7_uid(&ed, "toolbar-height");
+        const uint32_t meh = editor_s7_uid(&ed, "mesh-height");
         CHECK(st && ed.stats_box && ed.stats_box->parent == st &&
               st->at[0].bounds.l == (int32_t)(sbw + m) && st->at[0].bounds.t == (int32_t)m &&
               st->at[0].bounds.r - st->at[0].bounds.l == (int32_t)st->width,
@@ -2926,8 +3145,19 @@ static int editor_headless(uint32_t w, uint32_t h) {
               tb->at[0].bounds.t == (int32_t)(m + sth + gap) &&
               tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
               tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
-              "toolbar docked right of the sidebar, below the stats panel at (%u,%u), frame matches node %ux%u",
+              "brush widget docked right of the sidebar, below the stats panel at (%u,%u), frame matches node %ux%u",
               sbw + m, m + sth + gap, tb ? tb->width : 0, tb ? tb->height : 0);
+        CHECK(me && me->at[0].bounds.l == (int32_t)(sbw + m) &&
+              me->at[0].bounds.t == (int32_t)(m + sth + gap + tbh + gap) &&
+              me->at[0].bounds.r - me->at[0].bounds.l == (int32_t)me->width,
+              "mesh widget docked below the brush widget at (%u,%u), %ux%u",
+              sbw + m, m + sth + gap + tbh + gap, me ? me->width : 0, me ? me->height : 0);
+        CHECK(xn && ed.texture_box && ed.texture_box->parent == xn &&
+              xn->at[0].bounds.l == (int32_t)(sbw + m) &&
+              xn->at[0].bounds.t == (int32_t)(m + sth + gap + tbh + gap + meh + gap) &&
+              xn->at[0].bounds.r - xn->at[0].bounds.l == (int32_t)xn->width,
+              "texture widget docked below the mesh widget at (%u,%u), holds the TEXTURE toggle, %ux%u",
+              sbw + m, m + sth + gap + tbh + gap + meh + gap, xn ? xn->width : 0, xn ? xn->height : 0);
         CHECK(tg && tg->at[0].bounds.t == (int32_t)m &&
               tg->at[0].bounds.r == (int32_t)w - (int32_t)m &&
               tg->at[0].bounds.r - tg->at[0].bounds.l == (int32_t)tg->width,
@@ -2958,17 +3188,17 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.tg_gen && ed.tg_clear ? (int)(ed.tg_clear->bounds.l - ed.tg_gen->bounds.r) : -1, gap,
               ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
               ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
-        /* the toolbar's SAVE/LOAD button row fills its content row the same
-         * way (vertical toolbar, toolbar.scm row 10) */
-        CHECK(ed.save_btn && ed.load_btn && tb &&
-              ed.save_btn->bounds.l == tb->at[0].bounds.l + (int32_t)pad &&
+        /* the mesh widget's SAVE/LOAD button row fills its content row the
+         * same way (mesh.scm row 4) */
+        CHECK(ed.save_btn && ed.load_btn && me &&
+              ed.save_btn->bounds.l == me->at[0].bounds.l + (int32_t)pad &&
               ed.load_btn->bounds.l - ed.save_btn->bounds.r == (int32_t)gap &&
-              ed.load_btn->bounds.r == tb->at[0].bounds.r - (int32_t)pad &&
+              ed.load_btn->bounds.r == me->at[0].bounds.r - (int32_t)pad &&
               ed.save_btn->bounds.b - ed.save_btn->bounds.t == (int32_t)btnh,
-              "toolbar SAVE/LOAD row fills the content row (save l-off=%d, gap=%d want %u, load r-off=%d want %u, h=%d want %u)",
-              ed.save_btn && tb ? (int)(ed.save_btn->bounds.l - tb->at[0].bounds.l) : -1,
+              "mesh SAVE/LOAD row fills the content row (save l-off=%d, gap=%d want %u, load r-off=%d want %u, h=%d want %u)",
+              ed.save_btn && me ? (int)(ed.save_btn->bounds.l - me->at[0].bounds.l) : -1,
               ed.save_btn && ed.load_btn ? (int)(ed.load_btn->bounds.l - ed.save_btn->bounds.r) : -1, gap,
-              ed.load_btn && tb ? (int)(tb->at[0].bounds.r - ed.load_btn->bounds.r) : -1, pad,
+              ed.load_btn && me ? (int)(me->at[0].bounds.r - ed.load_btn->bounds.r) : -1, pad,
               ed.save_btn ? (int)(ed.save_btn->bounds.b - ed.save_btn->bounds.t) : -1, btnh);
         /* button captions are CENTRED: the caption box is sized to the text
          * (8px per glyph) and sits at the button's horizontal centre */
@@ -2991,34 +3221,44 @@ static int editor_headless(uint32_t w, uint32_t h) {
               editor_slider_val(ed.norm_slider), ed.norm_slider->value[CP_FINE]);
         CHECK(ed.brush_slider && fabsf(editor_slider_val(ed.brush_slider) - 2.5f) < 1e-6f,
               "BRUSH slider initial value folded (%.2f)", editor_slider_val(ed.brush_slider));
-        /* the toolbar's BRUSH slider sits in the control column on ui-row 1 */
+        /* the brush widget's BRUSH slider sits in the control column on ui-row 0 */
         CHECK(ed.brush_slider && tb &&
-              ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+              ed.brush_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 0 * pitch) &&
               ed.brush_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.brush_slider->bounds.b - ed.brush_slider->bounds.t == (int32_t)rowh,
-              "toolbar BRUSH slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
+              "brush widget BRUSH slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 1 * pitch,
+              pad + 0 * pitch,
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.l - tb->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.brush_slider ? (int)(ed.brush_slider->bounds.b - ed.brush_slider->bounds.t) : -1, rowh);
-        /* the NORM slider sits on ui-row 7 in the same control column */
-        CHECK(ed.norm_slider && tb &&
-              ed.norm_slider->bounds.t - tb->at[0].bounds.t == (int32_t)(pad + 7 * pitch) &&
-              ed.norm_slider->bounds.l == tb->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
+        /* the mesh widget's NORM slider sits on ui-row 1 in the same column */
+        CHECK(ed.norm_slider && me &&
+              ed.norm_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+              ed.norm_slider->bounds.l == me->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.norm_slider->bounds.b - ed.norm_slider->bounds.t == (int32_t)rowh,
-              "toolbar NORM slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
-              ed.norm_slider && tb ? (int)(ed.norm_slider->bounds.t - tb->at[0].bounds.t) : -1,
-              pad + 7 * pitch,
-              ed.norm_slider ? (int)(ed.norm_slider->bounds.l - tb->at[0].bounds.l) : -1,
+              "mesh widget NORM slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
+              ed.norm_slider && me ? (int)(ed.norm_slider->bounds.t - me->at[0].bounds.t) : -1,
+              pad + 1 * pitch,
+              ed.norm_slider ? (int)(ed.norm_slider->bounds.l - me->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.b - ed.norm_slider->bounds.t) : -1, rowh);
     }
 
-    /* tuning table actually drove the host values */
-    CHECK(fabsf(ed.materials[1].r - 0.88f) < 0.01f && ed.light.ambient > 0.2f,
+    /* tuning table actually drove the host values; texture-index materials 1
+     * and 2 share one neutral grey albedo so the per-slot texture (1.png /
+     * 2.png) is not tinted differently per material */
+    CHECK(fabsf(ed.materials[1].r - 0.75f) < 0.01f && ed.light.ambient > 0.2f,
           "tuning.scm drove materials + light (mat1 r=%.2f amb=%.2f)",
           ed.materials[1].r, ed.light.ambient);
+    CHECK(fabsf(ed.materials[1].r - ed.materials[2].r) < 1e-6f &&
+          fabsf(ed.materials[1].g - ed.materials[2].g) < 1e-6f &&
+          fabsf(ed.materials[1].b - ed.materials[2].b) < 1e-6f &&
+          fabsf(ed.materials[1].r - ed.materials[1].g) < 1e-6f &&
+          fabsf(ed.materials[1].g - ed.materials[1].b) < 1e-6f,
+          "materials 1 and 2 are the same grey (mat1 %.2f %.2f %.2f, mat2 %.2f %.2f %.2f)",
+          ed.materials[1].r, ed.materials[1].g, ed.materials[1].b,
+          ed.materials[2].r, ed.materials[2].g, ed.materials[2].b);
 
     /* palette.scm is the single source of truth for UI colours: every define
      * must read back, and the field library's built-in palette enum (which it
@@ -3196,12 +3436,58 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         ed.add_box->value[CP_COARSE] = 0.0f;
         ed.sub_box->value[CP_COARSE] = 1.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ed.brush_op == SFIELD_SUBTRACT, "toolbar radio switches the brush op");
         ed.add_box->value[CP_COARSE] = 1.0f;
         ed.sub_box->value[CP_COARSE] = 0.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
+    }
+
+    /* TEX radio (group 4, brush widget): TEX 2 on -> the brush stamps
+     * material/texture index 2 into the field, and the extracted net carries
+     * it per quad (the quad's material comes from the solid cell the brush
+     * claimed) — that is what makes the renderer pick 2.png for those parts */
+    {
+        CHECK(ed.tex1_box && ed.tex2_box, "init.scm published the TEX 1/2 radios");
+        CHECK(ed.tex1_box->value[CP_COARSE] > 0.5f && ed.tex2_box->value[CP_COARSE] < 0.5f,
+              "TEX 1 is the default texture index (matches loom-brush-material)");
+        ed.tex1_box->value[CP_COARSE] = 0.0f;
+        ed.tex2_box->value[CP_COARSE] = 1.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.brush_material == 2, "TEX 2 radio sets brush_material = 2");
+        /* clear, stamp a ground-plane blob with TEX 2, and verify the field
+         * cells AND the extracted mesh vertices carry material 2 */
+        sfield_clear(&ed.world);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        ed.brush_op = SFIELD_UNION;
+        ed.brush_radius = 3.0f;
+        editor_brush_press(&ed, (int)(ed.field->width / 2), (int)(ed.field->height / 2));
+        editor_remesh_dirty(&ed);
+        bool cell2 = false;
+        for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z && !cell2; ++z)
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y && !cell2; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x && !cell2; ++x)
+                    if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f &&
+                        sfield_get_mat(&ed.world, x, y, z) == 2)
+                        cell2 = true;
+        CHECK(cell2, "TEX 2 stamp wrote material id 2 into the solid cells");
+        bool vert2 = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count && !vert2; ++i)
+            for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi)
+                if (ed.meshes[i].v[vi].mat == 2) { vert2 = true; break; }
+        CHECK(vert2, "extracted net parts made from 2 carry material id 2 (renderer picks 2.png)");
+        /* restore the demo scene for the remaining checks */
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.tex1_box->value[CP_COARSE] = 1.0f;
+        ed.tex2_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        CHECK(ed.brush_material == 1, "TEX 1 radio sets brush_material = 1");
     }
 
     /* radio group 2 (MESH): DCON checkbox on -> the extractor switches and
@@ -3210,7 +3496,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const int ext0 = ed.extractor;
         ed.snets_box->value[CP_COARSE] = 0.0f;
         ed.dcon_box->value[CP_COARSE] = 1.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ed.extractor == EXT_DCON, "toolbar MESH radio switches to DCON");
         uint32_t dirty = 0;
         for (uint32_t i = 0; i < ed.world.chunk_count; ++i) dirty += ed.world.chunks[i].dirty;
@@ -3221,20 +3507,22 @@ static int editor_headless(uint32_t w, uint32_t h) {
               (unsigned long long)ed.tri_count);
         ed.snets_box->value[CP_COARSE] = 1.0f;
         ed.dcon_box->value[CP_COARSE] = 0.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ed.extractor == ext0, "and back to the previous extractor (%d)", ext0);
         editor_remesh_dirty(&ed);
     }
 
     /* TEXTURE toggle: a plain checkbox (not a radio) — each change flips the
-     * mesh albedo-texture state (the GPU path loads assets/test.png) */
+     * mesh albedo-texture state (the GPU path loads assets/1.png + 2.png,
+     * one per texture slot) */
     {
         CHECK(ed.texture_box != nullptr, "init.scm published the texture checkbox");
         ed.texture_box->value[CP_COARSE] = 1.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ed.textured, "TEXTURE checkbox ON enables the mesh texture");
-        CHECK(ed.tex_px && ed.tex_w == 1024 && ed.tex_h == 1024,
-              "test.png decoded once into editor-owned pixels (1024x1024 RGBA8)");
+        CHECK(ed.tex_px[1] && ed.tex_w[1] == 1024 && ed.tex_h[1] == 1024 &&
+              ed.tex_px[2] && ed.tex_w[2] == 1024 && ed.tex_h[2] == 1024,
+              "1.png and 2.png decoded once into editor-owned per-slot pixels (1024x1024 RGBA8)");
         /* software path proof: one synthetic on-screen triangle, rasterized
          * with the texture off vs on — every covered pixel must change */
         {
@@ -3258,7 +3546,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
             field_frame_init(&fa, w, h);
             field_frame_init(&fb, w, h);
             float* zb = malloc((size_t)w * h * sizeof(float));
-            const SwTex st = { ed.tex_px, ed.tex_w, ed.tex_h, 0.0f, 0.0f, 0.05f, 0.05f };
+            SwTex st;
+            memset(&st, 0, sizeof st);
+            for (int n = 1; n <= EDITOR_TEX_MAX; ++n) {
+                st.px[n] = ed.tex_px[n];
+                st.w[n] = ed.tex_w[n];
+                st.h[n] = ed.tex_h[n];
+            }
+            st.inv_w = st.inv_h = 0.05f;
+            st.mode = 0;
             meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
                           nullptr, 0, mm, 1, &fa, nullptr, zb, nullptr);
             meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_sw_palette,
@@ -3272,20 +3568,253 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   (unsigned long long)mpx);
             CHECK(diff == mpx, "sw raster: texture recolors every mesh pixel (%llu of %llu differ)",
                   (unsigned long long)diff, (unsigned long long)mpx);
+            /* per-slot proof: the SAME triangle with mat 1 vs mat 2 must sample
+             * different texture slots. Synthetic 2x2 solid slots (slot 1 red,
+             * slot 2 blue) + a white palette isolate the texture contribution:
+             * every covered pixel of the mat-1 frame differs from the mat-2 one */
+            {
+                static const uint8_t red[16]  = { 255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255 };
+                static const uint8_t blue[16] = { 0,0,255,255, 0,0,255,255, 0,0,255,255, 0,0,255,255 };
+                SwTex s2;
+                memset(&s2, 0, sizeof s2);
+                s2.px[1] = red;  s2.w[1] = s2.h[1] = 2;
+                s2.px[2] = blue; s2.w[2] = s2.h[2] = 2;
+                s2.inv_w = s2.inv_h = 0.05f;
+                s2.mode = 0;
+                SNVertex v1[3], v2[3];
+                memcpy(v1, v, sizeof v); memcpy(v2, v, sizeof v);
+                v1[0].mat = v1[1].mat = v1[2].mat = 1;
+                v2[0].mat = v2[1].mat = v2[2].mat = 2;
+                SNMesh m1 = { .v = v1, .vert_count = 3, .tri_count = 1 };
+                SNMesh m2 = { .v = v2, .vert_count = 3, .tri_count = 1 };
+                const SNMesh* mm1[1] = { &m1 };
+                const SNMesh* mm2[1] = { &m2 };
+                Frame f1, f2;
+                field_frame_init(&f1, w, h);
+                field_frame_init(&f2, w, h);
+                meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_white_palette,
+                              nullptr, 0, mm1, 1, &f1, nullptr, zb, &s2);
+                meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_white_palette,
+                              nullptr, 0, mm2, 1, &f2, nullptr, zb, &s2);
+                uint64_t cov = 0, sdiff = 0, redish = 0;
+                for (uint32_t i = 0; i < w * h; ++i) {
+                    if (!f1.data[i]) continue;
+                    ++cov;
+                    if (f1.data[i] != f2.data[i]) ++sdiff;
+                    const uint32_t r = (f1.data[i] >> 24) & 0xFF, b = (f1.data[i] >> 8) & 0xFF;
+                    if (r > b) ++redish;   /* mat 1 frame is red-dominant */
+                }
+                CHECK(cov > 1000, "sw per-slot raster covers the triangle (%llu px)",
+                      (unsigned long long)cov);
+                CHECK(sdiff == cov, "sw raster: mat 1 samples slot 1, mat 2 slot 2 (%llu of %llu px differ)",
+                      (unsigned long long)sdiff, (unsigned long long)cov);
+                CHECK(redish == cov, "mat-1 pixels are red (slot 1 = red texel), not blue (%llu of %llu)",
+                      (unsigned long long)redish, (unsigned long long)cov);
+                field_frame_flush(&f1);
+                field_frame_flush(&f2);
+            }
             free(zb);
             field_frame_flush(&fa);
             field_frame_flush(&fb);
         }
         ed.texture_box->value[CP_COARSE] = 0.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(!ed.textured, "TEXTURE checkbox OFF disables it again (pixels stay cached)");
+    }
+
+    /* texture mapping radio (group 3): PLANAR default; TRIPLANAR switches
+     * ed->tex_mode and propagates to both render paths (GPU ubo tex.w,
+     * software SwTex.mode) */
+    {
+        CHECK(ed.tex_planar_box && ed.tex_tri_box,
+              "init.scm published the mapping radios");
+        const Node* xn = ed.texture_node;
+        const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+        const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+        CHECK(xn && ed.tex_planar_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+              ed.tex_tri_box->bounds.t - ed.tex_planar_box->bounds.t == (int32_t)pitch,
+              "mapping radios on rows 1..2 of the texture widget");
+        CHECK(ed.tex_planar_box->value[CP_COARSE] > 0.5f && ed.tex_tri_box->value[CP_COARSE] < 0.5f,
+              "PLANAR is the default mapping");
+        editor_poll_texture(&ed);
+        CHECK(ed.tex_mode == 0, "poll keeps planar mode (0)");
+        ed.texture_box->value[CP_COARSE] = 1.0f;
+        ed.tex_tri_box->value[CP_COARSE] = 1.0f;
+        ed.tex_planar_box->value[CP_COARSE] = 0.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.tex_mode == 1 && ed.mesh_gpu.tex_mode == 1,
+              "TRIPLANAR radio sets mode 1 on the GPU path too");
+        const SwTex st = editor_sw_tex(&ed);
+        CHECK(st.px && st.mode == 1 && st.inv_z > 0.0f,
+              "software SwTex carries the mode + z scale (mode=%d inv_z=%.3f)", st.mode, st.inv_z);
+        ed.tex_planar_box->value[CP_COARSE] = 1.0f;
+        ed.tex_tri_box->value[CP_COARSE] = 0.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.tex_mode == 0, "back to PLANAR (0)");
+        ed.texture_box->value[CP_COARSE] = 0.0f;
+        editor_poll_texture(&ed);
+    }
+
+    /* BLEND controls (texture widget rows 3..4): the toggle switches the
+     * smooth 1/2 texture border on/off (full remesh, the weight is baked
+     * into the vertices at extraction); the slider sets the blend radius in
+     * cells. Extraction proof: a mat-1 blob painted half mat-2 yields
+     * fractional vertex tw at the border when BLEND is on, and only binary
+     * tw when off */
+    {
+        CHECK(ed.blend_box && ed.blend_slider, "init.scm published the BLEND toggle + slider");
+        const Node* xn = ed.texture_node;
+        const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+        const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+        CHECK(xn && ed.blend_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
+              ed.blend_slider->bounds.t - ed.blend_box->bounds.t == (int32_t)pitch,
+              "BLEND toggle on row 3, BLEND slider on row 4 of the texture widget");
+        CHECK(ed.blend_box->value[CP_COARSE] < 0.5f && !ed.tex_blend_on,
+              "BLEND is off by default");
+
+        /* build a two-material scene: mat-1 blob, half of it painted mat 2 */
+        sfield_clear(&ed.world);
+        sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 7.0f, 1, SFIELD_UNION);
+        sfield_brush_sphere(&ed.world, (SFCoord){ 5, 0, 6 }, 6.0f, 2, SFIELD_PAINT);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 0, "two-material scene extracted (%llu tris)",
+              (unsigned long long)ed.tri_count);
+
+        /* BLEND off: every vertex tw must be binary (0 or 1) */
+        ed.blend_box->value[CP_COARSE] = 0.0f;
+        editor_set_slider(ed.blend_slider, 2.0f);
+        editor_poll_texture(&ed);
+        CHECK(!ed.tex_blend_on && fabsf(ed.tex_blend_r - 2.0f) < 1e-4f,
+              "BLEND off + width 2 polled (on=%d r=%.2f)", (int)ed.tex_blend_on, ed.tex_blend_r);
+        editor_remesh_dirty(&ed);
+        CHECK(fabsf(ed.snctx.tex_blend - 0.0f) < 1e-6f,
+              "blend off pushes radius 0 into the extraction scratch (%.2f)", ed.snctx.tex_blend);
+        {
+            bool binary = true, saw0 = false, saw1 = false;
+            for (uint32_t i = 0; i < ed.world.chunk_count && binary; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const float tw = ed.meshes[i].v[vi].tw;
+                    if (tw < 0.0f || tw > 1.0f) { binary = false; break; }
+                    if (tw <= 0.0f) saw0 = true; else if (tw >= 1.0f) saw1 = true;
+                    else binary = false;
+                }
+            CHECK(binary && saw0 && saw1,
+                  "BLEND off: vertex tw is binary 0/1 (hard border; saw0=%d saw1=%d)",
+                  (int)saw0, (int)saw1);
+        }
+
+        /* BLEND on, width 2: toggling queues a full remesh; after it, border
+         * vertices carry fractional tw */
+        ed.blend_box->value[CP_COARSE] = 1.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.tex_blend_on && ed.mesh_gpu.tex_blend_on == 1,
+              "BLEND toggle ON sets the flag on the editor and the GPU path");
+        {
+            uint32_t dirty = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) dirty += ed.world.chunks[i].dirty;
+            CHECK(dirty == ed.world.chunk_count,
+                  "BLEND toggle marks every chunk dirty (%u/%u)", dirty, ed.world.chunk_count);
+        }
+        editor_remesh_dirty(&ed);
+        CHECK(fabsf(ed.snctx.tex_blend - 2.0f) < 1e-6f && fabsf(ed.dconctx.tex_blend - 2.0f) < 1e-6f,
+              "blend width 2 pushed into both extractors' scratch (sn=%.2f dc=%.2f)",
+              ed.snctx.tex_blend, ed.dconctx.tex_blend);
+        {
+            bool bad = false, saw0 = false, saw1 = false;
+            uint64_t mid = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const float tw = ed.meshes[i].v[vi].tw;
+                    if (tw < 0.0f || tw > 1.0f) { bad = true; break; }
+                    if (tw <= 0.0f) saw0 = true;
+                    else if (tw >= 1.0f) saw1 = true;
+                    else ++mid;   /* fractional = border vertex */
+                }
+            CHECK(!bad, "BLEND on: all vertex tw within [0,1]");
+            CHECK(saw0 && saw1, "BLEND on: pure-1 and pure-2 vertices exist");
+            CHECK(mid > 0, "BLEND on: %llu border vertices carry a fractional tw (smooth border)",
+                  (unsigned long long)mid);
+        }
+
+        /* software raster proof: one triangle with tw=0.5 over red/blue
+         * slots must come out mixed (both r and b > 0), tw=0 pure red */
+        {
+            static const uint8_t red[16]  = { 255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255 };
+            static const uint8_t blue[16] = { 0,0,255,255, 0,0,255,255, 0,0,255,255, 0,0,255,255 };
+            ViewTrig vt;
+            field_viewport_trig(ed.viewport, &vt);
+            vt.oy += 630.0f;
+            EditorCam cam;
+            editor_cam_from_trig(&cam, &vt, w, h);
+            SNVertex v[3] = {
+                { -30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
+                {  30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
+                {   0.0f,  30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
+            };
+            SNMesh m = { .v = v, .vert_count = 3, .tri_count = 1 };
+            const SNMesh* mm[1] = { &m };
+            SwTex s2;
+            memset(&s2, 0, sizeof s2);
+            s2.px[1] = red;  s2.w[1] = s2.h[1] = 2;
+            s2.px[2] = blue; s2.w[2] = s2.h[2] = 2;
+            s2.inv_w = s2.inv_h = 0.05f;
+            s2.mode = 0;
+            s2.blend = 1;
+            Frame fb;
+            field_frame_init(&fb, w, h);
+            float* zb = malloc((size_t)w * h * sizeof(float));
+            meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_white_palette,
+                          nullptr, 0, mm, 1, &fb, nullptr, zb, &s2);
+            uint64_t cov = 0, mixed = 0;
+            for (uint32_t i = 0; i < w * h; ++i) {
+                if (!fb.data[i]) continue;
+                ++cov;
+                const uint32_t r = (fb.data[i] >> 24) & 0xFF, b = (fb.data[i] >> 8) & 0xFF;
+                if (r > 0 && b > 0) ++mixed;
+            }
+            CHECK(cov > 1000 && mixed == cov,
+                  "sw raster: BLEND on, tw=0.5 mixes slot 1+2 (%llu of %llu px are red+blue)",
+                  (unsigned long long)mixed, (unsigned long long)cov);
+            s2.blend = 0;
+            Frame fc;
+            field_frame_init(&fc, w, h);
+            meshsw_raster(&cam, &ed.light, ed.points, ed.point_count, editor_white_palette,
+                          nullptr, 0, mm, 1, &fc, nullptr, zb, &s2);
+            uint64_t pure = 0;
+            for (uint32_t i = 0; i < w * h; ++i) {
+                if (!fc.data[i]) continue;
+                const uint32_t r = (fc.data[i] >> 24) & 0xFF, b = (fc.data[i] >> 8) & 0xFF;
+                if (r > 0 && b == 0) ++pure;
+            }
+            CHECK(pure == cov,
+                  "sw raster: BLEND off ignores tw, mat 1 stays pure slot 1 (%llu of %llu px)",
+                  (unsigned long long)pure, (unsigned long long)cov);
+            free(zb);
+            field_frame_flush(&fb);
+            field_frame_flush(&fc);
+        }
+
+        /* restore the demo scene for the remaining checks */
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.blend_box->value[CP_COARSE] = 0.0f;
+        editor_set_slider(ed.blend_slider, 1.0f);
+        editor_poll_texture(&ed);
+        CHECK(!ed.tex_blend_on && ed.mesh_gpu.tex_blend_on == 0 &&
+              fabsf(ed.tex_blend_r - 1.0f) < 1e-4f,
+              "BLEND back off, width back to the 1.0 default");
+        editor_remesh_dirty(&ed);
     }
 
     /* sidebar strip: anchored to the left window border, 18 px wide, full
      * window height; its toggle checkbox shows/hides the toolbar node */
     {
-        CHECK(ed.sidebar_node && ed.toolbar_node && ed.stats_node &&
-              ed.sidebar_tb && ed.sidebar_stats,
+        CHECK(ed.sidebar_node && ed.toolbar_node && ed.mesh_node && ed.texture_node && ed.stats_node &&
+              ed.sidebar_tb && ed.sidebar_mesh && ed.sidebar_tex && ed.sidebar_stats,
               "init.scm published the sidebar handles");
         CHECK(ed.sidebar_node->anchors == (LEFT | TOP | BOTTOM),
               "sidebar anchored LEFT|TOP|BOTTOM (left border, full height)");
@@ -3296,13 +3825,59 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(sn->bounds.b - sn->bounds.t == (int32_t)h,
               "sidebar height == window height (%d)", (int)(sn->bounds.b - sn->bounds.t));
         const Entity* tbx = ed.sidebar_tb;
-        CHECK(tbx->bounds.r - tbx->bounds.l == (int32_t)sbw - 4 &&
-              tbx->bounds.b - tbx->bounds.t == (int32_t)sbw - 4,
-              "sidebar checkbox is a square, side = panel width - 4 (%dx%d)",
-              (int)(tbx->bounds.r - tbx->bounds.l), (int)(tbx->bounds.b - tbx->bounds.t));
-        CHECK(tbx->bounds.l - sn->bounds.l == sn->bounds.r - tbx->bounds.r,
-              "sidebar checkbox centered horizontally (l-off %d, r-off %d)",
-              (int)(tbx->bounds.l - sn->bounds.l), (int)(sn->bounds.r - tbx->bounds.r));
+        const uint32_t sbx = editor_s7_uid(&ed, "sb-check-x");
+        const uint32_t sbp = editor_s7_uid(&ed, "sb-pitch");
+        /* all four toggles: brush / mesh / texture / stats panels */
+        const struct { Entity* box; Node* node; Entity* probe; const char* name; } tog[4] = {
+            { ed.sidebar_tb,     ed.toolbar_node, ed.add_box,     "brush"   },
+            { ed.sidebar_mesh,   ed.mesh_node,    ed.save_btn,    "mesh"    },
+            { ed.sidebar_tex,    ed.texture_node, ed.texture_box, "texture" },
+            { ed.sidebar_stats,  ed.stats_node,   ed.fps_box,     "stats"   },
+        };
+        for (int i = 0; i < 4; ++i) {
+            Entity* bx = tog[i].box;
+            CHECK(bx && tog[i].node && tog[i].probe,
+                  "toggle %d (%s) has its checkbox, panel node and probe control", i, tog[i].name);
+            if (!bx || !tog[i].node || !tog[i].probe) continue;
+            CHECK(bx->bounds.r - bx->bounds.l == (int32_t)sbw - 4 &&
+                  bx->bounds.b - bx->bounds.t == (int32_t)sbw - 4,
+                  "%s checkbox is a square, side = panel width - 4 (%dx%d)",
+                  tog[i].name, (int)(bx->bounds.r - bx->bounds.l), (int)(bx->bounds.b - bx->bounds.t));
+            CHECK(bx->bounds.l - sn->bounds.l == (int32_t)sbx &&
+                  sn->bounds.r - bx->bounds.r == (int32_t)sbx,
+                  "%s checkbox centered horizontally (x-off %d)", tog[i].name,
+                  (int)(bx->bounds.l - sn->bounds.l));
+            CHECK(bx->bounds.t - sn->bounds.t == (int32_t)(sbx + (uint32_t)i * sbp),
+                  "%s checkbox on row %d (t-off %d want %d)", tog[i].name, i,
+                  (int)(bx->bounds.t - sn->bounds.t), (int)(sbx + (uint32_t)i * sbp));
+            const Sprite* tspr = ((const Checkbox*)bx->extension)->sprite;
+            CHECK(tspr == &g_sidebar_spr[i] && tspr && tspr->nframes == 2 &&
+                  tspr->width == sbw - 6 && tspr->height == sbw - 6,
+                  "%s checkbox carries its own 2-frame icon sprite, 2 px smaller than the button (%ux%u)",
+                  tog[i].name, tspr ? tspr->width : 0, tspr ? tspr->height : 0);
+            /* hide/show round-trip: stencil falls through to the viewport,
+             * then restores */
+            CHECK(tog[i].node->visible, "%s panel starts visible", tog[i].name);
+            const int32_t px = (tog[i].probe->bounds.l + tog[i].probe->bounds.r) / 2;
+            const int32_t py = (tog[i].probe->bounds.t + tog[i].probe->bounds.b) / 2;
+            const uint32_t sc0 = field_frame_get(ed.field->layer[SC], px, py);
+            CHECK(field_frame_get(ed.field->layer[SN], px, py) == tog[i].node->index,
+                  "%s panel stamped in the SN stencil while visible", tog[i].name);
+            bx->value[CP_COARSE] = 0.0f;
+            editor_poll_sidebar(&ed);
+            CHECK(!tog[i].node->visible, "%s toggle hides the %s panel", tog[i].name, tog[i].name);
+            CHECK(field_frame_get(ed.field->layer[SN], px, py) == ed.viewport_node->index,
+                  "hidden %s panel falls through to the viewport in SN", tog[i].name);
+            bx->value[CP_COARSE] = 1.0f;
+            editor_poll_sidebar(&ed);
+            CHECK(tog[i].node->visible, "and shows it again");
+            CHECK(field_frame_get(ed.field->layer[SN], px, py) == tog[i].node->index &&
+                  field_frame_get(ed.field->layer[SC], px, py) == sc0,
+                  "%s panel SC/SN stencils restored on show", tog[i].name);
+        }
+        CHECK(ed.toolbar_node->visible && ed.mesh_node->visible &&
+              ed.texture_node->visible && ed.stats_node->visible,
+              "all four panels visible again after the toggle round-trips");
         /* the sprite checkbox carries the 2-frame icon sprite, 2 px smaller
          * than the button (side = sbw-4) and drawn centred inside it */
         const Sprite* spr = ((const Checkbox*)ed.sidebar_tb->extension)->sprite;
@@ -3384,79 +3959,21 @@ static int editor_headless(uint32_t w, uint32_t h) {
                       (unsigned long long)ink_on);
             }
         }
-        CHECK(ed.toolbar_node->visible, "toolbar starts visible");
-        /* stencil probe at the centre of the ADD checkbox: hit while visible,
-         * erased while hidden, restored on show */
-        const int32_t px = (ed.add_box->bounds.l + ed.add_box->bounds.r) / 2;
-        const int32_t py = (ed.add_box->bounds.t + ed.add_box->bounds.b) / 2;
-        const uint32_t sc_before = field_frame_get(ed.field->layer[SC], px, py);
-        CHECK(sc_before != 0, "toolbar control present in the SC stencil while visible");
-        ed.sidebar_tb->value[CP_COARSE] = 0.0f;
-        editor_poll_sidebar(&ed);
-        CHECK(!ed.toolbar_node->visible, "sidebar toggle hides the toolbar");
-        CHECK(field_frame_get(ed.field->layer[SN], px, py) == ed.viewport_node->index &&
-              field_frame_get(ed.field->layer[SC], px, py) == ed.viewport->index,
-              "hidden toolbar falls through to the viewport in SC/SN (no stale hit area)");
-        ed.sidebar_tb->value[CP_COARSE] = 1.0f;
-        editor_poll_sidebar(&ed);
-        CHECK(ed.toolbar_node->visible, "and shows it again");
-        CHECK(field_frame_get(ed.field->layer[SC], px, py) == sc_before,
-              "SC stencil restored on show");
-        /* second toggle (row 1, graph icon) mirrors the first: square,
-         * centered, pitched one checkbox below it, and hides/shows the
-         * stats panel */
-        const Entity* sx = ed.sidebar_stats;
-        const uint32_t sbx = editor_s7_uid(&ed, "sb-check-x");
-        const uint32_t sbp = editor_s7_uid(&ed, "sb-pitch");
-        CHECK(sx->bounds.r - sx->bounds.l == (int32_t)sbw - 4 &&
-              sx->bounds.b - sx->bounds.t == (int32_t)sbw - 4,
-              "stats checkbox is a square, side = panel width - 4 (%dx%d)",
-              (int)(sx->bounds.r - sx->bounds.l), (int)(sx->bounds.b - sx->bounds.t));
-        CHECK(sx->bounds.l - sn->bounds.l == (int32_t)sbx &&
-              sn->bounds.r - sx->bounds.r == (int32_t)sbx,
-              "stats checkbox centered horizontally (x-off %d)", (int)(sx->bounds.l - sn->bounds.l));
-        CHECK(sx->bounds.t - sn->bounds.t == (int32_t)(sbx + sbp) &&
-              sx->bounds.t - tbx->bounds.t == (int32_t)sbp,
-              "stats checkbox one pitch below the toolbar toggle (t-off %d want %d)",
-              (int)(sx->bounds.t - sn->bounds.t), (int)(sbx + sbp));
-        const Sprite* sspr = ((const Checkbox*)ed.sidebar_stats->extension)->sprite;
-        CHECK(sspr == &g_sidebar_spr[1] && sspr && sspr->nframes == 2 &&
-              sspr->width == sbw - 6 && sspr->height == sbw - 6,
-              "stats checkbox carries its own 2-frame graph-icon sprite, also 2 px smaller than the button (%ux%u)",
-              sspr ? sspr->width : 0, sspr ? sspr->height : 0);
-        CHECK(ed.stats_node->visible, "stats panel starts visible");
-        const int32_t qx = (ed.fps_box->bounds.l + ed.fps_box->bounds.r) / 2;
-        const int32_t qy = (ed.fps_box->bounds.t + ed.fps_box->bounds.b) / 2;
-        const uint32_t st_before = field_frame_get(ed.field->layer[SC], qx, qy);
-        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.stats_node->index,
-              "stats panel stamped in the SN stencil while visible");
-        ed.sidebar_stats->value[CP_COARSE] = 0.0f;
-        editor_poll_sidebar(&ed);
-        CHECK(!ed.stats_node->visible, "stats toggle hides the stats panel");
-        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.viewport_node->index,
-              "hidden stats panel falls through to the viewport in SN");
-        ed.sidebar_stats->value[CP_COARSE] = 1.0f;
-        editor_poll_sidebar(&ed);
-        CHECK(ed.stats_node->visible, "and shows it again");
-        CHECK(field_frame_get(ed.field->layer[SN], qx, qy) == ed.stats_node->index &&
-              field_frame_get(ed.field->layer[SC], qx, qy) == st_before,
-              "SC/SN stencils restored on show");
-        CHECK(ed.toolbar_node->visible, "toolbar toggle untouched by the stats toggle");
     }
 
     /* BRUSH slider: values below the minimal usable radius clamp to it (the
      * slider min is 1 cell — smaller spheres would stamp nothing) */
     {
         editor_set_slider(ed.brush_slider, 0.5f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(fabsf(ed.brush_radius - EDITOR_BRUSH_RADIUS_MIN) < 1e-4f,
               "brush radius clamps to the minimum (%.2f)", ed.brush_radius);
         editor_set_slider(ed.brush_slider, 1.0f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(fabsf(ed.brush_radius - 1.0f) < 1e-4f,
               "brush radius accepts the minimum (%.2f)", ed.brush_radius);
         editor_set_slider(ed.brush_slider, 3.0f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(fabsf(ed.brush_radius - 3.0f) < 1e-4f, "brush radius follows the slider (%.2f)",
               ed.brush_radius);
     }
@@ -3465,20 +3982,20 @@ static int editor_headless(uint32_t w, uint32_t h) {
      * h changes the vertex normals (positions stay) -> mesh hash differs */
     {
         editor_set_slider(ed.norm_slider, 0.5f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
         editor_remesh_dirty(&ed);
         const uint64_t base_hash = editor_mesh_hash(&ed.meshes[0]);
         CHECK(fabsf(ed.snctx.h - 0.5f) < 1e-6f,
               "snets scratch carries the slider default (h=%.2f)", ed.snctx.h);
         editor_set_slider(ed.norm_slider, 2.0f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
         editor_remesh_dirty(&ed);
         CHECK(fabsf(ed.snctx.h - 2.0f) < 1e-6f && editor_mesh_hash(&ed.meshes[0]) != base_hash,
               "NORM slider changes the gradient step h and the vertex normals");
         editor_set_slider(ed.norm_slider, 0.5f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
         editor_remesh_dirty(&ed);
         CHECK(editor_mesh_hash(&ed.meshes[0]) == base_hash,
@@ -3490,7 +4007,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         editor_set_slider(ed.brush_slider, 3.0f);
         editor_set_slider(ed.tg_seed, 424242.0f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         editor_poll_terragen(&ed);
         const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
         Entity* ro = editor_find_readout(ed.brush_slider);
@@ -3515,13 +4032,13 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         auto ext = (Viewport*)ed.viewport->extension;
         ed.view_btn->value[CP_COARSE] = 1.0f;    /* press */
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ext->mode == VP_MODE_WIREFRAME, "VIEW press cycles the mode (%d)", ext->mode);
         auto mext = (Textbox*)ed.mode_box->extension;
         CHECK(strcmp(mext->text, EDITOR_VIEW_NAMES[ext->mode]) == 0,
               "view label follows the mode (%s)", mext->text);
         ed.view_btn->value[CP_COARSE] = 0.0f;    /* release (core toggled back) */
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(ext->mode == VP_MODE_WIREFRAME,
               "VIEW release does not cycle again (%d)", ext->mode);
         editor_set_view_mode(&ed, VP_MODE_LIT);  /* restore for the capture */
@@ -3669,15 +4186,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const int32_t sx = (ed.brush_slider->bounds.l + ed.brush_slider->bounds.r) / 2;
         const int32_t sy = (ed.brush_slider->bounds.t + ed.brush_slider->bounds.b) / 2;
         editor_set_slider(ed.brush_slider, 3.0f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         field_scroll(ed.field, sx, sy, 0, 2);   /* wheel up over the BRUSH slider */
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
         CHECK(fabsf(editor_slider_val(ed.brush_slider) - 3.10f) < 1e-4f &&
               ed.brush_slider->value[CP_FINE] == 0.0f,
               "wheel over the BRUSH slider adjusts it (%.2f, fine folded into coarse)",
               editor_slider_val(ed.brush_slider));
         editor_set_slider(ed.brush_slider, 2.5f);
-        editor_poll_toolbar(&ed);
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
     }
 
     /* the visual capture: full scene through the software path -> PPM */
@@ -4344,11 +4861,11 @@ static int editor_headless(uint32_t w, uint32_t h) {
             field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                    ed.points[0].z, &msx, &msy);
             const int px = (int)msx, py = (int)msy;
-            /* away from the marker and from the panels (toolbar top-left,
-             * terragen top-right, lights bottom-right): derive the drag row
-             * from the toolbar's actual bottom so layout growth (extra rows
-             * in toolbar.scm) can never cover the drag target */
-            const Node* tb = ed.toolbar_node;
+            /* away from the marker and from the panels (the left-docked
+             * stack top-left, terragen top-right, lights bottom-right):
+             * derive the drag row from the bottom of the left column (the
+             * texture widget) so layout growth can never cover the target */
+            const Node* tb = ed.texture_node;
             const int tb_bottom = tb ? tb->at[0].bounds.b : 0;
             const int farx = px > 640 ? 200 : 900;
             const int fary = tb_bottom + 60 > 260 ? tb_bottom + 60 : 260;
