@@ -3461,6 +3461,62 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
     }
 
+    /* radio-group exclusivity is PER GROUP: clicking a radio must clear only
+     * the other radios of the SAME group id, never radios of other groups.
+     * (The core compared the pressed entity's radio_id to itself — always
+     * true — so any radio click cleared EVERY radio in the field; e.g.
+     * clicking a TEX grid slot switched PLANAR/TRIPLANAR off.) */
+    {
+        /* known state: ADD/SUB = group 1, SNETS/DCON = group 2,
+         * PLANAR/TRIPLANAR = group 3, TEX grid = group 4 */
+        ed.add_box->value[CP_COARSE] = 1.0f;       ed.sub_box->value[CP_COARSE] = 0.0f;
+        ed.snets_box->value[CP_COARSE] = 1.0f;     ed.dcon_box->value[CP_COARSE] = 0.0f;
+        ed.tex_planar_box->value[CP_COARSE] = 1.0f; ed.tex_tri_box->value[CP_COARSE] = 0.0f;
+        ed.tex1_box->value[CP_COARSE] = 1.0f;      ed.tex2_box->value[CP_COARSE] = 0.0f;
+        /* click TEX 2 (a real press/release through the hit test) */
+        {
+            const int cx = (ed.tex2_box->bounds.l + ed.tex2_box->bounds.r) / 2;
+            const int cy = (ed.tex2_box->bounds.t + ed.tex2_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+        }
+        CHECK(ed.tex2_box->value[CP_COARSE] > 0.5f && ed.tex1_box->value[CP_COARSE] < 0.5f,
+              "clicking TEX 2 selects it and clears TEX 1 (same group 4)");
+        CHECK(ed.tex_planar_box->value[CP_COARSE] > 0.5f && ed.tex_tri_box->value[CP_COARSE] < 0.5f,
+              "clicking a TEX radio leaves the mapping group 3 untouched (PLANAR still on)");
+        CHECK(ed.add_box->value[CP_COARSE] > 0.5f && ed.sub_box->value[CP_COARSE] < 0.5f &&
+              ed.snets_box->value[CP_COARSE] > 0.5f,
+              "clicking a TEX radio leaves groups 1/2 untouched (ADD, SNETS still on)");
+        /* click TRIPLANAR (group 3) */
+        {
+            const int cx = (ed.tex_tri_box->bounds.l + ed.tex_tri_box->bounds.r) / 2;
+            const int cy = (ed.tex_tri_box->bounds.t + ed.tex_tri_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+        }
+        CHECK(ed.tex_tri_box->value[CP_COARSE] > 0.5f && ed.tex_planar_box->value[CP_COARSE] < 0.5f,
+              "clicking TRIPLANAR flips the mapping group 3");
+        CHECK(ed.tex2_box->value[CP_COARSE] > 0.5f,
+              "clicking a mapping radio leaves the TEX group 4 untouched (TEX 2 still on)");
+        /* click SUB (group 1) */
+        {
+            const int cx = (ed.sub_box->bounds.l + ed.sub_box->bounds.r) / 2;
+            const int cy = (ed.sub_box->bounds.t + ed.sub_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+        }
+        CHECK(ed.sub_box->value[CP_COARSE] > 0.5f && ed.add_box->value[CP_COARSE] < 0.5f,
+              "clicking SUB flips group 1");
+        CHECK(ed.tex2_box->value[CP_COARSE] > 0.5f && ed.tex_tri_box->value[CP_COARSE] > 0.5f &&
+              ed.snets_box->value[CP_COARSE] > 0.5f,
+              "clicking SUB leaves groups 2/3/4 untouched");
+        /* restore defaults */
+        ed.add_box->value[CP_COARSE] = 1.0f;       ed.sub_box->value[CP_COARSE] = 0.0f;
+        ed.tex_planar_box->value[CP_COARSE] = 1.0f; ed.tex_tri_box->value[CP_COARSE] = 0.0f;
+        ed.tex1_box->value[CP_COARSE] = 1.0f;      ed.tex2_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
+    }
+
     /* TEX radio grid (group 4, texture widget rows 1..2, 2x8 caption-less
      * radios): TEX 2 on -> the brush stamps material/texture index 2 into the
      * field, and the extracted net carries it per quad (the quad's material
@@ -3924,6 +3980,41 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ext->mode == (vmode0 + 1) % VP_MODE_LIMIT,
               "VIEW release does not cycle again (%d)", ext->mode);
         editor_set_view_mode(&ed, vmode0);
+    }
+
+    /* panels are undraggable: no panel carrier carries MOVEABLE, and a press on
+     * a panel's bare frame + mouse motion must NOT start a node drag.
+     * field_hit_test_drag gates ST_NODE on MOVEABLE — without the gate the
+     * carrier's drag handler moved the panel bounds mid-drag (the carrier then
+     * painted at the new rect while the SN stamp still showed the old one:
+     * duplicated panels, dirty view). */
+    {
+        const Node* panels[4] = { ed.stats_node, ed.toolbar_node, ed.mesh_node, ed.texture_node };
+        for (int p = 0; p < 4; ++p) {
+            Node* pn = (Node*)panels[p];
+            CHECK(pn && pn->visible, "panel %d exists and is visible for the drag test", p);
+            if (!pn || !pn->visible) continue;
+            CHECK(!(pn->at[0].flags & MOVEABLE), "panel %d carrier is not MOVEABLE", p);
+            const ltrb32u ob = pn->at[0].bounds;
+            const int px = (int)ob.r - 2, py = (int)ob.b - 2;
+            editor_press(&ed, px, py, LMB, 0);
+            CHECK(ed.field->pressed == &pn->at[0] && !ed.field->drag,
+                  "panel %d bare-frame press: carrier pressed, drag flag NOT set", p);
+            for (int i = 1; i <= 8; ++i)
+                editor_cursor_at(&ed, px + i * 16, py + i * 8);
+            ltrb32u mb = pn->at[0].bounds;
+            CHECK(!ed.field->drag &&
+                  mb.l == ob.l && mb.t == ob.t && mb.r == ob.r && mb.b == ob.b,
+                  "panel %d: dragging across the screen does not move it mid-drag "
+                  "(l=%d t=%d r=%d b=%d want l=%d t=%d r=%d b=%d)",
+                  p, (int)mb.l, (int)mb.t, (int)mb.r, (int)mb.b,
+                  (int)ob.l, (int)ob.t, (int)ob.r, (int)ob.b);
+            editor_release(&ed, px + 128, py + 64, LMB);
+            mb = pn->at[0].bounds;
+            CHECK(mb.l == ob.l && mb.t == ob.t && mb.r == ob.r && mb.b == ob.b,
+                  "panel %d did not move after release (l=%d t=%d r=%d b=%d)",
+                  p, (int)mb.l, (int)mb.t, (int)mb.r, (int)mb.b);
+        }
     }
 
     /* stencil consistency: inside a visible panel's rect the SC stencil is
