@@ -176,11 +176,31 @@ static const char editor_icon_graph_svg[] = {
     #embed "../assets/ui/icons/graph.svg"
     , 0
 };
+static const char editor_icon_droplet_svg[] = {
+    #embed "../assets/ui/icons/droplet.svg"
+    , 0
+};
+static const char editor_icon_stack_push_svg[] = {
+    #embed "../assets/ui/icons/stack-push.svg"
+    , 0
+};
+static const char editor_icon_circle_svg[] = {
+    #embed "../assets/ui/icons/circle.svg"
+    , 0
+};
+static const char editor_icon_square_svg[] = {
+    #embed "../assets/ui/icons/square.svg"
+    , 0
+};
 static const struct { const char* name; const char* data; } editor_icons_svg[] = {
     { "pencil",       editor_icon_pencil_svg       },
     { "chart-candle", editor_icon_chart_candle_svg },
     { "background",   editor_icon_background_svg   },
     { "graph",        editor_icon_graph_svg        },
+    { "droplet",      editor_icon_droplet_svg      },
+    { "stack-push",   editor_icon_stack_push_svg   },
+    { "circle",       editor_icon_circle_svg       },
+    { "square",       editor_icon_square_svg       },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -218,6 +238,10 @@ typedef struct {
     Entity*     fps_box;
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
+    Entity*     freeze_box;                ///< FREEZE toggle (brush widget, stack-push icon): 1-layer brush stamps
+    bool        brush_freeze;              ///< FREEZE state: ADD/SUB stamp only a 1-voxel-thick layer (XY radius unchanged)
+    Entity*     shape_circle_box, *shape_square_box;  ///< SHAPE radio group 5 (circle/square icons)
+    bool        brush_round;               ///< SHAPE state: true = circular footprint (ball/disc), false = square (cube/slab)
     Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
     Entity*     texture_box;               ///< TEXTURE toggle checkbox
     Entity*     tex_planar_box;            ///< PLANAR mapping radio (texture widget)
@@ -225,6 +249,9 @@ typedef struct {
     Entity*     blend_box;                 ///< BLEND toggle (texture widget): smooth 1/2 texture border
     Entity*     blend_slider;              ///< BLEND width slider: blend radius in cells
     Entity*     tex1_box, *tex2_box;      ///< TEX grid slots 1/2 (texture widget, radio group 4): texture index the brush stamps
+    Entity*     tex_box[EDITOR_TEX_MAX + 1];  ///< TEX grid slots 1..EDITOR_TEX_MAX by index (tex_box[1] == tex1_box, …)
+    Entity*     fill_btn;                 ///< FILL sprite button (droplet icon, texture widget): 1-cell layer of the selected TEX on top of the terrain
+    bool        fill_btn_was;
     bool        textured;                  ///< TEXTURE checkbox state
     int         tex_mode;                   ///< uv mapping: 0 planar, 1 triplanar
     bool        tex_blend_on;              ///< BLEND toggle state
@@ -388,7 +415,7 @@ static SwTex editor_sw_tex(const Editor* restrict ed) {
         t.inv_h = ey > 0.5f ? 1.0f / ey : 0.05f;
         t.inv_z = ez > 0.5f ? 1.0f / ez : 0.05f;
         t.mode = ed->tex_mode;
-        t.blend = ed->tex_blend_on ? 1 : 0;   /* smooth the slot-1/slot-2 border by vertex tw */
+        t.blend = ed->tex_blend_on ? 1 : 0;   /* smooth the material border: mix slot(mat) with slot(nmat) by vertex tw */
     }
     return t;
 }
@@ -520,6 +547,9 @@ static void editor_read_tuning(Editor* restrict ed) {
  *        the handles the host drives directly.
  */
 static void editor_sidebar_attach_sprite(Editor* restrict ed);   /* defined with the polls below */
+static void editor_fill_attach_sprite(Editor* restrict ed);      /* droplet icon on the texture widget's FILL button */
+static void editor_freeze_attach_sprite(Editor* restrict ed);    /* stack-push icon on the brush widget's FREEZE toggle */
+static void editor_shape_attach_sprite(Editor* restrict ed);     /* circle/square icons on the SHAPE radios */
 
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     LOOM_ERR("[editor] build_ui: field\n");
@@ -583,6 +613,14 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->sub_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sub-uid"));
     ed->tex1_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex1-uid"));
     ed->tex2_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex2-uid"));
+    for (int n = 1; n <= EDITOR_TEX_MAX; ++n) {
+        char name[32];
+        snprintf(name, sizeof name, "editor-tex%d-uid", n);
+        ed->tex_box[n] = field_find_entity_by_id(f, editor_s7_uid(ed, name));
+    }
+    ed->tex_box[1] = ed->tex1_box;
+    ed->tex_box[2] = ed->tex2_box;
+    ed->fill_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fill-uid"));
     ed->snets_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-snets-uid"));
     ed->dcon_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-dcon-uid"));
     ed->texture_box   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-texture-uid"));
@@ -591,6 +629,9 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->blend_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-blend-uid"));
     ed->blend_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-tex-blendw-uid"));
     ed->brush_slider  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-brush-uid"));
+    ed->freeze_box    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-freeze-uid"));
+    ed->shape_circle_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-shape-circle-uid"));
+    ed->shape_square_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-shape-square-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
@@ -633,11 +674,13 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->mesh_node || !ed->texture_node ||
         !ed->sidebar_tb || !ed->sidebar_mesh || !ed->sidebar_tex || !ed->sidebar_stats ||
         !ed->viewport || !ed->fps_box || !ed->stats_box ||
-        !ed->add_box || !ed->sub_box || !ed->tex1_box || !ed->tex2_box ||
+        !ed->add_box || !ed->sub_box || !ed->tex1_box || !ed->tex2_box || !ed->fill_btn ||
+        !ed->tex_box[3] || !ed->tex_box[4] || !ed->tex_box[5] || !ed->tex_box[6] ||
         !ed->snets_box || !ed->dcon_box ||
         !ed->texture_box || !ed->tex_planar_box || !ed->tex_tri_box ||
         !ed->blend_box || !ed->blend_slider ||
-        !ed->brush_slider || !ed->norm_slider ||
+        !ed->brush_slider || !ed->norm_slider || !ed->freeze_box ||
+        !ed->shape_circle_box || !ed->shape_square_box ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_sizex || !ed->tg_sizey ||
@@ -647,6 +690,12 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
 
     /* attach the brush-glyph sprite to the sidebar's sprite checkbox */
     editor_sidebar_attach_sprite(ed);
+    /* attach the droplet icon to the texture widget's FILL button */
+    editor_fill_attach_sprite(ed);
+    /* attach the stack-push icon to the brush widget's FREEZE toggle */
+    editor_freeze_attach_sprite(ed);
+    /* attach the circle/square icons to the SHAPE radios */
+    editor_shape_attach_sprite(ed);
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -821,6 +870,42 @@ static void editor_clear_world(Editor* restrict ed) {
     LOOM_ERR("[editor] CLEAR: volume empty\n");
 }
 
+/** @brief FILL button (texture widget, droplet icon): stamp a 1-cell-thick
+ *  layer of the SELECTED texture index (the TEX radio's brush_material) on
+ *  top of the existing terrain — one new solid cell directly above the
+ *  topmost solid cell of every non-empty column. Empty columns and columns
+ *  already touching the workspace ceiling are skipped. The brush box stamps
+ *  exact SDF distances in its neighbourhood and marks the dirty region, so
+ *  the surface between the new layer and the air/sides is real iso-zero,
+ *  not a flag flip. */
+static void editor_fill_layer(Editor* restrict ed) {
+    SField* restrict f = &ed->world;
+    const uint8_t mat = (uint8_t)ed->brush_material;
+    uint64_t stamped = 0;
+    uint32_t cols = 0;
+    { LOOM_ZONE("editor:fill_layer");
+    for (int32_t y = f->bmin.y; y < f->bmax.y; ++y)
+        for (int32_t x = f->bmin.x; x < f->bmax.x; ++x) {
+            int32_t top = -1;   /* topmost solid cell of the column */
+            for (int32_t z = f->bmax.z - 1; z >= f->bmin.z; --z)
+                if (sfield_get_sdf(f, x, y, z) < 0.0f) { top = z; break; }
+            if (top < 0) continue;               /* empty column: no terrain */
+            if (top + 1 >= f->bmax.z) continue;  /* no room above */
+            /* box centred on the target cell's centre (x+0.5, y+0.5, top+1.5)
+             * with half-extents just over 0.5 claims EXACTLY that one cell
+             * (d < 0) and writes exact distances to its neighbours (d > 0),
+             * leaving the existing top cell untouched */
+            stamped += sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                                          (float)(top + 1) + 0.5f,
+                                          0.51f, 0.51f, 0.51f, 0.0f, mat, SFIELD_UNION);
+            ++cols;
+        }
+    LOOM_ZONE_END(); }
+    ed->field->repaint = true;
+    LOOM_ERR("[editor] FILL: 1-cell layer of texture %u above the terrain — %u columns, %llu cells changed\n",
+             mat, cols, (unsigned long long)stamped);
+}
+
 /** @brief Ensure the per-chunk mesh array covers the volume's chunks. */
 static void editor_meshes_sync(Editor* restrict ed) {
     if (ed->mesh_cap < ed->world.chunk_count) {
@@ -923,12 +1008,34 @@ static void editor_remesh_frame(Editor* restrict ed, bool busy) {
 
 /* --- editing --------------------------------------------------------------------- */
 
-/** @brief Apply the current brush at a world point (press or drag step). */
+/** @brief Apply the current brush at a world point (press or drag step).
+ *  FREEZE on: stamp a 1-voxel-thick layer instead of a ball — z snapped to
+ *  the nearest cell centre, hz = 0.5 so exactly one z-layer is claimed per
+ *  column (two adjacent cell centres are 1.0 apart, both can't be within
+ *  0.5); the BRUSH slider still sets the XY radius. SHAPE: circle -> round
+ *  footprint (sphere, or a true flat cylinder disc when frozen); square ->
+ *  box footprint (cube / 1-layer slab). */
 static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z) {
     LOOM_ZONE("brush");
     const SFCoord c = { (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z) };
-    sfield_brush_sphere(&ed->world, c, ed->brush_radius,
-                        ed->brush_material, ed->brush_op);
+    if (ed->brush_freeze) {
+        const float cz = (float)c.z + 0.5f;   /* snap to the cell centre: exactly one z-layer */
+        if (ed->brush_round)
+            /* circle: true flat cylinder — 1 z-layer, circular xy footprint */
+            sfield_brush_disc_f(&ed->world, x, y, cz, ed->brush_radius,
+                                ed->brush_material, ed->brush_op);
+        else
+            /* square: 1-layer slab */
+            sfield_brush_box_f(&ed->world, x, y, cz,
+                               ed->brush_radius, ed->brush_radius, 0.5f, 0.0f,
+                               ed->brush_material, ed->brush_op);
+    } else if (ed->brush_round) {
+        sfield_brush_sphere(&ed->world, c, ed->brush_radius,
+                            ed->brush_material, ed->brush_op);
+    } else {
+        sfield_brush_box(&ed->world, c, ed->brush_radius, ed->brush_radius,
+                         ed->brush_radius, 0.0f, ed->brush_material, ed->brush_op);
+    }
     /* keep the SDF slice following the sculpt height for the debug view —
      * but ONLY while the SDF view is active; in other modes the slice stays
      * where the user left it (mouse wheel scrolls it in SDF mode) */
@@ -1114,6 +1221,15 @@ static void editor_set_texture(Editor* restrict ed, bool on) {
 static Sprite g_sidebar_spr[4];                 ///< toggle sprites: pencil/chart-candle/background/graph
 static bool   g_sidebar_spr_ok[4];
 static bool   g_sidebar_spr_icon[4];            ///< true when an icon glyph was used
+static Sprite g_fill_spr;                       ///< FILL button sprite (droplet icon, texture widget)
+static bool   g_fill_spr_ok;
+static bool   g_fill_spr_icon;                  ///< true when the droplet glyph was used
+static Sprite g_freeze_spr;                     ///< FREEZE toggle sprite (stack-push icon, brush widget)
+static bool   g_freeze_spr_ok;
+static bool   g_freeze_spr_icon;                ///< true when the stack-push glyph was used
+static Sprite g_shape_spr[2];                   ///< SHAPE radio sprites (circle / square icons, brush widget)
+static bool   g_shape_spr_ok[2];
+static bool   g_shape_spr_icon[2];
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
  *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG twin
@@ -1268,6 +1384,95 @@ static void editor_sidebar_free_sprite(void) {
         g_sidebar_spr_ok[i] = false;
         g_sidebar_spr_icon[i] = false;
     }
+    if (g_fill_spr_ok) {
+        for (uint32_t f = 0; f < g_fill_spr.nframes; ++f)
+            field_frame_flush(&g_fill_spr.data[f]);
+        free(g_fill_spr.data);
+        g_fill_spr.data = nullptr;
+        g_fill_spr_ok = false;
+        g_fill_spr_icon = false;
+    }
+    if (g_freeze_spr_ok) {
+        for (uint32_t f = 0; f < g_freeze_spr.nframes; ++f)
+            field_frame_flush(&g_freeze_spr.data[f]);
+        free(g_freeze_spr.data);
+        g_freeze_spr.data = nullptr;
+        g_freeze_spr_ok = false;
+        g_freeze_spr_icon = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!g_shape_spr_ok[i]) continue;
+        for (uint32_t f = 0; f < g_shape_spr[i].nframes; ++f)
+            field_frame_flush(&g_shape_spr[i].data[f]);
+        free(g_shape_spr[i].data);
+        g_shape_spr[i].data = nullptr;
+        g_shape_spr_ok[i] = false;
+        g_shape_spr_icon[i] = false;
+    }
+}
+
+/** @brief Attach the circle/square icon sprites to the brush widget's SHAPE
+ *  radio pair (ST_SPRITE_CHECKBOX + RADIO, row 3) — same 2-frame sprite as the
+ *  sidebar toggles: frame 0 = off (dim glyph), frame 1 = selected. */
+static void editor_shape_attach_sprite(Editor* restrict ed) {
+    if (g_shape_spr_ok[0] || !ed->shape_circle_box) return;
+    const struct { Entity* box; const char* icon; } icons[2] = {
+        { ed->shape_circle_box, "circle" },
+        { ed->shape_square_box, "square" },
+    };
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    for (int i = 0; i < 2; ++i) {
+        if (!icons[i].box) continue;
+        const uint32_t bw = icons[i].box->width, bh = icons[i].box->height;
+        const uint32_t btn = bw < bh ? bw : bh;
+        const uint32_t side = btn >= 2 ? btn - 2 : btn;   /* icon = button - 2 px, centred on draw */
+        char rel[128];
+        snprintf(rel, sizeof rel, "assets/ui/icons/%s.png", icons[i].icon);
+        editor_sidebar_build_sprite(&g_shape_spr[i], &g_shape_spr_icon[i],
+                                    rel, side, tint_off, (uint32_t)GRAY);
+        ((Checkbox*)icons[i].box->extension)->sprite = &g_shape_spr[i];
+        icons[i].box->repaint = true;
+        g_shape_spr_ok[i] = true;
+    }
+}
+
+/** @brief Attach the stack-push-icon sprite to the brush widget's FREEZE toggle
+ *  (ST_SPRITE_CHECKBOX, right end of the ADD/SUB rows) — same 2-frame sprite
+ *  as the sidebar toggles: frame 0 = off (dim glyph), frame 1 = on. */
+static void editor_freeze_attach_sprite(Editor* restrict ed) {
+    if (g_freeze_spr_ok || !ed->freeze_box) return;
+    const uint32_t bw = ed->freeze_box->width, bh = ed->freeze_box->height;
+    const uint32_t btn = bw < bh ? bw : bh;
+    const uint32_t side = btn >= 2 ? btn - 2 : btn;   /* icon = button - 2 px, centred on draw */
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    editor_sidebar_build_sprite(&g_freeze_spr, &g_freeze_spr_icon,
+                                "assets/ui/icons/stack-push.png", side, tint_off, (uint32_t)GRAY);
+    ((Checkbox*)ed->freeze_box->extension)->sprite = &g_freeze_spr;
+    ed->freeze_box->repaint = true;
+    g_freeze_spr_ok = true;
+}
+
+/** @brief Attach the droplet-icon sprite to the texture widget's FILL button
+ *  (ST_SPRITE_BUTTON, right end of row 0). Same 2-frame button-face sprite as
+ *  the sidebar toggles — frame 0 = unpressed (dim glyph), frame 1 = pressed —
+ *  built by editor_sidebar_build_sprite from the embedded droplet.svg. The
+ *  sprite is (button − 2) px and the core draws it centred in the widget. */
+static void editor_fill_attach_sprite(Editor* restrict ed) {
+    if (g_fill_spr_ok || !ed->fill_btn) return;
+    /* icon = button - 2 px, centred on draw; the button is a square the side
+     * of the TEX grid's height (tx-grid-side in texture.scm) */
+    const uint32_t bw = ed->fill_btn->width, bh = ed->fill_btn->height;
+    const uint32_t btn = bw < bh ? bw : bh;
+    const uint32_t side = btn >= 2 ? btn - 2 : btn;
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    editor_sidebar_build_sprite(&g_fill_spr, &g_fill_spr_icon,
+                                "assets/ui/icons/droplet.png", side, tint_off, (uint32_t)GRAY);
+    ((SpriteButton*)ed->fill_btn->extension)->sprite = &g_fill_spr;
+    ed->fill_btn->repaint = true;
+    g_fill_spr_ok = true;
 }
 
 /** @brief Sidebar strip poll: each toggle checkbox shows/hides its left-docked
@@ -1303,6 +1508,12 @@ static void editor_poll_sidebar(Editor* restrict ed) {
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
+    /* FREEZE toggle (stack-push icon): plain flip, no edge — when ON the
+     * brush stamps only a 1-voxel-thick layer (editor_apply_brush_at) */
+    if (ed->freeze_box)
+        ed->brush_freeze = ed->freeze_box->value[CP_COARSE] > 0.5f;
+    /* SHAPE radio group 5 (circle default / square): the brush footprint */
+    ed->brush_round = !(ed->shape_square_box && ed->shape_square_box->value[CP_COARSE] > 0.5f);
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
@@ -1321,11 +1532,24 @@ static void editor_poll_texture(Editor* restrict ed) {
         if (on != ed->textured) editor_set_texture(ed, on);
     }
     /* TEX radio grid (group 4, rows 1..2): the texture index the brush
-     * stamps as the cells' material id — net parts drawn with 1 render with
-     * 1.png, with 2 with 2.png. Only slots 1/2 exist as live radios (the
-     * other 14 grid placeholders are TRANSPARENT and cannot be set). */
-    if (ed->tex2_box && ed->tex2_box->value[CP_COARSE] > 0.5f) ed->brush_material = 2;
-    else if (ed->tex1_box && ed->tex1_box->value[CP_COARSE] > 0.5f) ed->brush_material = 1;
+     * stamps as the cells' material id — net parts drawn with n render with
+     * n.png (assets/<n>.png), n = 1..EDITOR_TEX_MAX. The other grid slots
+     * are TRANSPARENT placeholders and cannot be set. */
+    ed->brush_material = 1;
+    for (int n = EDITOR_TEX_MAX; n >= 1; --n)
+        if (ed->tex_box[n] && ed->tex_box[n]->value[CP_COARSE] > 0.5f) {
+            ed->brush_material = n;
+            break;
+        }
+    /* FILL button (droplet icon): rising edge stamps a 1-cell layer of the
+     * selected TEX index above the existing terrain (the core's momentary
+     * toggles on press AND back on release — fire once per click) */
+    if (ed->fill_btn) {
+        const bool down = ed->fill_btn->value[CP_COARSE] > 0.5f;
+        if (down && !ed->fill_btn_was)
+            editor_fill_layer(ed);
+        ed->fill_btn_was = down;
+    }
     /* mapping radio (group 3): PLANAR (default) / TRIPLANAR */
     const int want = (ed->tex_tri_box && ed->tex_tri_box->value[CP_COARSE] > 0.5f) ? 1 : 0;
     if (want != ed->tex_mode) {
@@ -3074,6 +3298,13 @@ static uint64_t editor_mesh_hash(const SNMesh* restrict m) {
  *        live in tests/test_mesh.c (the loom-tests target).
  * @return 0 when all checks pass, 1 otherwise.
  */
+/** @brief True when the world column (x,y) has any solid cell (test helper). */
+static bool editor_col_solid(const Editor* restrict ed, int32_t x, int32_t y) {
+    for (int32_t z = ed->world.bmin.z; z < ed->world.bmax.z; ++z)
+        if (sfield_get_sdf(&ed->world, x, y, z) < 0.0f) return true;
+    return false;
+}
+
 static int editor_headless(uint32_t w, uint32_t h) {
     int rc = 0;
     Editor ed;
@@ -3263,19 +3494,23 @@ static int editor_headless(uint32_t w, uint32_t h) {
     }
 
     /* tuning table actually drove the host values; texture-index materials 1
-     * and 2 share one neutral grey albedo so the per-slot texture (1.png /
-     * 2.png) is not tinted differently per material */
+     * ..6 share one neutral grey albedo so the per-slot texture (n.png) is
+     * not tinted differently per material */
     CHECK(fabsf(ed.materials[1].r - 0.75f) < 0.01f && ed.light.ambient > 0.2f,
           "tuning.scm drove materials + light (mat1 r=%.2f amb=%.2f)",
           ed.materials[1].r, ed.light.ambient);
-    CHECK(fabsf(ed.materials[1].r - ed.materials[2].r) < 1e-6f &&
-          fabsf(ed.materials[1].g - ed.materials[2].g) < 1e-6f &&
-          fabsf(ed.materials[1].b - ed.materials[2].b) < 1e-6f &&
-          fabsf(ed.materials[1].r - ed.materials[1].g) < 1e-6f &&
-          fabsf(ed.materials[1].g - ed.materials[1].b) < 1e-6f,
-          "materials 1 and 2 are the same grey (mat1 %.2f %.2f %.2f, mat2 %.2f %.2f %.2f)",
-          ed.materials[1].r, ed.materials[1].g, ed.materials[1].b,
-          ed.materials[2].r, ed.materials[2].g, ed.materials[2].b);
+    {
+        bool all_grey = true;
+        for (int n = 1; n <= EDITOR_TEX_MAX && all_grey; ++n)
+            if (fabsf(ed.materials[n].r - ed.materials[1].r) > 1e-6f ||
+                fabsf(ed.materials[n].g - ed.materials[1].g) > 1e-6f ||
+                fabsf(ed.materials[n].b - ed.materials[1].b) > 1e-6f ||
+                fabsf(ed.materials[n].r - ed.materials[n].g) > 1e-6f ||
+                fabsf(ed.materials[n].g - ed.materials[n].b) > 1e-6f)
+                all_grey = false;
+        CHECK(all_grey, "materials 1..%d are the same grey (mat1 %.2f %.2f %.2f)",
+              EDITOR_TEX_MAX, ed.materials[1].r, ed.materials[1].g, ed.materials[1].b);
+    }
 
     /* palette.scm is the single source of truth for UI colours: every define
      * must read back, and the field library's built-in palette enum (which it
@@ -3517,6 +3752,252 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_poll_toolbar(&ed); editor_poll_mesh(&ed); editor_poll_texture(&ed);
     }
 
+    /* FREEZE toggle (brush widget, stack-push sprite, right end of rows 1..2):
+     * ON -> ADD/SUB stamp only a 1-voxel-thick layer per column; the BRUSH
+     * slider still sets the XY radius */
+    {
+        CHECK(ed.freeze_box && ed.freeze_box->type == ST_SPRITE_CHECKBOX &&
+              ed.freeze_box->parent == ed.toolbar_node,
+              "FREEZE toggle exists: ST_SPRITE_CHECKBOX in the brush widget");
+        {
+            const Node* bn = ed.toolbar_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const uint32_t chk = editor_s7_uid(&ed, "ui-check");
+            const int32_t side = (int32_t)(2 * chk + gap);
+            CHECK(ed.freeze_box->bounds.r - bn->at[0].bounds.r == -(int32_t)pad &&
+                  ed.freeze_box->bounds.t - bn->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+                  (int32_t)ed.freeze_box->width == side && (int32_t)ed.freeze_box->height == side,
+                  "FREEZE toggle is a %d px square at the right end of rows 1..2", side);
+        }
+        CHECK(((Checkbox*)ed.freeze_box->extension)->sprite != nullptr,
+              "FREEZE toggle has its stack-push sprite attached");
+        CHECK(!ed.brush_freeze, "FREEZE off by default");
+        {
+            const int cx = (ed.freeze_box->bounds.l + ed.freeze_box->bounds.r) / 2;
+            const int cy = (ed.freeze_box->bounds.t + ed.freeze_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(ed.brush_freeze, "clicking FREEZE toggles it ON");
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(!ed.brush_freeze, "and back OFF");
+        }
+
+        /* ADD on an empty world: freeze ON stamps exactly 1 z-layer per column,
+         * XY extent follows the radius; freeze OFF stamps a ball */
+        {
+            ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+            editor_set_slider(ed.brush_slider, 3.0f);
+            editor_poll_toolbar(&ed);   /* drives brush_op + brush_radius from the controls */
+            CHECK(ed.brush_op == SFIELD_UNION && fabsf(ed.brush_radius - 3.0f) < 1e-4f,
+                  "ADD + radius 3.0 driven through the controls");
+            int32_t maxh = 0;
+            uint32_t cols = 0;
+            bool col_2_0 = false, col_4_0 = false;
+            ed.freeze_box->value[CP_COARSE] = 1.0f;   /* drive the checkbox, poll reads it */
+            editor_poll_toolbar(&ed);
+            CHECK(ed.brush_freeze, "FREEZE checkbox ON -> brush_freeze flag set");
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x; ++x) {
+                    int32_t h = 0;
+                    for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                        if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f) ++h;
+                    if (h > 0) ++cols;
+                    if (h > maxh) maxh = h;
+                    if (x == 2 && y == 0) col_2_0 = h > 0;
+                    if (x == 4 && y == 0) col_4_0 = h > 0;
+                }
+            CHECK(maxh == 1 && cols > 0,
+                  "FREEZE on: ADD stamps exactly 1 z-layer per column (maxh=%d over %u cols)",
+                  maxh, cols);
+            CHECK(col_2_0 && !col_4_0,
+                  "FREEZE on: XY radius still follows the BRUSH slider (col x=2 in, x=4 out)");
+
+            ed.freeze_box->value[CP_COARSE] = 0.0f;
+            editor_poll_toolbar(&ed);
+            CHECK(!ed.brush_freeze, "FREEZE checkbox OFF -> flag cleared");
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            maxh = 0;
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x; ++x) {
+                    int32_t h = 0;
+                    for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                        if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f) ++h;
+                    if (h > maxh) maxh = h;
+                }
+            CHECK(maxh > 1, "FREEZE off: the same stamp is a ball (maxh=%d)", maxh);
+
+            /* SUB with freeze removes exactly ONE layer from a column */
+            sfield_clear(&ed.world);
+            sfield_brush_box(&ed.world, (SFCoord){ 0, 0, 6 }, 5.0f, 5.0f, 2.5f, 0.0f, 1, SFIELD_UNION);
+            int32_t h0 = 0;
+            for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                if (sfield_get_sdf(&ed.world, 0, 0, z) < 0.0f) ++h0;
+            ed.add_box->value[CP_COARSE] = 0.0f; ed.sub_box->value[CP_COARSE] = 1.0f;
+            ed.freeze_box->value[CP_COARSE] = 1.0f;
+            editor_poll_toolbar(&ed);
+            CHECK(ed.brush_op == SFIELD_SUBTRACT, "SUB driven through the radio");
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 7.0f);   /* top layer of the slab */
+            int32_t h1 = 0;
+            for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                if (sfield_get_sdf(&ed.world, 0, 0, z) < 0.0f) ++h1;
+            CHECK(h1 == h0 - 1,
+                  "FREEZE on: SUB removes exactly 1 layer (col height %d -> %d)", h0, h1);
+            ed.freeze_box->value[CP_COARSE] = 0.0f;
+            editor_poll_toolbar(&ed);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 7.0f);
+            int32_t h2 = 0;
+            for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                if (sfield_get_sdf(&ed.world, 0, 0, z) < 0.0f) ++h2;
+            CHECK(h2 < h1, "FREEZE off: SUB carves deeper (col height -> %d)", h2);
+        }
+
+        /* restore the demo scene for the remaining checks */
+        ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+        ed.freeze_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored after the FREEZE test (%llu tris)",
+              (unsigned long long)ed.tri_count);
+    }
+
+    /* SHAPE radios (brush widget row 3, circle/square icon sprites, group 5):
+     * circle = round footprint (ball, or flat disc when frozen), square =
+     * box footprint (cube / 1-layer slab) */
+    {
+        CHECK(ed.shape_circle_box && ed.shape_square_box &&
+              ed.shape_circle_box->type == ST_SPRITE_CHECKBOX &&
+              ed.shape_square_box->type == ST_SPRITE_CHECKBOX &&
+              ed.shape_circle_box->parent == ed.toolbar_node,
+              "SHAPE radios exist: sprite checkboxes in the brush widget");
+        {
+            const Node* bn = ed.toolbar_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const uint32_t chk = editor_s7_uid(&ed, "ui-check");
+            const int32_t side = (int32_t)(2 * chk + gap);   /* same 24 px as the FREEZE (stack-push) square */
+            CHECK(ed.shape_circle_box->bounds.t - bn->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+                  (int32_t)ed.shape_circle_box->width == side &&
+                  (int32_t)ed.shape_circle_box->height == side &&
+                  (int32_t)ed.shape_square_box->width == side,
+                  "SHAPE radios are %d px squares on rows 1..2 (same size as FREEZE)", side);
+            CHECK(ed.shape_circle_box->bounds.l < ed.shape_square_box->bounds.l &&
+                  ed.shape_square_box->bounds.l < ed.freeze_box->bounds.l &&
+                  ed.freeze_box->bounds.r - bn->at[0].bounds.r == -(int32_t)pad &&
+                  ed.shape_square_box->bounds.l + side + (int32_t)gap == ed.freeze_box->bounds.l &&
+                  ed.shape_circle_box->bounds.l + side + (int32_t)gap == ed.shape_square_box->bounds.l,
+                  "SHAPE radios placed before the FREEZE square (circle, square, freeze left-to-right)");
+            CHECK((ed.shape_circle_box->flags & RADIO) && (ed.shape_square_box->flags & RADIO) &&
+                  ((Checkbox*)ed.shape_circle_box->extension)->radio_id == 5 &&
+                  ((Checkbox*)ed.shape_square_box->extension)->radio_id == 5,
+                  "both SHAPE radios are RADIO group 5");
+            CHECK(((Checkbox*)ed.shape_circle_box->extension)->sprite != nullptr &&
+                  ((Checkbox*)ed.shape_square_box->extension)->sprite != nullptr,
+                  "both SHAPE radios have their icon sprites attached");
+        }
+        editor_poll_toolbar(&ed);
+        CHECK(ed.brush_round, "SHAPE defaults to circle (brush_round=true)");
+        /* click SQUARE: group-5 exclusivity must clear CIRCLE */
+        {
+            const int cx = (ed.shape_square_box->bounds.l + ed.shape_square_box->bounds.r) / 2;
+            const int cy = (ed.shape_square_box->bounds.t + ed.shape_square_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(!ed.brush_round && ed.shape_square_box->value[CP_COARSE] > 0.5f &&
+                  ed.shape_circle_box->value[CP_COARSE] < 0.5f,
+                  "clicking SQUARE selects it and clears CIRCLE (group 5), brush_round=false");
+            const int kx = (ed.shape_circle_box->bounds.l + ed.shape_circle_box->bounds.r) / 2;
+            const int ky = (ed.shape_circle_box->bounds.t + ed.shape_circle_box->bounds.b) / 2;
+            editor_press(&ed, kx, ky, LMB, 0);
+            editor_release(&ed, kx, ky, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(ed.brush_round && ed.shape_circle_box->value[CP_COARSE] > 0.5f &&
+                  ed.shape_square_box->value[CP_COARSE] < 0.5f,
+                  "clicking CIRCLE switches back (group 5)");
+        }
+
+        /* footprint: non-freeze, radius 3 at (0,0,6) — square (cube) claims the
+         * corner column (2,2), circle (ball) leaves it empty */
+        {
+            ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+            ed.freeze_box->value[CP_COARSE] = 0.0f;
+            editor_set_slider(ed.brush_slider, 3.0f);
+            editor_poll_toolbar(&ed);
+#define COL_SOLID(X, Y) ({ int32_t zz, hh = 0;                 for (zz = ed.world.bmin.z; zz < ed.world.bmax.z; ++zz)                     if (sfield_get_sdf(&ed.world, (X), (Y), zz) < 0.0f) { hh = 1; break; } hh; })
+            ed.shape_square_box->value[CP_COARSE] = 1.0f;
+            ed.shape_circle_box->value[CP_COARSE] = 0.0f;
+            editor_poll_toolbar(&ed);
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            CHECK(editor_col_solid(&ed, 2, 2) && editor_col_solid(&ed, 2, 0),
+                  "SHAPE=square: ADD claims the box corner column (2,2)");
+            ed.shape_circle_box->value[CP_COARSE] = 1.0f;
+            ed.shape_square_box->value[CP_COARSE] = 0.0f;
+            editor_poll_toolbar(&ed);
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            CHECK(!editor_col_solid(&ed, 2, 2) && editor_col_solid(&ed, 2, 0),
+                  "SHAPE=circle: ADD leaves the corner (2,2) empty, keeps (2,0)");
+            /* freeze + square: still exactly 1 layer, corner claimed */
+            ed.shape_square_box->value[CP_COARSE] = 1.0f;
+            ed.shape_circle_box->value[CP_COARSE] = 0.0f;
+            ed.freeze_box->value[CP_COARSE] = 1.0f;
+            editor_poll_toolbar(&ed);
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            int32_t maxh = 0;
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x; ++x) {
+                    int32_t h = 0;
+                    for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                        if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f) ++h;
+                    if (h > maxh) maxh = h;
+                }
+            CHECK(maxh == 1 && editor_col_solid(&ed, 2, 2),
+                  "FREEZE+square: 1 layer thick AND corner column claimed (maxh=%d)", maxh);
+            /* freeze + circle: still 1 layer, but the corner is OUT (true disc) */
+            ed.shape_circle_box->value[CP_COARSE] = 1.0f;
+            ed.shape_square_box->value[CP_COARSE] = 0.0f;
+            editor_poll_toolbar(&ed);
+            sfield_clear(&ed.world);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            maxh = 0;
+            for (int32_t y = ed.world.bmin.y; y < ed.world.bmax.y; ++y)
+                for (int32_t x = ed.world.bmin.x; x < ed.world.bmax.x; ++x) {
+                    int32_t h = 0;
+                    for (int32_t z = ed.world.bmin.z; z < ed.world.bmax.z; ++z)
+                        if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f) ++h;
+                    if (h > maxh) maxh = h;
+                }
+            CHECK(maxh == 1 && !editor_col_solid(&ed, 2, 2) && editor_col_solid(&ed, 2, 0),
+                  "FREEZE+circle: 1 layer thick, corner (2,2) OUT, (2,0) in — a real disc (maxh=%d)",
+                  maxh);
+        }
+
+        /* restore the demo scene for the remaining checks */
+        ed.shape_circle_box->value[CP_COARSE] = 1.0f;
+        ed.shape_square_box->value[CP_COARSE] = 0.0f;
+        ed.freeze_box->value[CP_COARSE] = 0.0f;
+        ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored after the SHAPE test (%llu tris)",
+              (unsigned long long)ed.tri_count);
+    }
+
     /* TEX radio grid (group 4, texture widget rows 1..2, 2x8 caption-less
      * radios): TEX 2 on -> the brush stamps material/texture index 2 into the
      * field, and the extracted net carries it per quad (the quad's material
@@ -3551,7 +4032,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 const uint32_t uid = (mt << 24) | (pt << 8) | (6 + i);
                 Entity* e = field_find_entity_by_id(ed.field, uid);
                 if (!e) { all16 = false; break; }
-                const bool want_transp = i >= 2;
+                const bool want_transp = i >= 6;   /* slots 1..6 live, 7..16 placeholders */
                 if (!(e->flags & RADIO) || ((e->flags & TRANSPARENT) != 0) != want_transp)
                     placeholders_ok = false;
                 if (i == 8 && xn)
@@ -3561,12 +4042,23 @@ static int editor_headless(uint32_t w, uint32_t h) {
             }
             CHECK(all16, "all 16 TEX grid radios exist (pt-control 6..21)");
             CHECK(placeholders_ok,
-                  "slots 1..2 are live radios, slots 3..16 are RADIO|TRANSPARENT placeholders (not clickable)");
+                  "slots 1..6 are live radios, slots 7..16 are RADIO|TRANSPARENT placeholders (not clickable)");
+            CHECK(ed.tex_box[3] && ed.tex_box[4] && ed.tex_box[5] && ed.tex_box[6],
+                  "init.scm published the TEX 3..6 radios");
         }
         ed.tex1_box->value[CP_COARSE] = 0.0f;
         ed.tex2_box->value[CP_COARSE] = 1.0f;
         editor_poll_texture(&ed);
         CHECK(ed.brush_material == 2, "TEX 2 radio sets brush_material = 2");
+        /* a mid-grid slot: TEX 5 -> brush_material 5 */
+        ed.tex2_box->value[CP_COARSE] = 0.0f;
+        ed.tex_box[5]->value[CP_COARSE] = 1.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.brush_material == 5, "TEX 5 radio sets brush_material = 5");
+        ed.tex_box[5]->value[CP_COARSE] = 0.0f;
+        ed.tex2_box->value[CP_COARSE] = 1.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.brush_material == 2, "back to TEX 2");
         /* clear, stamp a ground-plane blob with TEX 2, and verify the field
          * cells AND the extracted mesh vertices carry material 2 */
         sfield_clear(&ed.world);
@@ -3599,6 +4091,146 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.tex2_box->value[CP_COARSE] = 0.0f;
         editor_poll_texture(&ed);
         CHECK(ed.brush_material == 1, "TEX 1 radio sets brush_material = 1");
+    }
+
+    /* FILL button (texture widget, droplet sprite, right end of row 0): one
+     * click stamps a 1-cell layer of the SELECTED texture index above the
+     * existing terrain — exactly one new solid cell above each column's
+     * topmost solid cell; existing cells keep their material, empty columns
+     * stay empty */
+    {
+        CHECK(ed.fill_btn && ed.fill_btn->type == ST_SPRITE_BUTTON &&
+              ed.fill_btn->parent == ed.texture_node,
+              "FILL button exists: ST_SPRITE_BUTTON in the texture widget");
+        {
+            const Node* xn = ed.texture_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const uint32_t chk = editor_s7_uid(&ed, "ui-check");
+            /* right after the 2x8 TEX grid, square side = grid height */
+            const int32_t want_l = (int32_t)(pad + 8 * (chk + gap));
+            const int32_t want_t = (int32_t)(pad + 1 * pitch);
+            const int32_t want_side = (int32_t)(2 * chk + gap);
+            CHECK(ed.fill_btn->bounds.l - xn->at[0].bounds.l == want_l &&
+                  ed.fill_btn->bounds.t - xn->at[0].bounds.t == want_t &&
+                  (int32_t)ed.fill_btn->width == want_side &&
+                  (int32_t)ed.fill_btn->height == want_side,
+                  "FILL button is a %d px square right after the TEX grid "
+                  "(l-off=%d t-off=%d w=%d h=%d want l=%d t=%d side=%d)",
+                  want_side,
+                  ed.fill_btn->bounds.l - xn->at[0].bounds.l,
+                  ed.fill_btn->bounds.t - xn->at[0].bounds.t,
+                  ed.fill_btn->bounds.r - ed.fill_btn->bounds.l,
+                  ed.fill_btn->bounds.b - ed.fill_btn->bounds.t,
+                  want_l, want_t, want_side);
+            /* and it does not overlap any TEX grid radio */
+            bool overlap = false;
+            for (int i = 0; i < 16 && !overlap; ++i) {
+                const uint32_t mt = editor_s7_uid(&ed, "mt-texture");
+                const uint32_t pt = editor_s7_uid(&ed, "pt-control");
+                Entity* e = field_find_entity_by_id(ed.field, (mt << 24) | (pt << 8) | (6 + i));
+                if (!e) continue;
+                if (ed.fill_btn->bounds.l < e->bounds.r && e->bounds.l < ed.fill_btn->bounds.r &&
+                    ed.fill_btn->bounds.t < e->bounds.b && e->bounds.t < ed.fill_btn->bounds.b)
+                    overlap = true;
+            }
+            CHECK(!overlap, "FILL button does not overlap the TEX grid radios");
+        }
+        CHECK(((SpriteButton*)ed.fill_btn->extension)->sprite != nullptr,
+              "FILL button has its droplet sprite attached");
+
+        /* known terrain: clear, stamp one blob with the brush */
+        sfield_clear(&ed.world);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        ed.brush_op = SFIELD_UNION;
+        ed.brush_radius = 4.0f;
+        editor_brush_press(&ed, (int)(ed.field->width / 2), (int)(ed.field->height / 2));
+        /* select TEX 2 so the fill layer is distinguishable from the blob */
+        ed.tex1_box->value[CP_COARSE] = 0.0f;
+        ed.tex2_box->value[CP_COARSE] = 1.0f;
+        editor_poll_texture(&ed);
+        CHECK(ed.brush_material == 2, "TEX 2 selected for the fill layer");
+
+        /* snapshot every column's topmost solid cell + its material */
+        const int32_t wx = ed.world.bmax.x - ed.world.bmin.x;
+        const int32_t wy = ed.world.bmax.y - ed.world.bmin.y;
+        int32_t* top_before = (int32_t*)malloc((size_t)wx * wy * sizeof(int32_t));
+        uint8_t* topmat_before = (uint8_t*)malloc((size_t)wx * wy);
+        for (int32_t y = 0; y < wy; ++y)
+            for (int32_t x = 0; x < wx; ++x) {
+                const size_t idx = (size_t)x * wy + y;
+                top_before[idx] = -1;
+                for (int32_t z = ed.world.bmax.z - 1; z >= ed.world.bmin.z; --z)
+                    if (sfield_get_sdf(&ed.world, ed.world.bmin.x + x, ed.world.bmin.y + y, z) < 0.0f) {
+                        top_before[idx] = z;
+                        topmat_before[idx] = sfield_get_mat(&ed.world, ed.world.bmin.x + x, ed.world.bmin.y + y, z);
+                        break;
+                    }
+            }
+        const uint64_t rev0 = ed.world.revision;
+
+        /* click FILL through the hit test (press + poll + release, like the
+         * frame loop — the momentary fires on the rising edge at press) */
+        const int fx = (ed.fill_btn->bounds.l + ed.fill_btn->bounds.r) / 2;
+        const int fy = (ed.fill_btn->bounds.t + ed.fill_btn->bounds.b) / 2;
+        editor_press(&ed, fx, fy, LMB, 0);
+        editor_poll_texture(&ed);
+        editor_release(&ed, fx, fy, LMB);
+        editor_poll_texture(&ed);
+
+        bool ok_layer = true, ok_mat = true, ok_old = true, ok_empty = true, ok_above = true;
+        uint32_t filled = 0;
+        for (int32_t y = 0; y < wy && ok_layer; ++y)
+            for (int32_t x = 0; x < wx && ok_layer; ++x) {
+                const size_t idx = (size_t)x * wy + y;
+                const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                int32_t top_now = -1;
+                for (int32_t z = ed.world.bmax.z - 1; z >= ed.world.bmin.z; --z)
+                    if (sfield_get_sdf(&ed.world, gx, gy, z) < 0.0f) { top_now = z; break; }
+                if (top_before[idx] < 0) {
+                    if (top_now >= 0) ok_empty = false;   /* empty column got filled */
+                    continue;
+                }
+                ++filled;
+                if (top_now != top_before[idx] + 1) { ok_layer = false; break; }
+                if (sfield_get_mat(&ed.world, gx, gy, top_now) != 2) ok_mat = false;
+                if (sfield_get_mat(&ed.world, gx, gy, top_before[idx]) != topmat_before[idx])
+                    ok_old = false;
+                if (top_now + 1 < ed.world.bmax.z &&
+                    sfield_get_sdf(&ed.world, gx, gy, top_now + 1) < 0.0f)
+                    ok_above = false;
+            }
+        CHECK(filled > 0, "FILL covered %u terrain columns", filled);
+        CHECK(ok_layer, "each terrain column grew by exactly one solid cell (top+1)");
+        CHECK(ok_mat, "the new layer cells carry the selected texture index (mat 2)");
+        CHECK(ok_old, "the pre-existing top cells kept their material");
+        CHECK(ok_empty, "empty columns were not filled");
+        CHECK(ok_above, "nothing solid above the new layer");
+        CHECK(ed.world.revision > rev0, "FILL bumped the volume revision (%llu -> %llu)",
+              (unsigned long long)rev0, (unsigned long long)ed.world.revision);
+        bool any_dirty = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+            if (ed.world.chunks[i].dirty) { any_dirty = true; break; }
+        CHECK(any_dirty, "FILL marked chunks dirty for remesh");
+        editor_remesh_dirty(&ed);
+        bool vert2 = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count && !vert2; ++i)
+            for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi)
+                if (ed.meshes[i].v[vi].mat == 2) { vert2 = true; break; }
+        CHECK(vert2, "extracted net carries the fill layer with material 2 (renders with 2.png)");
+        free(top_before);
+        free(topmat_before);
+        /* restore the demo scene for the remaining checks */
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored after the FILL test (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.tex1_box->value[CP_COARSE] = 1.0f;
+        ed.tex2_box->value[CP_COARSE] = 0.0f;
+        editor_poll_texture(&ed);
     }
 
     /* radio group 2 (MESH): DCON checkbox on -> the extractor switches and
@@ -3634,6 +4266,13 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.tex_px[1] && ed.tex_w[1] == 1024 && ed.tex_h[1] == 1024 &&
               ed.tex_px[2] && ed.tex_w[2] == 1024 && ed.tex_h[2] == 1024,
               "1.png and 2.png decoded once into editor-owned per-slot pixels (1024x1024 RGBA8)");
+        {
+            bool all6 = true;
+            for (int n = 1; n <= EDITOR_TEX_MAX; ++n)
+                if (!ed.tex_px[n] || ed.tex_w[n] != 1024 || ed.tex_h[n] != 1024) all6 = false;
+            CHECK(all6, "assets/1.png..%d.png all decoded into per-slot pixels (1024x1024 RGBA8)",
+                  EDITOR_TEX_MAX);
+        }
         /* software path proof: one synthetic on-screen triangle, rasterized
          * with the texture off vs on — every covered pixel must change */
         {
@@ -3792,7 +4431,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.tri_count > 0, "two-material scene extracted (%llu tris)",
               (unsigned long long)ed.tri_count);
 
-        /* BLEND off: every vertex tw must be binary (0 or 1) */
+        /* BLEND off: the weight is unused — extraction bakes tw = 0 (hard
+         * border; radius 0 in the scratch) */
         ed.blend_box->value[CP_COARSE] = 0.0f;
         editor_set_slider(ed.blend_slider, 2.0f);
         editor_poll_texture(&ed);
@@ -3802,17 +4442,11 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(fabsf(ed.snctx.tex_blend - 0.0f) < 1e-6f,
               "blend off pushes radius 0 into the extraction scratch (%.2f)", ed.snctx.tex_blend);
         {
-            bool binary = true, saw0 = false, saw1 = false;
-            for (uint32_t i = 0; i < ed.world.chunk_count && binary; ++i)
-                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
-                    const float tw = ed.meshes[i].v[vi].tw;
-                    if (tw < 0.0f || tw > 1.0f) { binary = false; break; }
-                    if (tw <= 0.0f) saw0 = true; else if (tw >= 1.0f) saw1 = true;
-                    else binary = false;
-                }
-            CHECK(binary && saw0 && saw1,
-                  "BLEND off: vertex tw is binary 0/1 (hard border; saw0=%d saw1=%d)",
-                  (int)saw0, (int)saw1);
+            bool zero = true;
+            for (uint32_t i = 0; i < ed.world.chunk_count && zero; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi)
+                    if (ed.meshes[i].v[vi].tw != 0.0f) { zero = false; break; }
+            CHECK(zero, "BLEND off: every vertex tw is 0 (hard border)");
         }
 
         /* BLEND on, width 2: toggling queues a full remesh; after it, border
@@ -3832,20 +4466,124 @@ static int editor_headless(uint32_t w, uint32_t h) {
               "blend width 2 pushed into both extractors' scratch (sn=%.2f dc=%.2f)",
               ed.snctx.tex_blend, ed.dconctx.tex_blend);
         {
-            bool bad = false, saw0 = false, saw1 = false;
+            bool bad = false, saw0 = false;
+            uint64_t mid = 0;
+            bool m1n2 = false, m2n1 = false;   /* mat/nmat pairing across the 1/2 border */
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const SNVertex* sv = &ed.meshes[i].v[vi];
+                    const float tw = sv->tw;
+                    if (tw < 0.0f || tw > 1.0f) { bad = true; break; }
+                    if (tw <= 0.0f) saw0 = true;
+                    else ++mid;   /* fractional = border vertex */
+                    if (sv->mat == 1 && sv->nmat == 2 && tw > 0.0f && tw < 1.0f) m1n2 = true;
+                    if (sv->mat == 2 && sv->nmat == 1 && tw > 0.0f && tw < 1.0f) m2n1 = true;
+                }
+            CHECK(!bad, "BLEND on: all vertex tw within [0,1]");
+            CHECK(saw0, "BLEND on: pure-own vertices exist (tw=0)");
+            CHECK(mid > 0, "BLEND on: %llu border vertices carry a fractional tw (smooth border)",
+                  (unsigned long long)mid);
+            CHECK(m1n2 && m2n1,
+                  "BLEND on: border vertices pair mat 1<->nmat 2 and mat 2<->nmat 1 (both directions blend)");
+        }
+
+        /* any-pair proof: a mat-3 blob half painted mat 4 must yield
+         * fractional tw with nmat 4 on mat-3 vertices and vice versa —
+         * with the old slot-2-only weight these transitions did not blend */
+        {
+            sfield_clear(&ed.world);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 7.0f, 3, SFIELD_UNION);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 5, 0, 6 }, 6.0f, 4, SFIELD_PAINT);
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+            editor_remesh_dirty(&ed);
+            bool m3n4 = false, m4n3 = false;
             uint64_t mid = 0;
             for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
                 for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
-                    const float tw = ed.meshes[i].v[vi].tw;
-                    if (tw < 0.0f || tw > 1.0f) { bad = true; break; }
-                    if (tw <= 0.0f) saw0 = true;
-                    else if (tw >= 1.0f) saw1 = true;
-                    else ++mid;   /* fractional = border vertex */
+                    const SNVertex* sv = &ed.meshes[i].v[vi];
+                    if (sv->tw > 0.0f && sv->tw < 1.0f) {
+                        ++mid;
+                        if (sv->mat == 3 && sv->nmat == 4) m3n4 = true;
+                        if (sv->mat == 4 && sv->nmat == 3) m4n3 = true;
+                    }
                 }
-            CHECK(!bad, "BLEND on: all vertex tw within [0,1]");
-            CHECK(saw0 && saw1, "BLEND on: pure-1 and pure-2 vertices exist");
-            CHECK(mid > 0, "BLEND on: %llu border vertices carry a fractional tw (smooth border)",
-                  (unsigned long long)mid);
+            CHECK(mid > 0 && m3n4 && m4n3,
+                  "BLEND on: mat 3<->4 border blends too (%llu fractional verts, 3->4=%d 4->3=%d)",
+                  (unsigned long long)mid, (int)m3n4, (int)m4n3);
+            /* restore the two-material scene for the sw-raster proof below */
+            sfield_clear(&ed.world);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 7.0f, 1, SFIELD_UNION);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 5, 0, 6 }, 6.0f, 2, SFIELD_PAINT);
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+            editor_remesh_dirty(&ed);
+        }
+
+        /* BLEND purity: a SINGLE-material scene must yield nmat==mat and tw==0
+         * on EVERY vertex — no blending when no second material is present */
+        {
+            sfield_clear(&ed.world);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 7.0f, 3, SFIELD_UNION);
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+            editor_remesh_dirty(&ed);
+            bool pure = true;
+            uint64_t nonpure = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const SNVertex* sv = &ed.meshes[i].v[vi];
+                    if (sv->nmat != sv->mat || sv->tw != 0.0f) { pure = false; ++nonpure; }
+                }
+            CHECK(pure, "BLEND on, single-material scene: every vertex nmat==mat, tw==0 (%llu non-pure)",
+                  (unsigned long long)nonpure);
+            /* buried different material (a mat-4 core inside the mat-3 blob,
+             * like the terrain under a 1-cell FILL layer) must NOT bleed into
+             * the blend weight: surface vertices stay pure */
+            sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 3.0f, 4, SFIELD_UNION);
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+            editor_remesh_dirty(&ed);
+            pure = true;
+            nonpure = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const SNVertex* sv = &ed.meshes[i].v[vi];
+                    if (sv->nmat != sv->mat || sv->tw != 0.0f) { pure = false; ++nonpure; }
+                }
+            CHECK(pure, "BLEND on: a BURIED mat-4 core does not bleed into surface blend weights (%llu non-pure)",
+                  (unsigned long long)nonpure);
+            /* restore the two-material scene for the border-locality check */
+            sfield_clear(&ed.world);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 0, 0, 6 }, 7.0f, 1, SFIELD_UNION);
+            sfield_brush_sphere(&ed.world, (SFCoord){ 5, 0, 6 }, 6.0f, 2, SFIELD_PAINT);
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+            editor_remesh_dirty(&ed);
+        }
+
+        /* BLEND locality: every fractional-tw vertex must sit within
+         * ceil(radius)+1 cells of a solid cell whose material differs from the
+         * vertex's own — the blend band must hug the material border, not
+         * cover pure regions */
+        {
+            const int32_t R = (int32_t)ceilf(ed.snctx.tex_blend) + 1;
+            uint64_t tot = 0, mid = 0, far = 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
+                for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
+                    const SNVertex* sv = &ed.meshes[i].v[vi];
+                    ++tot;
+                    if (!(sv->tw > 0.0f && sv->tw < 1.0f)) continue;
+                    ++mid;
+                    const int32_t cx = (int32_t)floorf(sv->px), cy = (int32_t)floorf(sv->py),
+                                  cz = (int32_t)floorf(sv->pz);
+                    bool near = false;
+                    for (int32_t z = cz - R; z <= cz + R && !near; ++z)
+                        for (int32_t y = cy - R; y <= cy + R && !near; ++y)
+                            for (int32_t x = cx - R; x <= cx + R && !near; ++x)
+                                if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f &&
+                                    sfield_get_mat(&ed.world, x, y, z) != sv->mat)
+                                    near = true;
+                    if (!near) ++far;
+                }
+            CHECK(mid > 0 && far == 0,
+                  "BLEND on: %llu of %llu vertices fractional, ALL within %d cells of a material border (%llu far)",
+                  (unsigned long long)mid, (unsigned long long)tot, R, (unsigned long long)far);
         }
 
         /* software raster proof: one triangle with tw=0.5 over red/blue
@@ -3859,9 +4597,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
             EditorCam cam;
             editor_cam_from_trig(&cam, &vt, w, h);
             SNVertex v[3] = {
-                { -30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
-                {  30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
-                {   0.0f,  30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 0.5f },
+                { -30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 2, 0.5f, 0 },
+                {  30.0f, -30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 2, 0.5f, 0 },
+                {   0.0f,  30.0f, 10.0f,  0.0f, 0.0f, 1.0f, 1, 2, 0.5f, 0 },
             };
             SNMesh m = { .v = v, .vert_count = 3, .tri_count = 1 };
             const SNMesh* mm[1] = { &m };

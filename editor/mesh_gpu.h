@@ -746,20 +746,21 @@ static bool mesh_gpu_create_pipelines(MeshGpu* restrict g, RendererContext* rest
     };
     if (vkCreatePipelineLayout(dev, &spl, nullptr, &g->shadow_layout) != VK_SUCCESS) return false;
 
-    /* vertex input: pos3f + normal3f + mat u32 + tex-blend-weight f32 (32 B) */
+    /* vertex input: pos3f + normal3f + mat u32 + nmat u32 + tw f32 (40 B) */
     VkVertexInputBindingDescription bind = {
         .binding = 0, .stride = sizeof(SNVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
     };
-    VkVertexInputAttributeDescription attr[4] = {
+    VkVertexInputAttributeDescription attr[5] = {
         { 0, 0, VK_FORMAT_R32G32B32_SFLOAT,  offsetof(SNVertex, px) },
         { 1, 0, VK_FORMAT_R32G32B32_SFLOAT,  offsetof(SNVertex, nx) },
         { 2, 0, VK_FORMAT_R32_UINT,          offsetof(SNVertex, mat) },
         { 3, 0, VK_FORMAT_R32_SFLOAT,        offsetof(SNVertex, tw) },
+        { 4, 0, VK_FORMAT_R32_UINT,          offsetof(SNVertex, nmat) },
     };
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &bind,
-        .vertexAttributeDescriptionCount = 4, .pVertexAttributeDescriptions = attr,
+        .vertexAttributeDescriptionCount = 5, .pVertexAttributeDescriptions = attr,
     };
     VkPipelineInputAssemblyStateCreateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,

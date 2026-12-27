@@ -213,7 +213,7 @@ endif()
 # header-only style like the field library itself.
 add_executable(loom main.c)
 
-# editor/texture.h decodes PNGs (assets/1.png, assets/2.png for the mesh
+# editor/texture.h decodes PNGs (assets/1.png..6.png for the mesh
 # TEXTURE checkbox) with the vanilla stb_image copy vendored in the tracy submodule —
 # the same copy utility/png2manifold uses. Add its dir when present.
 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/tracy/profiler/src/stb_image.h")

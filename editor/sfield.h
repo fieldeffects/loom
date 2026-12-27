@@ -486,6 +486,90 @@ static inline uint32_t sfield_brush_sphere(SField* restrict f, SFCoord c, float 
     return sfield_brush_box(f, c, radius, radius, radius, radius, mat, op);
 }
 
+/**
+ * @brief Flat disc brush (FREEZE + circle shape): a z-axis cylinder of radius
+ * @p r and half-height 0.5, centred at float @p cz — claims exactly ONE
+ * z-layer per column (cell centres are 1.0 apart in z, both can't be within
+ * 0.5 of the centre plane) with a CIRCULAR xy footprint. Same AABB margin,
+ * op semantics, dirty marking and revision bump as sfield_brush_box_f.
+ * @return number of cells whose value changed (0 = no-op).
+ */
+static uint32_t sfield_brush_disc_f(SField* restrict f, float cx, float cy, float cz,
+                                    float r, uint8_t mat, SFieldOp op) {
+    if (r <= 0.0f) return 0;
+    const int32_t ax = (int32_t)ceilf(r) + 2, az = (int32_t)ceilf(0.5f) + 2;
+    const SFCoord lo = { (int32_t)floorf(cx) - ax, (int32_t)floorf(cy) - ax, (int32_t)floorf(cz) - az };
+    const SFCoord hi = { (int32_t)floorf(cx) + ax, (int32_t)floorf(cy) + ax, (int32_t)floorf(cz) + az };
+    SFCoord a = lo, b = hi;
+    if (a.x < f->bmin.x) a.x = f->bmin.x;
+    if (a.y < f->bmin.y) a.y = f->bmin.y;
+    if (a.z < f->bmin.z) a.z = f->bmin.z;
+    if (b.x > f->bmax.x - 1) b.x = f->bmax.x - 1;
+    if (b.y > f->bmax.y - 1) b.y = f->bmax.y - 1;
+    if (b.z > f->bmax.z - 1) b.z = f->bmax.z - 1;
+    if (a.x > b.x || a.y > b.y || a.z > b.z) return 0;
+
+    uint32_t changed = 0;
+    { LOOM_ZONE("sfield:brush_disc");
+    for (int32_t z = a.z; z <= b.z; ++z)
+        for (int32_t y = a.y; y <= b.y; ++y) {
+            int32_t ci_row = -1;
+            for (int32_t x = a.x; x <= b.x; ++x) {
+                /* cylinder SDF: true circle in xy (not a rounded box), flat in z */
+                const float ax = fabsf((float)x + 0.5f - cx);
+                const float ay = fabsf((float)y + 0.5f - cy);
+                const float dxy = sqrtf(ax * ax + ay * ay) - r;
+                const float qz = fabsf((float)z + 0.5f - cz) - 0.5f;
+                float d = fmaxf(dxy, qz);
+                if (d > SFIELD_SDF_FAR) d = SFIELD_SDF_FAR;
+
+                const int32_t ci = (ci_row >= 0 &&
+                                    (uint32_t)(x - f->ccoord[ci_row].x) < f->chunk) ? ci_row
+                                   : sfield_ensure_chunk(f, x, y, z);
+                if (ci < 0) continue;
+                ci_row = ci;
+                SFieldChunk* ch = &f->chunks[ci];
+                const SFCoord cc = f->ccoord[ci];
+                const uint32_t li = sfield_local_index(f, x - cc.x, y - cc.y, z - cc.z);
+                float* sd = &ch->sdf[li];
+                switch (op) {
+                    case SFIELD_UNION: {
+                        if (d < *sd) {
+                            *sd = d;
+                            if (d < 0.0f) ch->mat[li] = mat;
+                            ch->flags[li] |= SFIELD_CELL_EDITED;
+                            ++changed;
+                        }
+                        break;
+                    }
+                    case SFIELD_SUBTRACT: {
+                        const float nd = -d;
+                        if (nd > *sd) {
+                            *sd = nd;
+                            ch->flags[li] |= SFIELD_CELL_EDITED;
+                            ++changed;
+                        }
+                        break;
+                    }
+                    case SFIELD_PAINT: {
+                        if (d < 0.0f && *sd < 0.0f && ch->mat[li] != mat) {
+                            ch->mat[li] = mat;
+                            ch->flags[li] |= SFIELD_CELL_EDITED;
+                            ++changed;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    if (changed) {
+        sfield_mark_dirty(f, a, b);
+        ++f->revision;
+    }
+    LOOM_ZONE_END(); }
+    return changed;
+}
+
 /* --- deterministic scene ------------------------------------------------------------ */
 
 /** @brief splitmix32 — tiny deterministic PRNG (explicit seed, no global state). */

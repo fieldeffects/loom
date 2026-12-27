@@ -366,10 +366,10 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                     sv->px = vx; sv->py = vy; sv->pz = vz;
                     sv->nx = nx; sv->ny = ny; sv->nz = nz;
                     sv->mat = 0;   /* set per quad below (non-indexed soup) */
-                    /* texture blend weight (shared helper; the dcon halo grid
-                     * uses the same sn_grid_index layout) */
-                    sv->tw = sn_tex_weight(ctx->mat, ctx->sdf, n, iso,
-                                           dx, dy, dz, ctx->tex_blend);
+                    /* tw/nmat are computed per quad corner in pass 3,
+                     * relative to the quad's material (shared helper; the dcon
+                     * halo grid uses the same sn_grid_index layout) */
+                    sv->tw = 0.0f; sv->nmat = 0; sv->_pad = 0;
                     ctx->vmap[(size_t)(dx) + (n + 3) * ((size_t)dz + (n + 3) * (size_t)dy)] =
                         (int32_t)mesh->vert_count;
                     ++mesh->vert_count;
@@ -438,6 +438,15 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         /* material: the SOLID cell of the bracketing pair */
                         const uint32_t m = (s0 < iso) ? ctx->mat[ia] : ctx->mat[ib];
 
+                        /* texture blend data per quad corner, relative to m
+                         * (same rule as snets pass 3, shared sn_tex_blend) */
+                        float ctw[4];
+                        uint32_t cnmat[4];
+                        for (int k = 0; k < 4; ++k)
+                            ctw[k] = sn_tex_blend(ctx->mat, ctx->sdf, n, iso,
+                                                  qx[k], qy[k], qz[k], m,
+                                                  ctx->tex_blend, &cnmat[k]);
+
                         /* winding by the sign of the first sample */
                         const int32_t* o = s0 < iso
                             ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
@@ -451,9 +460,12 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                                     mesh->vert_cap *= 2;
                                     mesh->v = realloc(mesh->v, (size_t)mesh->vert_cap * sizeof(SNVertex));
                                 }
+                                const int c = o[TRI[t][k]];
                                 SNVertex* sv = &mesh->v[mesh->vert_count++];
-                                *sv = mesh->v[vid[o[TRI[t][k]]]];
+                                *sv = mesh->v[vid[c]];
                                 sv->mat = m;
+                                sv->nmat = cnmat[c];
+                                sv->tw = ctw[c];
                             }
                         mesh->tri_count += 2;
                     }

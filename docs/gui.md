@@ -88,14 +88,14 @@ editor/mesh.scm         strip (18 px wide, LEFT|TOP|BOTTOM anchored = full
 editor/texture.scm      window height) whose sprite-checkbox toggles (pencil /
 editor/stats.scm         chart-candle / background / graph icons) show/hide the
                          other left-docked panels: the brush widget
-                         (toolbar.scm: BRUSH + ADD/SUB + TEX 1/2), the
+                         (toolbar.scm: BRUSH + ADD/SUB + FREEZE + SHAPE circle/square), the
                          mesh/tools widget
                          (mesh.scm: VIEW/NORM/SNETS/DCON/SAVE/LOAD), the
                          texture widget (texture.scm: TEXTURE switch + the
-                         16-slot TEX radio grid (2x8, no captions, only slots
-                         1/2 usable) + the PLANAR/TRIPLANAR uv-mapping radio
+                         16-slot TEX radio grid (2x8, no captions, slots
+                         1..6 usable) + the PLANAR/TRIPLANAR uv-mapping radio
                          + the BLEND toggle and BLEND width slider for the
-                         1/2 texture border) and
+                         any-slot texture border) and
                          the stats panel (stats.scm: FPS/stats readouts),
                          stacked top-left right of the strip
 editor/init.scm        — entry point: (load-module "<prefix>") + (place-node …)

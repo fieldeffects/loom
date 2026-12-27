@@ -58,9 +58,9 @@ typedef struct {
 
 /** @brief Albedo texture slots (TEXTURE checkbox). Slot n is assets/<n>.png and
  *         is applied to net-mesh parts whose cells carry material id n — the
- *         brush's TEX radio picks the index. Just 1..2 for now; arrays are
+ *         brush's TEX radio picks the index. Slots 1..6 are live; arrays are
  *         1-based (slot 0 unused) so slot == material id. */
-#define EDITOR_TEX_MAX 2
+#define EDITOR_TEX_MAX 6
 
 /** @brief A point light: world position + colour + intensity. Unshadowed
  *         (the directional shadow map stays sun-only for now). Driven by the
@@ -439,7 +439,7 @@ typedef struct {
     float inv_w, inv_h;  ///< 1 / world extent (uv scale)
     float min_z, inv_z;   ///< world z bounds (triplanar XZ projection)
     int   mode;          ///< uv mapping: 0 planar XY, 1 triplanar
-    int   blend;         ///< 1 = smooth the slot-1/slot-2 border by the vertex tw
+    int   blend;         ///< 1 = smooth the material border by (nmat, tw): mix slot(mat) with slot(nmat)
 } SwTex;
 
 /** @brief Texture slot for a material id: 1..EDITOR_TEX_MAX map straight
@@ -548,24 +548,24 @@ static void meshsw_raster(const EditorCam* restrict cam, const EditorLight* rest
                 const int tslot = tex ? sw_tex_slot(nv->mat) : 0;
                 if (tex && tex->px[tslot]) {
                     /* albedo texture (TEXTURE checkbox): the triangle's
-                     * material id picks the texture slot (mat 1 -> 1.png,
-                     * mat 2 -> 2.png); uv from world position normalized by
-                     * the world bounds, wrapped into the texture — same
-                     * mapping as the GPU path; flat per triangle at the
-                     * first vertex. mode: 0 planar (XY), 1 triplanar
-                     * (XY/XZ/YZ blended by the dominant normal axis).
-                     * With blend on, the two slots are mixed by the vertex's
-                     * tw (fraction of slot-2 material around the vertex,
-                     * baked in at extraction) — a smooth 1/2 texture border
-                     * instead of a hard step. */
+                     * material id picks the texture slot (mat n -> n.png);
+                     * uv from world position normalized by the world bounds,
+                     * wrapped into the texture — same mapping as the GPU
+                     * path; flat per triangle at the first vertex. mode: 0
+                     * planar (XY), 1 triplanar (XY/XZ/YZ blended by the
+                     * dominant normal axis). With blend on, the slot is
+                     * mixed with the vertex's blend-neighbour slot nmat by
+                     * its tw (fraction of nmat material around the vertex,
+                     * baked in at extraction) — a smooth texture border
+                     * between ANY two slots instead of a hard step. */
                     const float ux = (nv->px - tex->min_x) * tex->inv_w;
                     const float uy = (nv->py - tex->min_y) * tex->inv_h;
                     const float uz = (nv->pz - tex->min_z) * tex->inv_z;
                     float t1[3], t2[3];
                     sw_tex_sample(tex, tslot, nv, ux, uy, uz, t1);
                     float tr = t1[0], tg = t1[1], tb = t1[2];
-                    if (tex->blend && tex->px[1] && tex->px[2]) {
-                        const int oslot = tslot == 2 ? 1 : 2;
+                    const int oslot = sw_tex_slot(nv->nmat);
+                    if (tex->blend && nv->nmat != nv->mat && tex->px[oslot]) {
                         sw_tex_sample(tex, oslot, nv, ux, uy, uz, t2);
                         float w = nv->tw;
                         if (w < 0.0f) w = 0.0f;

@@ -38,10 +38,11 @@
  *    SOLID cell of its bracketing pair (deterministic). Vertices are
  *    non-indexed (6 per quad) so per-quad materials need no provoking-
  *    vertex support. The ONE interpolated texturing attribute is the blend
- *    weight SNVertex.tw (fraction of slot-2 material around the vertex,
- *    see sn_tex_weight) — it smooths the texture-slot border when BLEND is
- *    on without interpolating material ids. Triplanar coordinates are
- *    derived in the shader from world position (no UV attribute).
+ *    weight SNVertex.tw (fraction of the blend-neighbour material nmat around
+ *    the vertex, see sn_tex_blend) — it smooths the texture-slot border
+ *    between ANY two slots when BLEND is on, without interpolating material
+ *    ids. Triplanar coordinates are derived in the shader from world position
+ *    (no UV attribute).
  *
  *  - Chunks whose halo is uniformly solid or uniformly empty produce no
  *    geometry at all (skip test in the copy pass).
@@ -67,18 +68,21 @@
 #include <string.h>
 
 /** @brief One mesh vertex: position + gradient normal + material id +
- *         texture blend weight. 32 bytes; meshes are non-indexed triangle
- *         soups. @p tw is the per-vertex blend between texture slot 1 and
- *         slot 2 (0 = 1.png, 1 = 2.png), computed at extraction from the
- *         material neighbourhood (see sn_tex_weight); the material id stays
- *         FLAT per quad — tw is the only interpolated attribute that touches
- *         texturing, so the 1/2 texture border can be smoothed without
- *         interpolating materials. */
+ *         texture blend data. 40 bytes; meshes are non-indexed triangle
+ *         soups. @p mat is the quad's material (FLAT per quad — never
+ *         interpolated). @p nmat is the dominant OTHER material in the
+ *         vertex's blend neighbourhood and @p tw the fraction of solid
+ *         neighbourhood cells carrying it (see sn_tex_blend): renderers mix
+ *         texture slot @p mat with slot @p nmat by @p tw when BLEND is on,
+ *         which smooths the border between ANY two texture slots, not just
+ *         1/2. nmat == mat means no blend. */
 typedef struct {
     float    px, py, pz;
     float    nx, ny, nz;
     uint32_t mat;
-    float    tw;
+    uint32_t nmat;   ///< blend-neighbour material (== mat when not blending)
+    float    tw;     ///< fraction of solid neighbourhood cells with material nmat
+    uint32_t _pad;   ///< keep the stride at 40 bytes
 } SNVertex;
 
 /** @brief One chunk's extracted mesh (derived cache, rebuildable). */
@@ -132,22 +136,25 @@ static inline uint32_t sn_grid_index(uint32_t n, int32_t lx, int32_t ly, int32_t
     return (uint32_t)lx + g * ((uint32_t)lz + g * (uint32_t)ly);
 }
 
-/** @brief Texture blend weight for the dual cell at local sample (dx,dy,dz):
- *  the fraction of SOLID cells in the (2R+1)^3 neighbourhood (R = ceil(radius),
- *  clamped to the halo grid) whose material id is the texture-2 index (2).
- *  0 = pure slot 1 (1.png), 1 = pure slot 2 (2.png); radius <= 0 falls back to
- *  the cell's own material, i.e. a hard border. Vertices near a 1/2 material
- *  border get intermediate weights, which the renderers interpolate across
- *  the quad to smooth the texture border. Shared by both extractors (dcon's
- *  halo grid uses the same sn_grid_index layout). */
-static inline float sn_tex_weight(const uint8_t* restrict mat, const float* restrict sdf,
-                                  uint32_t n, float iso,
-                                  int32_t dx, int32_t dy, int32_t dz, float radius) {
+/** @brief Texture blend data for the dual cell at local sample (dx,dy,dz),
+ *  relative to the quad's material @p own: over the SURFACE cells of the
+ *  (2R+1)^3 neighbourhood (R = ceil(radius), clamped to the halo grid) — a
+ *  solid cell counts only if one of its 6 neighbours is empty, so buried
+ *  material changes (e.g. the terrain under a 1-cell FILL layer) do NOT
+ *  bleed into the weight — only real surface borders do. @p nmat_out gets
+ *  the dominant such material != own and the return value is its fraction of
+ *  the counted cells. Renderers mix slot(own) with slot(nmat) by the returned
+ *  weight, so the border between ANY two texture slots smooths — not just
+ *  1/2. radius <= 0 means no blending (weight 0, nmat = own — a hard border).
+ *  Shared by both extractors (dcon's halo grid uses the same sn_grid_index
+ *  layout). */
+static inline float sn_tex_blend(const uint8_t* restrict mat, const float* restrict sdf,
+                                 uint32_t n, float iso,
+                                 int32_t dx, int32_t dy, int32_t dz, uint32_t own,
+                                 float radius, uint32_t* restrict nmat_out) {
+    *nmat_out = own;
+    if (radius <= 0.0f) return 0.0f;   /* hard border */
     const uint32_t g = n + 4;
-    if (radius <= 0.0f) {
-        const uint32_t i = sn_grid_index(n, dx, dy, dz);
-        return (sdf[i] < iso && mat[i] == 2) ? 1.0f : 0.0f;
-    }
     const int32_t r = (int32_t)ceilf(radius);
     const int32_t x0 = dx - r < 0 ? 0 : dx - r;
     const int32_t y0 = dy - r < 0 ? 0 : dy - r;
@@ -155,17 +162,35 @@ static inline float sn_tex_weight(const uint8_t* restrict mat, const float* rest
     const int32_t x1 = dx + r > (int32_t)g - 1 ? (int32_t)g - 1 : dx + r;
     const int32_t y1 = dy + r > (int32_t)g - 1 ? (int32_t)g - 1 : dy + r;
     const int32_t z1 = dz + r > (int32_t)g - 1 ? (int32_t)g - 1 : dz + r;
-    uint32_t solid = 0, tex2 = 0;
+    uint8_t cnt[256] = { 0 };   /* surface-cell count per material (<= 125 cells fit) */
+    uint32_t solid = 0;
     for (int32_t z = z0; z <= z1; ++z)
         for (int32_t y = y0; y <= y1; ++y)
             for (int32_t x = x0; x <= x1; ++x) {
                 const uint32_t i = sn_grid_index(n, x, y, z);
-                if (sdf[i] < iso) {
+                if (sdf[i] >= iso) continue;   /* empty: not counted */
+                /* surface cell only: at least one 6-neighbour is empty */
+                const int32_t xa = x > 0 ? x - 1 : 0,   xb = x < (int32_t)g - 1 ? x + 1 : (int32_t)g - 1;
+                const int32_t ya = y > 0 ? y - 1 : 0,   yb = y < (int32_t)g - 1 ? y + 1 : (int32_t)g - 1;
+                const int32_t za = z > 0 ? z - 1 : 0,   zb = z < (int32_t)g - 1 ? z + 1 : (int32_t)g - 1;
+                if (sdf[sn_grid_index(n, xa, y, z)] >= iso ||
+                    sdf[sn_grid_index(n, xb, y, z)] >= iso ||
+                    sdf[sn_grid_index(n, x, ya, z)] >= iso ||
+                    sdf[sn_grid_index(n, x, yb, z)] >= iso ||
+                    sdf[sn_grid_index(n, x, y, za)] >= iso ||
+                    sdf[sn_grid_index(n, x, y, zb)] >= iso) {
                     ++solid;
-                    if (mat[i] == 2) ++tex2;
+                    ++cnt[mat[i]];
                 }
             }
-    return solid ? (float)tex2 / (float)solid : 0.0f;
+    if (!solid) return 0.0f;
+    /* dominant surface material != own */
+    uint32_t other = own;
+    int best = 0;
+    for (int m = 0; m < 256; ++m)
+        if (m != (int)own && cnt[m] > best) { best = cnt[m]; other = (uint32_t)m; }
+    *nmat_out = other;
+    return best > 0 ? (float)best / (float)solid : 0.0f;
 }
 
 /** @brief Trilinear sample of the local halo grid at LOCAL float coordinates
@@ -370,10 +395,9 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     sv->px = vx; sv->py = vy; sv->pz = vz;
                     sv->nx = nx; sv->ny = ny; sv->nz = nz;
                     sv->mat = 0;   /* set per quad below (non-indexed soup) */
-                    /* texture blend weight from the material neighbourhood —
-                     * the smooth 1/2 texture border when BLEND is on */
-                    sv->tw = sn_tex_weight(ctx->mat, ctx->sdf, n, iso,
-                                           dx, dy, dz, ctx->tex_blend);
+                    /* tw/nmat are computed per quad corner in pass 3,
+                     * relative to the quad's material (they differ per quad) */
+                    sv->tw = 0.0f; sv->nmat = 0; sv->_pad = 0;
                     ctx->vmap[(size_t)(dx) + (n + 3) * ((size_t)dz + (n + 3) * (size_t)dy)] =
                         (int32_t)mesh->vert_count;
                     ++mesh->vert_count;
@@ -443,6 +467,17 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                         /* material: the SOLID cell of the bracketing pair */
                         const uint32_t m = (s0 < iso) ? ctx->mat[ia] : ctx->mat[ib];
 
+                        /* texture blend data per quad corner, relative to m:
+                         * tw = fraction of solid neighbourhood cells carrying
+                         * the dominant OTHER material nmat — smooths the border
+                         * between any two texture slots when BLEND is on */
+                        float ctw[4];
+                        uint32_t cnmat[4];
+                        for (int k = 0; k < 4; ++k)
+                            ctw[k] = sn_tex_blend(ctx->mat, ctx->sdf, n, iso,
+                                                  qx[k], qy[k], qz[k], m,
+                                                  ctx->tex_blend, &cnmat[k]);
+
                         /* winding by the sign of the first sample */
                         const int32_t* o = s0 < iso
                             ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
@@ -456,9 +491,12 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                                     mesh->vert_cap *= 2;
                                     mesh->v = realloc(mesh->v, (size_t)mesh->vert_cap * sizeof(SNVertex));
                                 }
+                                const int c = o[TRI[t][k]];
                                 SNVertex* sv = &mesh->v[mesh->vert_count++];
-                                *sv = mesh->v[vid[o[TRI[t][k]]]];
+                                *sv = mesh->v[vid[c]];
                                 sv->mat = m;
+                                sv->nmat = cnmat[c];
+                                sv->tw = ctw[c];
                             }
                         mesh->tri_count += 2;
                     }

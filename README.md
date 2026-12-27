@@ -122,15 +122,18 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
 
 Edits are driven from the panels (s7-declared): the brush widget's ADD/SUB
 radio group and brush-radius slider, and the texture widget's TEX radio grid
-(2x8 caption-less radios, only slots 1/2 usable for now — the picked texture
-index is stamped as the cells' material id, so net parts drawn with 1 render
-with `assets/1.png`, with 2 with `assets/2.png` when the TEXTURE switch is
+(2x8 caption-less radios, slots 1..6 usable — the picked texture
+index is stamped as the cells' material id, so net parts drawn with n render
+with `assets/n.png` (n = 1..6) when the TEXTURE switch is
 on), applied at the picked surface point (orthographic ray vs the extracted
 triangles, Möller–Trumbore). The texture widget's BLEND toggle smooths the border
-between the two texture slots: extraction bakes a per-vertex blend weight
-(fraction of slot-2 material in a cell neighbourhood, radius set by the
-BLEND slider) that the renderers interpolate, instead of the hard per-quad
-material pick.
+between ANY two texture slots: extraction bakes a per-vertex blend weight
+(fraction of the neighbour material in a cell neighbourhood, radius set by the
+BLEND slider, plus the neighbour material id) that the renderers interpolate,
+instead of the hard per-quad material pick. The texture widget's FILL button (droplet icon, the square
+right of the 2x8 TEX grid) stamps a 1-cell-thick layer of the selected TEX
+index on top of the existing terrain — one new solid cell above each column's
+topmost solid cell, existing cells untouched, empty columns skipped.
 
 ## Rendering and engine integration
 
@@ -289,7 +292,10 @@ confirms, **RMB/Esc** cancels. Controls: **LMB** brush
 quit. The **wheel** over a slider adjusts it by its fine step (the readout
 and grip follow); over the viewport it scrolls the SDF slice in SDF mode.
 Every slider (toolbar, terragen, lights) is narrow and followed by a
-value readout field. Toolbar: ADD/SUB brush radio, TEX 1/2 texture-index
+value readout field. Toolbar: ADD/SUB brush radio + FREEZE toggle (stack-push
+icon; when on, ADD/SUB stamp only a 1-voxel-thick layer, XY radius from the
+BRUSH slider) + SHAPE radio (circle/square icons: ball vs cube footprint),
+TEX 1..6 texture-index
 radio, BRUSH radius, NORM slider
 (surface-nets normal gradient step h, in cells), VIEW
 debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
