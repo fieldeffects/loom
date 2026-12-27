@@ -1378,9 +1378,10 @@ static uint32_t mesh_gpu_frame(MeshGpu* restrict g, RendererContext* restrict ct
                              0, nullptr, 0, nullptr, 1, &bar);
     }
 
-    if (debug_mode == VP_MODE_SDF || debug_mode == VP_MODE_VOXELS) {
-        /* the software slice / voxel view draws on NG; clear the mesh target
-         * so the mesh overlay composites to fully transparent this frame */
+    if (debug_mode == VP_MODE_SDF) {
+        /* the software SDF-slice draws on NG; clear the mesh target so the
+         * mesh overlay composites to fully transparent this frame (the
+         * voxel WIREFRAME is an FG overlay and does NOT clear the mesh) */
         VkClearValue clears[3];
         memset(clears, 0, sizeof clears);
         clears[0].color = (VkClearColorValue){ { 0.0f, 0.0f, 0.0f, 0.0f } };   /* att 0: MSAA colour */

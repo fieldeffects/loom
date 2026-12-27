@@ -90,7 +90,8 @@ editor/stats.scm         chart-candle / background / graph icons) show/hide the
                          other left-docked panels: the brush widget
                          (toolbar.scm: BRUSH + ADD/SUB + SHAPE circle/square + CONG + FREEZE), the
                          mesh/tools widget
-                         (mesh.scm: VIEW/NORM/SNETS/DCON/SAVE/LOAD), the
+                         (mesh.scm: VIEW + VOXWIRE hexagon-3d toggle + OPACITY
+                         slider + mode label / NORM / SNETS/DCON / SAVE/LOAD), the
                          texture widget (texture.scm: TEXTURE switch + the
                          16-slot TEX radio grid (2x8, no captions, slots
                          1..6 usable) + the PLANAR/TRIPLANAR uv-mapping radio
@@ -217,7 +218,12 @@ uint32_t t = field_register_sector(&(SectorHandlers){
   during draw (exact screen→widget picking) — see `editor/viewport.h`
   (`field_viewport_pick`).
 - Pattern to copy: `field/plugins/oscillograph.h` (library example) and
-  `editor/viewport.h` (this project's voxel viewport).
+  `editor/viewport.h` (this project's voxel viewport). Note the viewport's
+  layering rules: scene content (bg/grid/mesh) in NG, the voxel-wireframe
+  overlay in FG but SN-clipped to the viewport node id (never over panels),
+  and hover marker / light gizmos in TL — layers are persistent, so anything
+  whose erase/redraw cycle runs every frame must sit in a layer ABOVE the
+  overlay, or it punches holes into it (see `field_viewport_draw`).
 
 ---
 

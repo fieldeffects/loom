@@ -196,6 +196,10 @@ static const char editor_icon_congruent_to_svg[] = {
     #embed "../assets/ui/icons/congruent-to.svg"
     , 0
 };
+static const char editor_icon_hexagon_3d_svg[] = {
+    #embed "../assets/ui/icons/hexagon-3d.svg"
+    , 0
+};
 static const struct { const char* name; const char* data; } editor_icons_svg[] = {
     { "pencil",       editor_icon_pencil_svg       },
     { "chart-candle", editor_icon_chart_candle_svg },
@@ -206,6 +210,7 @@ static const struct { const char* name; const char* data; } editor_icons_svg[] =
     { "circle",       editor_icon_circle_svg       },
     { "square",       editor_icon_square_svg       },
     { "congruent-to", editor_icon_congruent_to_svg },
+    { "hexagon-3d",   editor_icon_hexagon_3d_svg   },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -271,8 +276,11 @@ typedef struct {
     uint32_t    tex_w[EDITOR_TEX_MAX + 1], tex_h[EDITOR_TEX_MAX + 1];
     Entity*     brush_slider;
     Entity*     norm_slider;                ///< gradient step h slider (shared by both extractors)
+    Entity*     voxo_slider;                ///< VOX OPACITY slider (mesh widget): voxel-wire overlay alpha 0..1
+    float       voxw_opacity;               ///< wire overlay opacity 0..1 (default 0.5 = 50%)
     Entity*     view_btn, *save_btn, *load_btn;
     Entity*     mode_box;           ///< current-view label (editor-mode-uid)
+    Entity*     voxw_box;           ///< VOXWIRE toggle (hexagon-3d icon, mesh widget): voxel-wireframe overlay in every view mode
     bool        view_btn_was, save_btn_was, load_btn_was;
 
     /* terrain generator node (editor/terragen.scm; sliders + GENERATE/CLEAR) */
@@ -432,10 +440,11 @@ static void editor_sw_overlay(Frame* restrict layer, const ltrb32u* restrict bou
                               const ViewTrig* restrict vt) {
     Editor* ed = g_sw_ed;
     if (!ed) return;
-    /* voxel/SDF debug modes: the viewport plugin draws its own overlay into
-     * NG — the mesh raster must not cover it */
+    /* SDF debug mode: the viewport plugin draws its own slice into NG — the
+     * mesh raster must not cover it (the voxel wireframe is an FG overlay and
+     * keeps the mesh visible underneath) */
     const int vmode = ((Viewport*)ed->viewport->extension)->mode;
-    if (vmode == VP_MODE_VOXELS || vmode == VP_MODE_SDF) return;
+    if (vmode == VP_MODE_SDF) return;
     EditorCam cam;
     editor_cam_from_trig(&cam, vt, layer->width, layer->height);
     if (!g_sw_zbuf)
@@ -523,6 +532,7 @@ static void editor_read_tuning(Editor* restrict ed) {
     ed->brush_radius = editor_s7_float(ed->s7, "loom-brush-radius", 2.5f);
     ed->brush_material = (uint8_t)editor_s7_float(ed->s7, "loom-brush-material", 1.0f);
     ed->brush_op = SFIELD_UNION;
+    ed->voxw_opacity = 0.5f;   /* matches field_viewport_voxw_alpha 0x80 and the scm DefaultValue */
 
     s7_pointer mats = s7_name_to_value(ed->s7, "loom-materials");
     if (s7_is_list(ed->s7, mats)) {
@@ -559,6 +569,7 @@ static void editor_fill_attach_sprite(Editor* restrict ed);      /* droplet icon
 static void editor_freeze_attach_sprite(Editor* restrict ed);    /* stack-push icon on the brush widget's FREEZE toggle */
 static void editor_shape_attach_sprite(Editor* restrict ed);     /* circle/square icons on the SHAPE radios */
 static void editor_cong_attach_sprite(Editor* restrict ed);       /* congruent-to icon on the CONG toggle */
+static void editor_voxw_attach_sprite(Editor* restrict ed);       /* hexagon-3d icon on the VOXWIRE toggle */
 static void editor_cong_stroke_end(Editor* restrict ed);         /* drop the CONG per-stroke top snapshot */
 
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
@@ -645,6 +656,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->cong_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-cong-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
+    ed->voxw_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxw-uid"));
+    ed->voxo_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxo-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
     ed->save_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-save-uid"));
     ed->load_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-load-uid"));
@@ -692,7 +705,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->blend_box || !ed->blend_slider ||
         !ed->brush_slider || !ed->norm_slider || !ed->freeze_box ||
         !ed->shape_circle_box || !ed->shape_square_box || !ed->cong_box ||
-        !ed->view_btn || !ed->mode_box ||
+        !ed->view_btn || !ed->mode_box || !ed->voxw_box || !ed->voxo_slider ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_sizex || !ed->tg_sizey ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
@@ -709,6 +722,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     editor_shape_attach_sprite(ed);
     /* attach the congruent-to icon to the CONG toggle */
     editor_cong_attach_sprite(ed);
+    /* attach the hexagon-3d icon to the mesh widget's VOXWIRE toggle */
+    editor_voxw_attach_sprite(ed);
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -1223,7 +1238,7 @@ static void editor_brush_press(Editor* restrict ed, int x, int y) {
 
 /** @brief Debug-view names, indexed by VP_MODE_* (toolbar label + logs). */
 static const char* EDITOR_VIEW_NAMES[VP_MODE_LIMIT] = {
-    "LIT", "WIREFRAME", "NORMALS", "MATERIAL", "SDF", "DIRTY", "VOXELS"
+    "LIT", "WIREFRAME", "NORMALS", "MATERIAL", "SDF", "DIRTY"
 };
 
 /** @brief Set the debug view mode and update the toolbar's view label
@@ -1355,6 +1370,9 @@ static bool   g_shape_spr_icon[2];
 static Sprite g_cong_spr;                       ///< CONG toggle sprite (congruent-to icon, brush widget)
 static bool   g_cong_spr_ok;
 static bool   g_cong_spr_icon;
+static Sprite g_voxw_spr;                       ///< VOXWIRE toggle sprite (hexagon-3d icon, mesh widget)
+static bool   g_voxw_spr_ok;
+static bool   g_voxw_spr_icon;
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
  *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG twin
@@ -1542,6 +1560,14 @@ static void editor_sidebar_free_sprite(void) {
         g_cong_spr_ok = false;
         g_cong_spr_icon = false;
     }
+    if (g_voxw_spr_ok) {
+        for (uint32_t f = 0; f < g_voxw_spr.nframes; ++f)
+            field_frame_flush(&g_voxw_spr.data[f]);
+        free(g_voxw_spr.data);
+        g_voxw_spr.data = nullptr;
+        g_voxw_spr_ok = false;
+        g_voxw_spr_icon = false;
+    }
 }
 
 /** @brief Attach the circle/square icon sprites to the brush widget's SHAPE
@@ -1585,6 +1611,23 @@ static void editor_cong_attach_sprite(Editor* restrict ed) {
     ((Checkbox*)ed->cong_box->extension)->sprite = &g_cong_spr;
     ed->cong_box->repaint = true;
     g_cong_spr_ok = true;
+}
+
+/** @brief Attach the hexagon-3d icon sprite to the mesh widget's VOXWIRE
+ *  toggle (ST_SPRITE_CHECKBOX, right end of the VIEW row) — same 2-frame
+ *  sprite: frame 0 = off (dim), frame 1 = on. */
+static void editor_voxw_attach_sprite(Editor* restrict ed) {
+    if (g_voxw_spr_ok || !ed->voxw_box) return;
+    const uint32_t bw = ed->voxw_box->width, bh = ed->voxw_box->height;
+    const uint32_t btn = bw < bh ? bw : bh;
+    const uint32_t side = btn >= 2 ? btn - 2 : btn;
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    editor_sidebar_build_sprite(&g_voxw_spr, &g_voxw_spr_icon,
+                                "assets/ui/icons/hexagon-3d.png", side, tint_off, (uint32_t)GRAY);
+    ((Checkbox*)ed->voxw_box->extension)->sprite = &g_voxw_spr;
+    ed->voxw_box->repaint = true;
+    g_voxw_spr_ok = true;
 }
 
 /** @brief Attach the stack-push-icon sprite to the brush widget's FREEZE toggle
@@ -1763,6 +1806,20 @@ static void editor_poll_mesh(Editor* restrict ed) {
          * un-remeshed neighbours keep stale border vertices (gaps) */
         ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);
     }
+    if (ed->voxo_slider) {
+        /* VOX OPACITY: wire-overlay alpha 0..1 -> 0..255; the viewport's scene
+         * signature carries it (sig_voxa), so a change forces an FG restamp */
+        float v = ed->voxo_slider->value[CP_COARSE] + ed->voxo_slider->value[CP_FINE];
+        if (v < 0.0f) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        ed->voxw_opacity = v;
+        const uint8_t a = (uint8_t)(v * 255.0f + 0.5f);
+        if (a != field_viewport_voxw_alpha) {
+            field_viewport_voxw_alpha = a;
+            ed->viewport->repaint = true;
+            ed->field->repaint = true;
+        }
+    }
     auto ext = (Viewport*)ed->viewport->extension;
     if (ed->view_btn) {
         /* the core's momentary toggles on press AND toggles back on release
@@ -1775,6 +1832,18 @@ static void editor_poll_mesh(Editor* restrict ed) {
                     ext->mode, EDITOR_VIEW_NAMES[ext->mode]);
         }
         ed->view_btn_was = down;
+    }
+    if (ed->voxw_box) {
+        /* VOXWIRE toggle (hexagon-3d): voxel-wireframe overlay ON TOP of the
+         * current view mode — flips Viewport.voxel_wire; the viewport's scene
+         * signature includes it, so the next draw restamps FG */
+        const bool on = ed->voxw_box->value[CP_COARSE] > 0.5f;
+        if (on != ext->voxel_wire) {
+            ext->voxel_wire = on;
+            ed->viewport->repaint = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] voxel wireframe overlay: %s\n", on ? "ON" : "OFF");
+        }
     }
     if (ed->save_btn) {
         const bool down = ed->save_btn->value[CP_COARSE] > 0.5f;
@@ -2357,10 +2426,12 @@ static inline ltrb32u editor_stamp_clamped(const Frame* restrict fg,
 
 /** @brief Clear the last frame's light-marker stamps from FG. */
 static void editor_markers_clear(Editor* restrict ed) {
-    Frame* fg = ed->field->layer[FG];
+    /* markers live in TL (above FG): their erase/redraw cycle runs every
+     * scene frame and must not punch holes into the FG voxel-wire overlay */
+    Frame* tl = ed->field->layer[TL];
     for (uint32_t i = 0; i < MARKER_SLOTS; ++i) {   /* point markers + sun gizmo + axis triad */
         if (ed->marker_valid[i]) {
-            field_draw_ltrb_f(fg, &ed->marker_rects[i], 0);
+            field_draw_ltrb_f(tl, &ed->marker_rects[i], 0);
             ed->marker_valid[i] = false;
         }
     }
@@ -2469,15 +2540,15 @@ static void editor_draw_light_axes(Editor* restrict ed, Frame* restrict fg) {
     ed->marker_valid[MARKER_SLOT_AXES] = true;
 }
 
-/** @brief Redraw all light markers (axis triad + points + sun gizmo) into FG
+/** @brief Redraw all light markers (axis triad + points + sun gizmo) into TL
  *         (call after field_draw_scene). The triad is drawn first so the light
  *         marker diamond paints over the axis origin. */
 static void editor_markers_draw(Editor* restrict ed) {
-    Frame* fg = ed->field->layer[FG];
-    editor_draw_light_axes(ed, fg);
+    Frame* tl = ed->field->layer[TL];   /* TL: above the FG voxel-wire overlay */
+    editor_draw_light_axes(ed, tl);
     for (uint32_t i = 0; i < ed->point_count; ++i)
-        editor_draw_light_marker(ed, i, fg);
-    editor_draw_sun_gizmo(ed, fg);
+        editor_draw_light_marker(ed, i, tl);
+    editor_draw_sun_gizmo(ed, tl);
 }
 
 /** @brief Is the screen point over the viewport entity (not over a panel)? */
@@ -3594,7 +3665,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.tg_clear && tg ? (int)(tg->at[0].bounds.r - ed.tg_clear->bounds.r) : -1, pad,
               ed.tg_gen ? (int)(ed.tg_gen->bounds.b - ed.tg_gen->bounds.t) : -1, btnh);
         /* the mesh widget's SAVE/LOAD button row fills its content row the
-         * same way (mesh.scm row 4) */
+         * same way (mesh.scm row 5) */
         CHECK(ed.save_btn && ed.load_btn && me &&
               ed.save_btn->bounds.l == me->at[0].bounds.l + (int32_t)pad &&
               ed.load_btn->bounds.l - ed.save_btn->bounds.r == (int32_t)gap &&
@@ -3637,14 +3708,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.brush_slider && tb ? (int)(ed.brush_slider->bounds.l - tb->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.brush_slider ? (int)(ed.brush_slider->bounds.b - ed.brush_slider->bounds.t) : -1, rowh);
-        /* the mesh widget's NORM slider sits on ui-row 1 in the same column */
+        /* the mesh widget's NORM slider sits on ui-row 2 in the same column
+         * (row 0..1 right end is the VOXWIRE icon square, mesh.scm) */
         CHECK(ed.norm_slider && me &&
-              ed.norm_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+              ed.norm_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 2 * pitch) &&
               ed.norm_slider->bounds.l == me->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
               ed.norm_slider->bounds.b - ed.norm_slider->bounds.t == (int32_t)rowh,
               "mesh widget NORM slider on the grid (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
               ed.norm_slider && me ? (int)(ed.norm_slider->bounds.t - me->at[0].bounds.t) : -1,
-              pad + 1 * pitch,
+              pad + 2 * pitch,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.l - me->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.b - ed.norm_slider->bounds.t) : -1, rowh);
@@ -5445,6 +5517,120 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.view_btn_was = false;
     }
 
+    /* VOXWIRE toggle (hexagon-3d icon, right end of the mesh widget's row 0,
+     * spanning rows 0..1): an ST_SPRITE_CHECKBOX in the mesh node; clicking it
+     * flips Viewport.voxel_wire (the wireframe overlay), NOT the view mode */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        CHECK(ed.voxw_box && ed.voxw_box->type == ST_SPRITE_CHECKBOX &&
+              ed.voxw_box->parent == ed.mesh_node,
+              "VOXWIRE toggle exists: ST_SPRITE_CHECKBOX in the mesh widget");
+        {
+            const Node* mn = ed.mesh_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t chk = editor_s7_uid(&ed, "ui-check");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const int32_t side = (int32_t)(2 * chk + gap);
+            CHECK(ed.voxw_box->bounds.r - mn->at[0].bounds.r == -(int32_t)pad &&
+                  ed.voxw_box->bounds.t - mn->at[0].bounds.t == (int32_t)pad &&
+                  (int32_t)ed.voxw_box->width == side && (int32_t)ed.voxw_box->height == side,
+                  "VOXWIRE toggle is a %d px square at the right end of row 0, spanning rows 0..1 "
+                  "(r-off=%d t-off=%d w=%d h=%d)", side,
+                  mn->at[0].bounds.r - ed.voxw_box->bounds.r,
+                  ed.voxw_box->bounds.t - mn->at[0].bounds.t,
+                  ed.voxw_box->bounds.r - ed.voxw_box->bounds.l,
+                  ed.voxw_box->bounds.b - ed.voxw_box->bounds.t);
+        }
+        CHECK(((Checkbox*)ed.voxw_box->extension)->sprite != nullptr,
+              "VOXWIRE toggle has its hexagon-3d sprite attached");
+        editor_poll_mesh(&ed);
+        CHECK(!ext->voxel_wire, "voxel wireframe overlay off by default");
+        {
+            const int wx = (ed.voxw_box->bounds.l + ed.voxw_box->bounds.r) / 2;
+            const int wy = (ed.voxw_box->bounds.t + ed.voxw_box->bounds.b) / 2;
+            const int mode0 = ext->mode;
+            editor_press(&ed, wx, wy, LMB, 0);
+            editor_release(&ed, wx, wy, LMB);
+            editor_poll_mesh(&ed);
+            CHECK(ext->voxel_wire, "clicking VOXWIRE turns the overlay ON");
+            CHECK(ext->mode == mode0, "VOXWIRE click does not change the view mode (%d)", ext->mode);
+            editor_press(&ed, wx, wy, LMB, 0);
+            editor_release(&ed, wx, wy, LMB);
+            editor_poll_mesh(&ed);
+            CHECK(!ext->voxel_wire, "clicking VOXWIRE again turns the overlay OFF");
+        }
+    }
+
+    /* VOX OPACITY slider (mesh widget ui-row 6, grip style): drives the wire
+     * overlay alpha 0..1 -> 0..255; default 0.5 = 50% (alpha 0x80) */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        CHECK(ed.voxo_slider && ed.voxo_slider->parent == ed.mesh_node &&
+              ed.voxo_slider->type == ST_SLIDER,
+              "VOX OPACITY slider exists in the mesh widget");
+        {
+            const Node* me = ed.mesh_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+            const uint32_t labelw = editor_s7_uid(&ed, "ui-label-w");
+            const uint32_t rowh = editor_s7_uid(&ed, "ui-row-h");
+            CHECK(ed.voxo_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 6 * pitch) &&
+                  ed.voxo_slider->bounds.l - me->at[0].bounds.l == (int32_t)(pad + labelw + gap) &&
+                  ed.voxo_slider->bounds.b - ed.voxo_slider->bounds.t == (int32_t)rowh,
+                  "VOX OPACITY slider on ui-row 6 in the control column (t-off=%d want %u, l-off=%d want %u, h=%d want %u)",
+                  ed.voxo_slider ? (int)(ed.voxo_slider->bounds.t - me->at[0].bounds.t) : -1, pad + 6 * pitch,
+                  ed.voxo_slider ? (int)(ed.voxo_slider->bounds.l - me->at[0].bounds.l) : -1, pad + labelw + gap,
+                  ed.voxo_slider ? (int)(ed.voxo_slider->bounds.b - ed.voxo_slider->bounds.t) : -1, rowh);
+        }
+        editor_poll_mesh(&ed);
+        CHECK(fabsf(ed.voxw_opacity - 0.5f) < 1e-3f && field_viewport_voxw_alpha == 0x80,
+              "default opacity 0.5 -> alpha 0x80, 50%% (op=%.2f alpha=%u)",
+              ed.voxw_opacity, field_viewport_voxw_alpha);
+        /* drive the slider to 0.25 -> alpha 64, redraw, wire px carry alpha 64 */
+        editor_set_slider(ed.voxo_slider, 0.25f);
+        editor_poll_mesh(&ed);
+        CHECK(fabsf(ed.voxw_opacity - 0.25f) < 1e-3f && field_viewport_voxw_alpha == 64,
+              "slider 0.25 -> alpha 64 (op=%.2f alpha=%u)", ed.voxw_opacity, field_viewport_voxw_alpha);
+        ext->voxel_wire = true;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* fg = ed.field->layer[FG];
+        uint64_t w25 = 0;
+        for (uint32_t i = 0; i < fg->width * fg->height; ++i)
+            if ((fg->data[i] & 0xFFu) == 64u) ++w25;
+        CHECK(w25 > 500, "opacity 0.25 redraws the wire at alpha 64 (%llu px)", (unsigned long long)w25);
+        /* opacity 0 hides the overlay entirely: FG with the overlay ON at
+         * alpha 0 must be pixel-identical to FG with the overlay OFF */
+        editor_set_slider(ed.voxo_slider, 0.0f);
+        editor_poll_mesh(&ed);
+        ext->voxel_wire = true;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* fga = ed.field->layer[FG];
+        ext->voxel_wire = false;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* fgb = ed.field->layer[FG];
+        uint64_t diff = 0;
+        for (uint32_t i = 0; i < fgb->width * fgb->height; ++i)
+            if (fgb->data[i] != fga->data[i]) ++diff;
+        CHECK(field_viewport_voxw_alpha == 0 && diff == 0,
+              "opacity 0 -> alpha 0, overlay not drawn (FG identical to overlay-off: %llu differing px)",
+              (unsigned long long)diff);
+        /* restore 50% for the later overlay render checks */
+        editor_set_slider(ed.voxo_slider, 0.5f);
+        editor_poll_mesh(&ed);
+        ext->voxel_wire = false;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        CHECK(field_viewport_voxw_alpha == 0x80, "restored opacity 0.5 -> alpha 0x80");
+    }
+
     /* save/load through the host path: .manifold asset round-trip (cell-exact
      * via the meta sdf slices) + remesh after load + the scene light(s)
      * saved as a top-level (light ...) key and restored on load */
@@ -5529,31 +5715,126 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.field->repaint = true;
     }
 
-    /* voxel debug mode: raw occupied cells drawn into NG in material colours
-     * (the mesh overlay is skipped in this mode) — checked at yaw 0 AND at
-     * yaw pi: the cells are sorted far-to-near by the view-depth key, so the
-     * unshaded +Z faces stay on top at any rotation (the old fixed loop
-     * order only worked at rot = 0 and looked wrong when rotating) */
+    /* voxel WIREFRAME overlay (VOXWIRE toggle, hexagon-3d): occupied cells'
+     * camera-facing EDGES are drawn into FG in the highlight colour, ON TOP of
+     * the mesh, in EVERY view mode — checked at yaw 0 AND yaw pi (cells are
+     * sorted far-to-near by the view-depth key, correct at any yaw), and in
+     * two different view modes */
     {
         auto ext = (Viewport*)ed.viewport->extension;
-        ext->mode = VP_MODE_VOXELS;
+        CHECK(field_viewport_z_color(&ed.world, ed.world.bmin.z) !=
+              field_viewport_z_color(&ed.world, ed.world.bmax.z - 1),
+              "z gradient: floor and ceiling layers get different colours");
+        ext->voxel_wire = true;
         for (int pass = 0; pass < 2; ++pass) {
             ext->rot = pass == 0 ? 0.0f : 3.14159265f;
             ed.viewport->repaint = true;
             ed.field->repaint = true;
             field_draw_scene(ed.field);
-            Frame* ng = ed.field->layer[NG];
-            uint64_t vox = 0;
-            for (uint32_t i = 0; i < ng->width * ng->height; ++i) {
-                const uint32_t px = ng->data[i];
-                for (int m = 1; m < 8; ++m)
-                    if (px == editor_sw_palette((uint8_t)m)) { ++vox; break; }   /* top faces, unshaded */
+            Frame* fg = ed.field->layer[FG];
+            /* FG also carries the panel widgets (opaque); the wire overlay is
+             * exactly the set of alpha=0x80 pixels in the viewport area */
+            uint64_t wire = 0;
+            uint32_t seen[256]; uint32_t nseen = 0;
+            for (uint32_t i = 0; i < fg->width * fg->height; ++i) {
+                const uint32_t px = fg->data[i];
+                if ((px & 0xFFu) != 0x80u) continue;   /* 50% transparent wire */
+                ++wire;
+                bool found = false;
+                for (uint32_t s = 0; s < nseen; ++s)
+                    if (seen[s] == px) { found = true; break; }
+                if (!found && nseen < 256) seen[nseen++] = px;
             }
-            CHECK(vox > 1000, "voxel view at rot=%s renders occupied cells in material colours (%llu px)",
-                  pass == 0 ? "0" : "pi", (unsigned long long)vox);
+            CHECK(wire > 500 && nseen > 8,
+                  "voxel wire overlay at rot=%s draws cell edges into FG with a z colour gradient, "
+                  "50%% transparent (%llu px at alpha=0x80, %u distinct layer colours)",
+                  pass == 0 ? "0" : "pi", (unsigned long long)wire, nseen);
         }
+        /* alongside the main view: NG still holds the rendered mesh underneath */
         ext->rot = 0.0f;
         ext->mode = VP_MODE_LIT;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* ng = ed.field->layer[NG];
+        uint64_t mesh = 0;
+        for (uint32_t i = 0; i < ng->width * ng->height; ++i)
+            if (ng->data[i] != vp_col_background && (ng->data[i] >> 24 & 0xFF) > 100) ++mesh;
+        CHECK(mesh > 1000, "voxel wire is an overlay: the mesh still renders underneath in NG (%llu px)",
+              (unsigned long long)mesh);
+        /* and in another view mode too (every type) */
+        ext->mode = VP_MODE_WIREFRAME;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* fg2 = ed.field->layer[FG];
+        uint64_t wire2 = 0;
+        for (uint32_t i = 0; i < fg2->width * fg2->height; ++i)
+            if ((fg2->data[i] & 0xFFu) == 0x80u) ++wire2;
+        CHECK(wire2 > 500, "voxel wire also draws in WIREFRAME mode, 50%% transparent (%llu px)",
+              (unsigned long long)wire2);
+        ext->mode = VP_MODE_LIT;
+        /* regression: the wire is SN-clipped to the viewport node — zero wire
+         * pixels inside any panel rect (it must never paint over the GUI) */
+        {
+            ed.viewport->repaint = true;
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            Frame* fg = ed.field->layer[FG];
+            const Node* panels[7] = { ed.stats_node, ed.toolbar_node, ed.mesh_node, ed.texture_node,
+                                       ed.sidebar_node,
+                                       ed.tg_gen ? ed.tg_gen->parent : nullptr,
+                                       ed.lt_add ? ed.lt_add->parent : nullptr };
+            /* the wire only ever writes where SN == viewport node id; inside a
+             * panel interior SN is the panel's id, so a wire px there would
+             * mean the clip failed. (Other 0x80-alpha px, e.g. AA icon glyph
+             * edges, are not the wire — hence the SN comparison.) */
+            const uint32_t vp_node = (uint32_t)(ed.viewport_node - ed.field->node);
+            Frame* sn = ed.field->layer[SN];
+            uint64_t in_panels = 0;
+            for (int p = 0; p < 7; ++p) {
+                if (!panels[p] || !panels[p]->visible) continue;
+                const ltrb32u r = panels[p]->at[0].bounds;
+                /* interior only (inset 2 px): a border pixel can still carry
+                 * the viewport's SN id at the stencil boundary */
+                for (uint32_t y = r.t + 2; y + 2 <= r.b && y < fg->height; ++y)
+                    for (uint32_t x = r.l + 2; x + 2 <= r.r && x < fg->width; ++x)
+                        if ((fg->data[y * fg->width + x] & 0xFFu) == 0x80u &&
+                            sn->data[y * sn->width + x] == vp_node)
+                            ++in_panels;
+            }
+            CHECK(in_panels == 0,
+                  "voxel wire SN-clipped to the scene: 0 wire px inside the panel rects (%llu)",
+                  (unsigned long long)in_panels);
+        }
+        /* regression: a non-full scene frame (mouse hover move over the mesh +
+         * the per-frame marker clear/draw) must NOT erase the wire — hover and
+         * gizmos now live in TL, so FG keeps its pixels */
+        {
+            Frame* fg = ed.field->layer[FG];
+            uint64_t before = 0;
+            for (uint32_t i = 0; i < fg->width * fg->height; ++i)
+                if ((fg->data[i] & 0xFFu) == 0x80u) ++before;
+            editor_cursor_at(&ed, (int)(w / 2), (int)(h / 2));   /* hover move over the scene */
+            editor_markers_clear(&ed);
+            ed.viewport->repaint = true;
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            editor_cursor_at(&ed, (int)(w / 2) + 17, (int)(h / 2) - 11);   /* another move */
+            editor_markers_clear(&ed);
+            ed.viewport->repaint = true;
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            uint64_t after = 0;
+            for (uint32_t i = 0; i < fg->width * fg->height; ++i)
+                if ((fg->data[i] & 0xFFu) == 0x80u) ++after;
+            CHECK(before > 500 && after == before,
+                  "hover moves + marker clear/draw do not erase the wire (FG wire px %llu -> %llu)",
+                  (unsigned long long)before, (unsigned long long)after);
+        }
+        ext->voxel_wire = false;
         ed.viewport->repaint = true;
         ed.field->repaint = true;
     }
@@ -5960,7 +6241,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 ed.field->repaint = true;
                 field_draw_scene(ed.field);
                 editor_markers_draw(&ed);
-                Frame* fg = ed.field->layer[FG];
+                Frame* fg = ed.field->layer[TL];   /* markers live in TL now (above the FG wire) */
                 const uint32_t cxp = (uint32_t)sx, cyp = (uint32_t)sy;
                 CHECK(fg->data[cyp * fg->width + cxp] == (uint32_t)GREEN,
                       "selected marker centre is solid pal-green (got %08x)",
@@ -6112,7 +6393,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 ed.field->repaint = true;
                 field_draw_scene(ed.field);
                 editor_markers_draw(&ed);
-                Frame* fg = ed.field->layer[FG];
+                Frame* fg = ed.field->layer[TL];   /* markers live in TL now (above the FG wire) */
                 float psx, psy;
                 field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                        ed.points[0].z, &psx, &psy);
@@ -6138,7 +6419,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 field_draw_scene(ed.field);
                 editor_markers_draw(&ed);
                 ed.light.dx = sdx; ed.light.dy = sdy; ed.light.dz = sdz;
-                Frame* fg = ed.field->layer[FG];
+                Frame* fg = ed.field->layer[TL]   /* markers live in TL now */;
                 const uint32_t swant[3] = { (uint32_t)RED, (uint32_t)GREEN, (uint32_t)BLUE };
                 bool saxes_ok = ed.marker_valid[MARKER_SLOT_AXES];
                 for (int a = 0; a < 3; ++a) {
@@ -6233,7 +6514,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
             ed.field->repaint = true;
             field_draw_scene(ed.field);
             editor_markers_draw(&ed);
-            Frame* fg = ed.field->layer[FG];
+            Frame* fg = ed.field->layer[TL]   /* markers live in TL now */;
             const ltrb32u sr = ed.marker_rects[MARKER_SLOT_AXES];
             CHECK(ed.marker_valid[MARKER_SLOT_AXES] &&
                   sr.l < fg->width && sr.t < fg->height &&

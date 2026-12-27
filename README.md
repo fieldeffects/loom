@@ -148,12 +148,20 @@ click stacks its own layer).
 - **Antialiasing**: the mesh pass renders at the backend's MSAA sample count
   (silhouette AA). No post-processing.
 - **Render views** (toolbar `VIEW` cycles; also `LOOM_TEST_VIEW2=<mode>`):
-  lit surface-nets / raw voxel cells / wireframe / normals /
+  lit surface-nets / wireframe / normals /
   material ids / SDF slice / dirty-chunk flash.
   The SDF slice shows the
   ±6-cell distance band on one z-plane; the wheel scrolls the plane while in
   that mode, and brush stamps move it only while the SDF view is active
   (clicking in other modes no longer jumps the layer you see later).
+  Separately, the mesh widget's **VOXWIRE** toggle (hexagon-3d icon) draws the
+  occupied cells as a voxel WIREFRAME overlay on top of the current view — in
+  every view mode, not as a mode of its own. The overlay is SN-clipped to the
+  viewport node (never over the GUI panels), edges are coloured by a z-axis
+  hue gradient (red at the floor -> magenta at the ceiling), and drawn with
+  the opacity set by the mesh widget's **OPACITY** slider (0..1, default 0.5 =
+  50% transparent over the main view). Hover marker and light gizmos live in
+  the TL layer above the overlay so their redraws never erase it.
 - **s7 content plane**: `editor/tuning.scm` — sun direction, ambient and
   intensity, brush defaults and the material table (id, rgb, roughness,
   metallic) — read back by the host at startup (AGENTS.md §3.2: Scheme
@@ -303,7 +311,8 @@ restamps one layer instead of piling up; the next stroke re-snapshots),
 TEX 1..6 texture-index
 radio, BRUSH radius, NORM slider
 (surface-nets normal gradient step h, in cells), VIEW
-debug-cycle, SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
+debug-cycle, VOXWIRE toggle (hexagon-3d icon: voxel wireframe overlay on top
+of any view), SAVE/LOAD as a `.manifold` asset (`loom-save.manifold/`), live
 stats line (remesh ms, dirty chunks, triangles, buffer uploads, memory).
 
 ## What is verified (and how)

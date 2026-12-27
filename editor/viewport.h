@@ -80,6 +80,42 @@ static inline void field_viewport_set_palette(uint32_t background, uint32_t grid
     return (r << 24) | (g << 16) | (b << 8) | (c & 0xFF);
 }
 
+/** @brief Voxel-wireframe overlay opacity (VOX OPACITY slider, 0..255).
+ *  Default 0x80 = 50%. Part of the full-redraw signature (Viewport.sig_voxa),
+ *  so changing it restamps FG. 0 = overlay hidden (not drawn at all). */
+static uint8_t field_viewport_voxw_alpha = 0x80;
+
+/** @brief HSV -> 0xRRGGBBAA (h in degrees, s/v in 0..1, alpha 0xFF). Used for
+ *  the computed voxel-wireframe z-gradient — not a palette constant. */
+[[nodiscard]] static inline uint32_t field_viewport_hsv(float h, float s, float v) {
+    h = fmodf(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    const float c = v * s;
+    const float x = c * (1.0f - fabsf(fmodf(h / 60.0f, 2.0f) - 1.0f));
+    const float m = v - c;
+    float r, g, b;
+    if      (h <  60.0f) { r = c; g = x; b = 0.0f; }
+    else if (h < 120.0f) { r = x; g = c; b = 0.0f; }
+    else if (h < 180.0f) { r = 0.0f; g = c; b = x; }
+    else if (h < 240.0f) { r = 0.0f; g = x; b = c; }
+    else if (h < 300.0f) { r = x; g = 0.0f; b = c; }
+    else                 { r = c; g = 0.0f; b = x; }
+    const uint32_t R = (uint32_t)(fminf(fmaxf(r + m, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const uint32_t G = (uint32_t)(fminf(fmaxf(g + m, 0.0f), 1.0f) * 255.0f + 0.5f);
+    const uint32_t B = (uint32_t)(fminf(fmaxf(b + m, 0.0f), 1.0f) * 255.0f + 0.5f);
+    return (R << 24) | (G << 16) | (B << 8) | 0xFFu;
+}
+
+/** @brief Voxel-wireframe colour for world layer z: a hue ramp over the whole
+ *  workspace height (red at the floor -> magenta at the ceiling, 300 deg
+ *  sweep), so each z layer reads as its own colour. Alpha comes from
+ *  field_viewport_voxw_alpha (the VOX OPACITY slider; default 0x80 = 50%). */
+[[nodiscard]] static inline uint32_t field_viewport_z_color(const SField* restrict f, int32_t z) {
+    const int32_t hgt = f->bmax.z - f->bmin.z;
+    const float t = hgt > 1 ? (float)(z - f->bmin.z) / (float)(hgt - 1) : 0.0f;
+    return (field_viewport_hsv(300.0f * t, 0.85f, 1.0f) & 0xFFFFFF00u) | field_viewport_voxw_alpha;
+}
+
 /** @brief Debug render modes for the mesh paths (toolbar VIEW cycles these). */
 typedef enum {
     VP_MODE_LIT = 0,      ///< lit + shadowed (default)
@@ -88,7 +124,6 @@ typedef enum {
     VP_MODE_MATERIAL,     ///< flat material ids
     VP_MODE_SDF,          ///< SDF slice overlay (software, this file)
     VP_MODE_DIRTY,        ///< flash remeshed chunks
-    VP_MODE_VOXELS,       ///< raw voxels (cube faces) instead of the extracted surface
     VP_MODE_LIMIT
 } VpDebugMode;
 
@@ -118,6 +153,11 @@ typedef struct Viewport {
     int32_t mode;
     float   slice_z;
 
+    /* Voxel-wireframe overlay (mesh widget's hexagon-3d toggle): when on,
+     * every occupied cell's camera-facing edges are drawn as WIREFRAME into
+     * FG — on top of the mesh, in EVERY view mode (not a mode of its own). */
+    bool voxel_wire;
+
     /* Scene signature of the last FULL NG draw (background + grid + slice).
      * Unchanged view + unchanged mode + unchanged volume => skip the NG
      * rebuild entirely (the volume revision is part of the signature so a
@@ -127,6 +167,8 @@ typedef struct Viewport {
     float    sig_rot, sig_zoom, sig_pan_x, sig_pan_y;
     int32_t  sig_mode;
     float    sig_slice_z;
+    bool     sig_voxw;
+    uint8_t  sig_voxa;   ///< voxel-wire alpha seen at last full redraw
     uint64_t sig_rev;
     uint64_t sig_tex;    ///< albedo-texture generation seen at last full redraw
 } Viewport;
@@ -171,8 +213,8 @@ static void (*field_viewport_mesh_sw)(Frame* restrict layer, const ltrb32u* rest
  *  signature notices and the software mesh overlay is re-rasterized. */
 static uint64_t field_viewport_tex_gen;
 
-/** @brief Host hook: material id -> 0xRRGGBBAA colour (used by the voxel
- *         debug view, VP_MODE_VOXELS). Null = fall back to vp_col_highlight. */
+/** @brief Host hook: material id -> 0xRRGGBBAA colour (used by the software
+ *         mesh raster). Null = fall back to vp_col_highlight. */
 static uint32_t (*field_viewport_mat_color)(uint8_t mat);
 
 static inline void field_viewport_trig(const Entity* restrict e, ViewTrig* restrict t) {
@@ -318,6 +360,38 @@ static void field_viewport_draw_line(Frame* restrict frame, const ltrb32u* restr
     field_frame_mark(frame, l, t, r, bb);
 }
 
+/** @brief Like field_viewport_draw_line, but skips pixels whose SN stencil
+ *  value differs from @p sn_id — used for viewport-scene overlays (voxel
+ *  wireframe) that must stay OUT of panel rects: the SN layer holds the
+ *  topmost node's index per pixel, so clipping to the viewport node's id
+ *  keeps the overlay inside the scene area even though the viewport entity
+ *  spans the whole window. */
+static void field_viewport_draw_line_sn(Frame* restrict frame, const ltrb32u* restrict b,
+                                        const Frame* restrict sn, uint32_t sn_id,
+                                        float x0, float y0, float x1, float y1, uint32_t colour) {
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float len = sqrtf(dx * dx + dy * dy);
+    const int steps = (int)ceilf(len) + 1;
+    if (steps <= 0) return;
+    const uint32_t w = frame->width;
+    for (int i = 0; i <= steps; ++i) {
+        const float fi = (float)i / (float)steps;
+        const int32_t px = (int32_t)floorf(x0 + dx * fi);
+        const int32_t py = (int32_t)floorf(y0 + dy * fi);
+        if (px < (int32_t)b->l || px > (int32_t)b->r || py < (int32_t)b->t || py > (int32_t)b->b)
+            continue;
+        if ((uint32_t)px < frame->width && (uint32_t)py < frame->height &&
+            (uint32_t)px < sn->width && (uint32_t)py < sn->height &&
+            field_frame_get(sn, (uint32_t)px, (uint32_t)py) == sn_id)
+            frame->data[(uint32_t)py * w + (uint32_t)px] = colour;
+    }
+    const int32_t l = (int32_t)floorf(fminf(x0, x1)) - 1;
+    const int32_t t = (int32_t)floorf(fminf(y0, y1)) - 1;
+    const int32_t r = (int32_t)ceilf(fmaxf(x0, x1)) + 1;
+    const int32_t bb = (int32_t)ceilf(fmaxf(y0, y1)) + 1;
+    field_frame_mark(frame, l, t, r, bb);
+}
+
 /** @brief Fill one convex quad (4 screen points) with a flat colour — the
  *         SDF-slice overlay's cell squares and the voxel-view cube faces.
  *         Scanline and x ranges are rounded OUTWARD (floor/ceil): adjacent
@@ -407,21 +481,30 @@ static int vxcell_cmp(const void* a, const void* b) {
 }
 
 /**
- * @brief Voxel debug view (VP_MODE_VOXELS): every occupied cell (sdf < 0) is
- *        drawn as a cube — but only its three CAMERA-FACING faces (picked from
- *        the view axis for the current yaw), and only where the neighbour
- *        across the face is empty (hidden-face culling, so interior cells draw
- *        nothing). Cells are gathered and sorted by the view-depth key
+ * @brief Voxel-WIREFRAME overlay (Viewport.voxel_wire, the mesh widget's
+ *        hexagon-3d toggle): every occupied cell (sdf < 0) is drawn as the
+ *        EDGES of its three CAMERA-FACING faces (picked from the view axis
+ *        for the current yaw), and only where the neighbour across the face
+ *        is empty (hidden-line culling, so interior cells draw nothing).
+ *        Unlike the old VP_MODE_VOXELS view this is an OVERLAY: it draws into
+ *        FG, on top of the mesh, in EVERY view mode — the main view keeps
+ *        rendering underneath. Cells are gathered and sorted by the
+ *        view-depth key
  *            d = wx*(c+s) + wy*(c-s) + wz        (c/s = cos/sin of ext->rot)
  *        which is the projection's null direction rotated back to world
- *        space — correct for ANY yaw. The old fixed x/y/z loop order only
- *        painted far-to-near at rot = 0, which is why rotating looked wrong.
- *        Face colour comes from the material (host hook field_viewport_mat_color;
- *        falls back to vp_col_highlight), shaded per axis. Derived view over
- *        the bound volume.
- */
-static void field_viewport_draw_voxels(Viewport* restrict ext, Frame* restrict layer,
-                                       const ltrb32u* restrict b, const ViewTrig* restrict vt) {
+ *        space — correct for ANY yaw. Edges are drawn with a per-LAYER colour
+ *        gradient along z (field_viewport_z_color: hue ramp over the workspace
+ *        height), dimmed per face axis for depth, so each z layer is visually
+ *        distinct. Derived view over the bound volume.
+ *
+ *        The edges are SN-CLIPPED to the viewport node (@p sn / @p sn_id):
+ *        the viewport entity spans the whole window, but the wire must stay
+ *        inside the scene area — over panel rects the SN holds the panel's
+ *        node id, so those pixels are skipped and the overlay never paints
+ *        over the GUI widgets/panel backgrounds. */
+static void field_viewport_draw_voxel_wire(Viewport* restrict ext, Frame* restrict layer,
+                                           const ltrb32u* restrict b, const ViewTrig* restrict vt,
+                                           const Frame* restrict sn, uint32_t sn_id) {
     SField* f = field_viewport_volume;
     if (!f || !f->chunk_count) return;
     (void)ext;
@@ -484,11 +567,10 @@ static void field_viewport_draw_voxels(Viewport* restrict ext, Frame* restrict l
     for (uint32_t i = 0; i < n; ++i) {
         const VxCell* c = &cells[i];
         const float wx = (float)c->x, wy = (float)c->y, wz = (float)c->z;
-        const uint32_t base = field_viewport_mat_color
-                              ? field_viewport_mat_color(c->mat) : vp_col_highlight;
+        const uint32_t base = field_viewport_z_color(f, c->z);   /* z-layer gradient */
         for (int k = 0; k < 3; ++k) {
             const int fi = vis[k];
-            /* hidden-face cull: neighbour across this face occupied? */
+            /* hidden-line cull: neighbour across this face occupied? */
             if (sfield_get_sdf(f, c->x + fnorm[fi][0], c->y + fnorm[fi][1],
                                c->z + fnorm[fi][2]) < 0.0f)
                 continue;
@@ -500,16 +582,23 @@ static void field_viewport_draw_voxels(Viewport* restrict ext, Frame* restrict l
                     wy + (float)faces[fi][j][1],
                     wz + (float)faces[fi][j][2],
                     &p[j][0], &p[j][1]);
-            field_viewport_fill_quad(layer, b, p, field_viewport_shade(base, shade_axis[ax]));
+            /* wireframe: the face's four edges (shared edges just overdraw) */
+            const uint32_t col = field_viewport_shade(base, shade_axis[ax]);
+            for (int j = 0; j < 4; ++j) {
+                const int j2 = (j + 1) & 3;
+                field_viewport_draw_line_sn(layer, b, sn, sn_id,
+                                            p[j][0], p[j][1], p[j2][0], p[j2][1], col);
+            }
         }
     }
 }
 
 /**
  * @brief Sector draw: background + ground grid into NG, the SDF-slice debug
- *        overlay when the mode is active, then the hover marker into FG
- *        (tracked dirty rect — hover-only repaints stay cheap). The mesh
- *        renderers composite the world itself over/instead of NG.
+ *        overlay when the mode is active, the mesh overlay in every mode,
+ *        then FG (rebuilt on full draws): the voxel-wireframe overlay when
+ *        enabled + the hover marker (tracked dirty rect — hover-only repaints
+ *        stay cheap). The mesh renderers composite the world itself over NG.
  *
  *         A repaint whose scene signature matches the last full draw skips
  *         the NG rebuild — plain mouse movement must not cost a fullscreen
@@ -530,6 +619,8 @@ static void field_viewport_draw(Entity* restrict entity) {
                       ext->sig_rot != ext->rot || ext->sig_zoom != ext->zoom ||
                       ext->sig_pan_x != ext->pan_x || ext->sig_pan_y != ext->pan_y ||
                       ext->sig_mode != ext->mode || ext->sig_slice_z != ext->slice_z ||
+                      ext->sig_voxw != ext->voxel_wire ||
+                      ext->sig_voxa != field_viewport_voxw_alpha ||
                       ext->sig_rev != vol_rev ||
                       ext->sig_tex != field_viewport_tex_gen;
 
@@ -543,6 +634,8 @@ static void field_viewport_draw(Entity* restrict entity) {
         ext->sig_pan_y  = ext->pan_y;
         ext->sig_mode   = ext->mode;
         ext->sig_slice_z = ext->slice_z;
+        ext->sig_voxw   = ext->voxel_wire;
+        ext->sig_voxa   = field_viewport_voxw_alpha;
         ext->sig_rev    = vol_rev;
         ext->sig_tex    = field_viewport_tex_gen;
 
@@ -574,20 +667,31 @@ static void field_viewport_draw(Entity* restrict entity) {
         if (ext->mode == VP_MODE_SDF)
             field_viewport_draw_slice(ext, layer, b, &vt);
 
-        /* Voxel debug view (only in that mode): raw occupied cells. */
-        if (ext->mode == VP_MODE_VOXELS)
-            field_viewport_draw_voxels(ext, layer, b, &vt);
-
-        /* Software mesh overlay (host hook; null on the GPU path, and
-         * skipped in voxel mode — the viewport draws raw cells instead). */
-        if (field_viewport_mesh_sw && ext->mode != VP_MODE_VOXELS)
+        /* Software mesh overlay (host hook; null on the GPU path). Drawn in
+         * EVERY mode — the voxel wireframe is an FG overlay, not a mode. */
+        if (field_viewport_mesh_sw)
             field_viewport_mesh_sw(layer, b, &vt);
+
+        /* FG is rebuilt on every full draw: clear the viewport's rect, then
+         * stamp the voxel-wireframe overlay on top of everything (all modes;
+         * skipped entirely at opacity 0). The overlay is SN-clipped to the
+         * viewport node so it never covers panel widgets/backgrounds. */
+        {
+            Frame* hlayer = field->layer[FG];
+            field_draw_ltrb_f(hlayer, b, 0);
+            if (ext->voxel_wire && field_viewport_voxw_alpha > 0)
+                field_viewport_draw_voxel_wire(ext, hlayer, b, &vt,
+                                               field->layer[SN],
+                                               (uint32_t)entity->parent->index);
+        }
     }
 
-    /* Hover marker (world-space cross at the picked surface point), always in
-     * FG so it composites over the rendered meshes. */
+    /* Hover marker (world-space cross at the picked surface point). Drawn into
+     * TL — ABOVE FG — so its erase/redraw cycle on every mouse move never
+     * punches holes into the FG voxel-wire overlay (layers are persistent;
+     * an FG erase would only be repaired by the next full viewport redraw). */
     { LOOM_ZONE("vp:hover");
-    Frame* hlayer = field->layer[FG];
+    Frame* hlayer = field->layer[TL];
     if (ext->hover_px_valid) {
         const ltrb32u old = { ext->hover_px_l, ext->hover_px_t, ext->hover_px_r, ext->hover_px_b };
         field_draw_ltrb_f(hlayer, &old, 0);
