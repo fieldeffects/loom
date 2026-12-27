@@ -88,7 +88,7 @@ editor/mesh.scm         strip (18 px wide, LEFT|TOP|BOTTOM anchored = full
 editor/texture.scm      window height) whose sprite-checkbox toggles (pencil /
 editor/stats.scm         chart-candle / background / graph icons) show/hide the
                          other left-docked panels: the brush widget
-                         (toolbar.scm: BRUSH + ADD/SUB + FREEZE + SHAPE circle/square), the
+                         (toolbar.scm: BRUSH + ADD/SUB + SHAPE circle/square + CONG + FREEZE), the
                          mesh/tools widget
                          (mesh.scm: VIEW/NORM/SNETS/DCON/SAVE/LOAD), the
                          texture widget (texture.scm: TEXTURE switch + the

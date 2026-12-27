@@ -133,7 +133,8 @@ BLEND slider, plus the neighbour material id) that the renderers interpolate,
 instead of the hard per-quad material pick. The texture widget's FILL button (droplet icon, the square
 right of the 2x8 TEX grid) stamps a 1-cell-thick layer of the selected TEX
 index on top of the existing terrain — one new solid cell above each column's
-topmost solid cell, existing cells untouched, empty columns skipped.
+topmost solid cell, existing cells untouched, empty columns skipped (each
+click stacks its own layer).
 
 ## Rendering and engine integration
 
@@ -294,7 +295,11 @@ and grip follow); over the viewport it scrolls the SDF slice in SDF mode.
 Every slider (toolbar, terragen, lights) is narrow and followed by a
 value readout field. Toolbar: ADD/SUB brush radio + FREEZE toggle (stack-push
 icon; when on, ADD/SUB stamp only a 1-voxel-thick layer, XY radius from the
-BRUSH slider) + SHAPE radio (circle/square icons: ball vs cube footprint),
+BRUSH slider) + SHAPE radio (circle/square icons: ball vs cube footprint) + CONG toggle
+(congruent-to icon, freeze-mode only: the 1-layer stamp follows the terrain
+height per column, referenced to the mesh as of brush PRESS — edits made during
+the same press..release drag are ignored, so dragging over the same spot
+restamps one layer instead of piling up; the next stroke re-snapshots),
 TEX 1..6 texture-index
 radio, BRUSH radius, NORM slider
 (surface-nets normal gradient step h, in cells), VIEW

@@ -192,6 +192,10 @@ static const char editor_icon_square_svg[] = {
     #embed "../assets/ui/icons/square.svg"
     , 0
 };
+static const char editor_icon_congruent_to_svg[] = {
+    #embed "../assets/ui/icons/congruent-to.svg"
+    , 0
+};
 static const struct { const char* name; const char* data; } editor_icons_svg[] = {
     { "pencil",       editor_icon_pencil_svg       },
     { "chart-candle", editor_icon_chart_candle_svg },
@@ -201,6 +205,7 @@ static const struct { const char* name; const char* data; } editor_icons_svg[] =
     { "stack-push",   editor_icon_stack_push_svg   },
     { "circle",       editor_icon_circle_svg       },
     { "square",       editor_icon_square_svg       },
+    { "congruent-to", editor_icon_congruent_to_svg },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -242,6 +247,9 @@ typedef struct {
     bool        brush_freeze;              ///< FREEZE state: ADD/SUB stamp only a 1-voxel-thick layer (XY radius unchanged)
     Entity*     shape_circle_box, *shape_square_box;  ///< SHAPE radio group 5 (circle/square icons)
     bool        brush_round;               ///< SHAPE state: true = circular footprint (ball/disc), false = square (cube/slab)
+    Entity*     cong_box;                  ///< CONG toggle (congruent-to icon, freeze-mode only)
+    bool        brush_congruent;           ///< CONG state (FREEZE only): the 1-layer stamp follows the terrain height per column
+    int32_t*    cong_snap;                 ///< CONG stroke snapshot: per-column top solid cell captured at brush PRESS (INT32_MIN = not yet captured); edits made during the same press..release drag are ignored, the next stroke re-snapshots. nullptr = no stroke in progress
     Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
     Entity*     texture_box;               ///< TEXTURE toggle checkbox
     Entity*     tex_planar_box;            ///< PLANAR mapping radio (texture widget)
@@ -550,6 +558,8 @@ static void editor_sidebar_attach_sprite(Editor* restrict ed);   /* defined with
 static void editor_fill_attach_sprite(Editor* restrict ed);      /* droplet icon on the texture widget's FILL button */
 static void editor_freeze_attach_sprite(Editor* restrict ed);    /* stack-push icon on the brush widget's FREEZE toggle */
 static void editor_shape_attach_sprite(Editor* restrict ed);     /* circle/square icons on the SHAPE radios */
+static void editor_cong_attach_sprite(Editor* restrict ed);       /* congruent-to icon on the CONG toggle */
+static void editor_cong_stroke_end(Editor* restrict ed);         /* drop the CONG per-stroke top snapshot */
 
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     LOOM_ERR("[editor] build_ui: field\n");
@@ -632,6 +642,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->freeze_box    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-freeze-uid"));
     ed->shape_circle_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-shape-circle-uid"));
     ed->shape_square_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-shape-square-uid"));
+    ed->cong_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-cong-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->mode_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-mode-uid"));
@@ -680,7 +691,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->texture_box || !ed->tex_planar_box || !ed->tex_tri_box ||
         !ed->blend_box || !ed->blend_slider ||
         !ed->brush_slider || !ed->norm_slider || !ed->freeze_box ||
-        !ed->shape_circle_box || !ed->shape_square_box ||
+        !ed->shape_circle_box || !ed->shape_square_box || !ed->cong_box ||
         !ed->view_btn || !ed->mode_box ||
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_sizex || !ed->tg_sizey ||
@@ -696,6 +707,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     editor_freeze_attach_sprite(ed);
     /* attach the circle/square icons to the SHAPE radios */
     editor_shape_attach_sprite(ed);
+    /* attach the congruent-to icon to the CONG toggle */
+    editor_cong_attach_sprite(ed);
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -808,6 +821,7 @@ static void editor_world_resize(Editor* restrict ed, uint32_t sx, uint32_t sy) {
         bmax.y == ed->world.bmax.y && bmax.z == ed->world.bmax.z)
         return;   /* size unchanged — keep the world (and its caches) as is */
     const uint32_t chunk = ed->world.chunk;
+    editor_cong_stroke_end(ed);   /* the snapshot indexes the old world bounds */
     for (uint32_t i = 0; i < ed->mesh_cap; ++i) free(ed->meshes[i].v);
     free(ed->meshes);
     free(ed->mesh_aabb);
@@ -868,6 +882,60 @@ static void editor_clear_world(Editor* restrict ed) {
     sfield_clear(&ed->world);
     ed->field->repaint = true;
     LOOM_ERR("[editor] CLEAR: volume empty\n");
+}
+
+/** @brief Sentinel in Editor.cong_snap: column not captured yet this stroke. */
+#define EDITOR_CONG_SNAP_EMPTY INT32_MIN
+
+/** @brief Begin a CONG stroke (brush PRESS): allocate the per-column top
+ *  snapshot, all entries "not captured". The first CONG stamp that touches a
+ *  column records its topmost solid cell AT THAT MOMENT — since the only
+ *  edits during a stroke come from the brush itself, that equals the mesh
+ *  state at press for every column the stroke reaches. Later stamps of the
+ *  SAME stroke reuse the snapshot, so dragging back and forth over the same
+ *  columns never piles layers up within one stroke. A new press re-snapshots,
+ *  so edits from PREVIOUS strokes are respected again. No-op when a snapshot
+ *  already exists; on alloc failure cong_snap stays nullptr and the brush
+ *  falls back to live tops. */
+static void editor_cong_stroke_begin(Editor* restrict ed) {
+    if (ed->cong_snap) return;
+    SField* f = &ed->world;
+    const size_t n = (size_t)(f->bmax.x - f->bmin.x) * (size_t)(f->bmax.y - f->bmin.y);
+    if (n == 0) return;
+    ed->cong_snap = (int32_t*)malloc(n * sizeof(int32_t));
+    if (ed->cong_snap)
+        for (size_t i = 0; i < n; ++i) ed->cong_snap[i] = EDITOR_CONG_SNAP_EMPTY;
+}
+
+/** @brief End a CONG stroke (brush RELEASE): drop the snapshot. */
+static void editor_cong_stroke_end(Editor* restrict ed) {
+    free(ed->cong_snap);
+    ed->cong_snap = nullptr;
+}
+
+/** @brief Live topmost solid cell of column (x,y), -1 when empty (test helper;
+ *  also the no-snapshot fallback of editor_cong_stroke_top). */
+static int32_t editor_col_top(const SField* restrict f, int32_t x, int32_t y) {
+    for (int32_t z = f->bmax.z - 1; z >= f->bmin.z; --z)
+        if (sfield_get_sdf(f, x, y, z) < 0.0f) return z;
+    return -1;
+}
+
+/** @brief The reference top of column (x,y) for the CURRENT stroke: the
+ *  snapshot value, capturing it from the live field on first touch. Falls
+ *  back to the live topmost solid cell when no snapshot exists (no stroke /
+ *  alloc failure). Returns -1 when the column has no solid cell. */
+static int32_t editor_cong_stroke_top(Editor* restrict ed, const SField* restrict f,
+                                      int32_t x, int32_t y) {
+    if (!ed->cong_snap)
+        return editor_col_top(f, x, y);
+    const size_t idx = (size_t)(x - f->bmin.x) * (size_t)(f->bmax.y - f->bmin.y)
+                     + (size_t)(y - f->bmin.y);
+    int32_t top = ed->cong_snap[idx];
+    if (top != EDITOR_CONG_SNAP_EMPTY) return top;
+    top = editor_col_top(f, x, y);
+    ed->cong_snap[idx] = top;
+    return top;
 }
 
 /** @brief FILL button (texture widget, droplet icon): stamp a 1-cell-thick
@@ -1008,17 +1076,69 @@ static void editor_remesh_frame(Editor* restrict ed, bool busy) {
 
 /* --- editing --------------------------------------------------------------------- */
 
+/** @brief FREEZE+CONG stamp: for every column inside the brush footprint
+ *  (disc when SHAPE=circle, square otherwise; radius = BRUSH slider), find
+ *  the column's reference top and stamp exactly one cell relative to it —
+ *  UNION adds a cell at top+1 (skipped when the column is full), SUBTRACT
+ *  removes the top cell. The reference is the per-stroke snapshot taken at
+ *  brush PRESS (editor_cong_stroke_top): changes made by the tool DURING the
+ *  same press..release drag are ignored, so dragging over the same columns
+ *  repeatedly restamps the same layer instead of piling up; the next stroke
+ *  re-snapshots and sees the terrain as it is then. Columns with no terrain
+ *  are skipped (the brush does nothing there). */
+static void editor_brush_congruent(Editor* restrict ed, float fx, float fy) {
+    SField* restrict f = &ed->world;
+    const float r = ed->brush_radius;
+    const int32_t ri = (int32_t)ceilf(r);
+    const int32_t cx = (int32_t)floorf(fx), cy = (int32_t)floorf(fy);
+    uint64_t stamped = 0;
+    { LOOM_ZONE("brush:congruent");
+    for (int32_t y = cy - ri; y <= cy + ri; ++y)
+        for (int32_t x = cx - ri; x <= cx + ri; ++x) {
+            if (ed->brush_round) {
+                const float dx = (float)x + 0.5f - fx, dy = (float)y + 0.5f - fy;
+                if (sqrtf(dx * dx + dy * dy) > r) continue;   /* disc footprint */
+            }
+            if (x < f->bmin.x || x >= f->bmax.x || y < f->bmin.y || y >= f->bmax.y) continue;
+            const int32_t top = editor_cong_stroke_top(ed, f, x, y);
+            if (top < 0) continue;   /* no terrain here: do nothing */
+            if (ed->brush_op == SFIELD_UNION) {
+                if (top + 1 >= f->bmax.z) continue;   /* column full */
+                stamped += sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                                              (float)(top + 1) + 0.5f,
+                                              0.51f, 0.51f, 0.51f, 0.0f,
+                                              ed->brush_material, SFIELD_UNION);
+            } else {
+                stamped += sfield_brush_box_f(f, (float)x + 0.5f, (float)y + 0.5f,
+                                              (float)top + 0.5f,
+                                              0.51f, 0.51f, 0.51f, 0.0f,
+                                              ed->brush_material, SFIELD_SUBTRACT);
+            }
+        }
+    LOOM_ZONE_END(); }
+    if (stamped)
+        LOOM_ERR("[editor] brush CONG (%s): %llu cells at terrain height\n",
+                 ed->brush_op == SFIELD_UNION ? "ADD" : "SUB", (unsigned long long)stamped);
+}
+
 /** @brief Apply the current brush at a world point (press or drag step).
  *  FREEZE on: stamp a 1-voxel-thick layer instead of a ball — z snapped to
  *  the nearest cell centre, hz = 0.5 so exactly one z-layer is claimed per
  *  column (two adjacent cell centres are 1.0 apart, both can't be within
  *  0.5); the BRUSH slider still sets the XY radius. SHAPE: circle -> round
  *  footprint (sphere, or a true flat cylinder disc when frozen); square ->
- *  box footprint (cube / 1-layer slab). */
+ *  square -> box footprint (cube / 1-layer slab). FREEZE+CONG (congruent-to
+ *  toggle): the 1-layer stamp follows the terrain height per column, referenced
+ *  to the mesh state at brush PRESS — tool edits made during the same
+ *  press..release drag are ignored; the next stroke re-snapshots. Does nothing
+ *  over empty columns (editor_brush_congruent). */
 static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z) {
     LOOM_ZONE("brush");
     const SFCoord c = { (int32_t)floorf(x), (int32_t)floorf(y), (int32_t)floorf(z) };
-    if (ed->brush_freeze) {
+    if (ed->brush_freeze && ed->brush_congruent) {
+        editor_cong_stroke_begin(ed);   /* no-op when the press already began it */
+        editor_brush_congruent(ed, x, y);   /* 1 layer following the terrain per column */
+    } else if (ed->brush_freeze) {
         const float cz = (float)c.z + 0.5f;   /* snap to the cell centre: exactly one z-layer */
         if (ed->brush_round)
             /* circle: true flat cylinder — 1 z-layer, circular xy footprint */
@@ -1067,6 +1187,8 @@ static void editor_apply_brush_at(Editor* restrict ed, float x, float y, float z
 
 /** @brief LMB press: brush at the picked surface (or the ground plane). */
 static void editor_brush_press(Editor* restrict ed, int x, int y) {
+    if (ed->brush_freeze && ed->brush_congruent)
+        editor_cong_stroke_begin(ed);   /* CONG references the mesh as of THIS press */
     SwHit hit;
     if (editor_pick(ed, x, y, &hit)) {
         /* nudge the brush centre out of the surface along the normal so ADD
@@ -1230,6 +1352,9 @@ static bool   g_freeze_spr_icon;                ///< true when the stack-push gl
 static Sprite g_shape_spr[2];                   ///< SHAPE radio sprites (circle / square icons, brush widget)
 static bool   g_shape_spr_ok[2];
 static bool   g_shape_spr_icon[2];
+static Sprite g_cong_spr;                       ///< CONG toggle sprite (congruent-to icon, brush widget)
+static bool   g_cong_spr_ok;
+static bool   g_cong_spr_icon;
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
  *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG twin
@@ -1409,6 +1534,14 @@ static void editor_sidebar_free_sprite(void) {
         g_shape_spr_ok[i] = false;
         g_shape_spr_icon[i] = false;
     }
+    if (g_cong_spr_ok) {
+        for (uint32_t f = 0; f < g_cong_spr.nframes; ++f)
+            field_frame_flush(&g_cong_spr.data[f]);
+        free(g_cong_spr.data);
+        g_cong_spr.data = nullptr;
+        g_cong_spr_ok = false;
+        g_cong_spr_icon = false;
+    }
 }
 
 /** @brief Attach the circle/square icon sprites to the brush widget's SHAPE
@@ -1435,6 +1568,23 @@ static void editor_shape_attach_sprite(Editor* restrict ed) {
         icons[i].box->repaint = true;
         g_shape_spr_ok[i] = true;
     }
+}
+
+/** @brief Attach the congruent-to icon sprite to the brush widget's CONG
+ *  toggle (ST_SPRITE_CHECKBOX, between SHAPE and FREEZE) — same 2-frame
+ *  sprite: frame 0 = off (dim), frame 1 = on. */
+static void editor_cong_attach_sprite(Editor* restrict ed) {
+    if (g_cong_spr_ok || !ed->cong_box) return;
+    const uint32_t bw = ed->cong_box->width, bh = ed->cong_box->height;
+    const uint32_t btn = bw < bh ? bw : bh;
+    const uint32_t side = btn >= 2 ? btn - 2 : btn;
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    editor_sidebar_build_sprite(&g_cong_spr, &g_cong_spr_icon,
+                                "assets/ui/icons/congruent-to.png", side, tint_off, (uint32_t)GRAY);
+    ((Checkbox*)ed->cong_box->extension)->sprite = &g_cong_spr;
+    ed->cong_box->repaint = true;
+    g_cong_spr_ok = true;
 }
 
 /** @brief Attach the stack-push-icon sprite to the brush widget's FREEZE toggle
@@ -1514,6 +1664,10 @@ static void editor_poll_toolbar(Editor* restrict ed) {
         ed->brush_freeze = ed->freeze_box->value[CP_COARSE] > 0.5f;
     /* SHAPE radio group 5 (circle default / square): the brush footprint */
     ed->brush_round = !(ed->shape_square_box && ed->shape_square_box->value[CP_COARSE] > 0.5f);
+    /* CONG toggle (congruent-to icon): only meaningful with FREEZE on — the
+     * 1-layer stamp then follows the terrain height per column */
+    if (ed->cong_box)
+        ed->brush_congruent = ed->cong_box->value[CP_COARSE] > 0.5f;
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
@@ -2502,6 +2656,7 @@ static void editor_release(Editor* restrict ed, int x, int y, uint32_t bm) {
     if (bm == ed->drag_button) {
         ed->drag_mode = DRAG_NONE;
         ed->painting = false;
+        editor_cong_stroke_end(ed);     /* stroke over: drop the CONG snapshot */
     }
 }
 
@@ -3123,6 +3278,7 @@ static int editor_run(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
+    editor_cong_stroke_end(&ed);
     for (int n = 1; n <= EDITOR_TEX_MAX; ++n) free(ed.tex_px[n]);
     editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
@@ -3237,6 +3393,7 @@ static int editor_bench(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
     free(ed.meshes);
     free(ed.mesh_aabb);
+    editor_cong_stroke_end(&ed);
     for (int n = 1; n <= EDITOR_TEX_MAX; ++n) free(ed.tex_px[n]);
     editor_sidebar_free_sprite();
     snets_ctx_free(&ed.snctx);
@@ -3892,11 +4049,13 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   (int32_t)ed.shape_square_box->width == side,
                   "SHAPE radios are %d px squares on rows 1..2 (same size as FREEZE)", side);
             CHECK(ed.shape_circle_box->bounds.l < ed.shape_square_box->bounds.l &&
-                  ed.shape_square_box->bounds.l < ed.freeze_box->bounds.l &&
+                  ed.shape_square_box->bounds.l < ed.cong_box->bounds.l &&
+                  ed.cong_box->bounds.l < ed.freeze_box->bounds.l &&
                   ed.freeze_box->bounds.r - bn->at[0].bounds.r == -(int32_t)pad &&
-                  ed.shape_square_box->bounds.l + side + (int32_t)gap == ed.freeze_box->bounds.l &&
+                  ed.cong_box->bounds.l + side + (int32_t)gap == ed.freeze_box->bounds.l &&
+                  ed.shape_square_box->bounds.l + side + (int32_t)gap == ed.cong_box->bounds.l &&
                   ed.shape_circle_box->bounds.l + side + (int32_t)gap == ed.shape_square_box->bounds.l,
-                  "SHAPE radios placed before the FREEZE square (circle, square, freeze left-to-right)");
+                  "icon squares left-to-right: circle, square, CONG, FREEZE (SHAPE before CONG/FREEZE)");
             CHECK((ed.shape_circle_box->flags & RADIO) && (ed.shape_square_box->flags & RADIO) &&
                   ((Checkbox*)ed.shape_circle_box->extension)->radio_id == 5 &&
                   ((Checkbox*)ed.shape_square_box->extension)->radio_id == 5,
@@ -3995,6 +4154,171 @@ static int editor_headless(uint32_t w, uint32_t h) {
         for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
         editor_remesh_dirty(&ed);
         CHECK(ed.tri_count > 2000, "demo scene restored after the SHAPE test (%llu tris)",
+              (unsigned long long)ed.tri_count);
+    }
+
+    /* CONG toggle (brush widget, congruent-to icon, between SHAPE and FREEZE):
+     * FREEZE-mode only — the 1-layer stamp follows the terrain height per
+     * column and does nothing over empty columns */
+    {
+        CHECK(ed.cong_box && ed.cong_box->type == ST_SPRITE_CHECKBOX &&
+              ed.cong_box->parent == ed.toolbar_node,
+              "CONG toggle exists: ST_SPRITE_CHECKBOX in the brush widget");
+        {
+            const Node* bn = ed.toolbar_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const int32_t side = (int32_t)(ed.freeze_box->width);
+            CHECK((int32_t)ed.cong_box->width == side &&
+                  ed.cong_box->bounds.l + side + (int32_t)gap == ed.freeze_box->bounds.l &&
+                  ed.cong_box->bounds.t == ed.freeze_box->bounds.t,
+                  "CONG toggle is a %d px square directly before FREEZE", side);
+        }
+        CHECK(((Checkbox*)ed.cong_box->extension)->sprite != nullptr,
+              "CONG toggle has its congruent-to sprite attached");
+        editor_poll_toolbar(&ed);
+        CHECK(!ed.brush_congruent, "CONG off by default");
+        {
+            const int cx = (ed.cong_box->bounds.l + ed.cong_box->bounds.r) / 2;
+            const int cy = (ed.cong_box->bounds.t + ed.cong_box->bounds.b) / 2;
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(ed.brush_congruent, "clicking CONG toggles it ON");
+            editor_press(&ed, cx, cy, LMB, 0);
+            editor_release(&ed, cx, cy, LMB);
+            editor_poll_toolbar(&ed);
+            CHECK(!ed.brush_congruent, "and back OFF");
+        }
+
+        /* behavior: two blobs of different heights. FREEZE+CONG+ADD puts exactly
+         * one new cell on top of EACH column's own terrain top inside the radius.
+         * The reference top is snapshotted at PRESS: within ONE stroke
+         * (press..release) repeat stamps restamp the same layer (no piling up),
+         * while a NEW stroke re-snapshots and sees previous strokes' edits.
+         * Empty/outside columns are never touched. */
+        {
+            ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+            ed.shape_circle_box->value[CP_COARSE] = 1.0f; ed.shape_square_box->value[CP_COARSE] = 0.0f;
+            ed.freeze_box->value[CP_COARSE] = 1.0f;
+            ed.cong_box->value[CP_COARSE] = 1.0f;
+            editor_set_slider(ed.brush_slider, 4.0f);
+            editor_poll_toolbar(&ed);
+            sfield_clear(&ed.world);
+            sfield_brush_sphere(&ed.world, (SFCoord){ -4, 0, 6 }, 3.0f, 1, SFIELD_UNION);  /* low blob */
+            sfield_brush_sphere(&ed.world, (SFCoord){  4, 0, 9 }, 3.0f, 1, SFIELD_UNION);  /* high blob */
+            /* snapshot the column tops as they are before any stroke */
+            const int32_t wx = ed.world.bmax.x - ed.world.bmin.x;
+            const int32_t wy = ed.world.bmax.y - ed.world.bmin.y;
+            int32_t* top0 = (int32_t*)malloc((size_t)wx * wy * sizeof(int32_t));
+            for (int32_t y = 0; y < wy; ++y)
+                for (int32_t x = 0; x < wx; ++x) {
+                    const size_t idx = (size_t)x * wy + y;
+                    top0[idx] = editor_col_top(&ed.world, ed.world.bmin.x + x, ed.world.bmin.y + y);
+                }
+            /* STROKE 1 (press..release): ADD, then ADD again at the same point
+             * inside the SAME stroke — the second stamp must restamp, not stack */
+            editor_cong_stroke_begin(&ed);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);   /* brush centre between the blobs */
+            bool ok = true, grew = false, outside = true;
+            for (int32_t y = 0; y < wy && ok; ++y)
+                for (int32_t x = 0; x < wx && ok; ++x) {
+                    const size_t idx = (size_t)x * wy + y;
+                    const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                    const float dx = (float)gx + 0.5f - 0.0f, dy = (float)gy + 0.5f - 0.0f;
+                    const bool inside = sqrtf(dx * dx + dy * dy) <= 4.0f;
+                    int32_t top1 = -1;
+                    for (int32_t z = ed.world.bmax.z - 1; z >= ed.world.bmin.z; --z)
+                        if (sfield_get_sdf(&ed.world, gx, gy, z) < 0.0f) { top1 = z; break; }
+                    if (top0[idx] < 0) {
+                        if (inside && top1 >= 0) outside = false;   /* empty column got stamped */
+                    } else if (inside) {
+                        if (top1 != top0[idx] + 1) ok = false;       /* must grow by exactly 1 */
+                        else grew = true;
+                    } else {
+                        if (top1 != top0[idx]) ok = false;           /* outside: unchanged */
+                    }
+                }
+            CHECK(grew && ok && outside,
+                  "FREEZE+CONG+ADD: every terrain column in the radius grew by exactly 1 at its own height; empty/outside columns untouched");
+            /* ADD again at the same point within the SAME stroke: the reference
+             * is the press-time snapshot, so this restamps the SAME layer */
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            bool idem = true, idem_any = false;
+            for (int32_t y = 0; y < wy && idem; ++y)
+                for (int32_t x = 0; x < wx && idem; ++x) {
+                    const size_t idx = (size_t)x * wy + y;
+                    const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                    const float dx = (float)gx + 0.5f, dy = (float)gy + 0.5f;
+                    const bool inside = sqrtf(dx * dx + dy * dy) <= 4.0f;
+                    int32_t top1 = -1;
+                    for (int32_t z = ed.world.bmax.z - 1; z >= ed.world.bmin.z; --z)
+                        if (sfield_get_sdf(&ed.world, gx, gy, z) < 0.0f) { top1 = z; break; }
+                    if (top0[idx] < 0) { if (inside && top1 >= 0) idem = false; }
+                    else if (inside) {
+                        if (top1 != top0[idx] + 1) idem = false;   /* must stay +1, not pile to +2 */
+                        else idem_any = true;
+                    } else if (top1 != top0[idx]) idem = false;
+                }
+            CHECK(idem && idem_any,
+                  "FREEZE+CONG+ADD twice in ONE stroke: restamps the same layer (press-time snapshot, no piling up)");
+            editor_cong_stroke_end(&ed);
+            /* STROKE 2 (new press): re-snapshots — the stroke-1 layer now counts
+             * as terrain, so ADD grows the columns to top0+2 */
+            editor_cong_stroke_begin(&ed);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            bool ok2 = true, grew2 = false;
+            for (int32_t y = 0; y < wy && ok2; ++y)
+                for (int32_t x = 0; x < wx && ok2; ++x) {
+                    const size_t idx = (size_t)x * wy + y;
+                    const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                    const float dx = (float)gx + 0.5f, dy = (float)gy + 0.5f;
+                    const bool inside = sqrtf(dx * dx + dy * dy) <= 4.0f;
+                    const int32_t t = editor_col_top(&ed.world, gx, gy);
+                    if (top0[idx] < 0) { if (inside && t >= 0) ok2 = false; }
+                    else if (inside) {
+                        if (t != top0[idx] + 2) ok2 = false;   /* previous strokes ARE seen */
+                        else grew2 = true;
+                    } else if (t != top0[idx]) ok2 = false;
+                }
+            CHECK(grew2 && ok2,
+                  "FREEZE+CONG+ADD in a NEW stroke: sees previous strokes' edits (grew to top+2, not stuck at the first press)");
+            editor_cong_stroke_end(&ed);
+            /* STROKE 3: SUB peels exactly the current top layer per column */
+            ed.add_box->value[CP_COARSE] = 0.0f; ed.sub_box->value[CP_COARSE] = 1.0f;
+            editor_poll_toolbar(&ed);
+            editor_cong_stroke_begin(&ed);
+            editor_apply_brush_at(&ed, 0.0f, 0.0f, 6.0f);
+            bool ok3 = true, peeled = false;
+            for (int32_t y = 0; y < wy && ok3; ++y)
+                for (int32_t x = 0; x < wx && ok3; ++x) {
+                    const size_t idx = (size_t)x * wy + y;
+                    const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                    const float dx = (float)gx + 0.5f, dy = (float)gy + 0.5f;
+                    const bool inside = sqrtf(dx * dx + dy * dy) <= 4.0f;
+                    const int32_t t = editor_col_top(&ed.world, gx, gy);
+                    if (top0[idx] < 0) { if (inside && t >= 0) ok3 = false; }
+                    else if (inside) {
+                        if (t != top0[idx] + 1) ok3 = false;   /* top+2 peeled back to top+1 */
+                        else peeled = true;
+                    } else if (t != top0[idx]) ok3 = false;
+                }
+            CHECK(peeled && ok3,
+                  "FREEZE+CONG+SUB: peeled exactly the top layer per column (top+2 -> top+1); empty/outside columns unchanged");
+            editor_cong_stroke_end(&ed);
+            free(top0);
+        }
+
+        /* restore the demo scene for the remaining checks */
+        ed.cong_box->value[CP_COARSE] = 0.0f;
+        ed.freeze_box->value[CP_COARSE] = 0.0f;
+        ed.add_box->value[CP_COARSE] = 1.0f; ed.sub_box->value[CP_COARSE] = 0.0f;
+        ed.shape_circle_box->value[CP_COARSE] = 1.0f; ed.shape_square_box->value[CP_COARSE] = 0.0f;
+        editor_poll_toolbar(&ed);
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "demo scene restored after the CONG test (%llu tris)",
               (unsigned long long)ed.tri_count);
     }
 
@@ -4097,7 +4421,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
      * click stamps a 1-cell layer of the SELECTED texture index above the
      * existing terrain — exactly one new solid cell above each column's
      * topmost solid cell; existing cells keep their material, empty columns
-     * stay empty */
+     * stay empty, and every click is its own press/release, so a second
+     * click stacks a second layer */
     {
         CHECK(ed.fill_btn && ed.fill_btn->type == ST_SPRITE_BUTTON &&
               ed.fill_btn->parent == ed.texture_node,
@@ -4220,6 +4545,25 @@ static int editor_headless(uint32_t w, uint32_t h) {
             for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi)
                 if (ed.meshes[i].v[vi].mat == 2) { vert2 = true; break; }
         CHECK(vert2, "extracted net carries the fill layer with material 2 (renders with 2.png)");
+        /* second FILL click: every click is its own press/release, so the
+         * second layer STACKS (tops go to top_before+2) */
+        editor_press(&ed, fx, fy, LMB, 0);
+        editor_poll_texture(&ed);
+        editor_release(&ed, fx, fy, LMB);
+        editor_poll_texture(&ed);
+        bool stacked = true, stacked_any = false;
+        for (int32_t y = 0; y < wy && stacked; ++y)
+            for (int32_t x = 0; x < wx && stacked; ++x) {
+                const size_t idx = (size_t)x * wy + y;
+                if (top_before[idx] < 0) continue;
+                const int32_t gx = ed.world.bmin.x + x, gy = ed.world.bmin.y + y;
+                int32_t top_now = -1;
+                for (int32_t z = ed.world.bmax.z - 1; z >= ed.world.bmin.z; --z)
+                    if (sfield_get_sdf(&ed.world, gx, gy, z) < 0.0f) { top_now = z; break; }
+                if (top_now != top_before[idx] + 2) stacked = false;   /* stacked a 2nd layer */
+                else stacked_any = true;
+            }
+        CHECK(stacked && stacked_any, "FILL twice: each click is its own stroke, so a second layer stacks (top+2)");
         free(top_before);
         free(topmat_before);
         /* restore the demo scene for the remaining checks */

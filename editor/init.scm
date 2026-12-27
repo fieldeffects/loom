@@ -78,6 +78,7 @@
 (define editor-freeze-uid    tb-freeze-uid)
 (define editor-shape-circle-uid tb-shape-circle-uid)
 (define editor-shape-square-uid tb-shape-square-uid)
+(define editor-cong-uid      tb-cong-uid)
 (define editor-view-uid      me-view-uid)
 (define editor-mode-uid      me-mode-uid)
 (define editor-norm-uid      me-norm-uid)
