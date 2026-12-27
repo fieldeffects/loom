@@ -642,23 +642,24 @@ static void field_viewport_draw(Entity* restrict entity) {
         { LOOM_ZONE("vp:bg_grid");
         field_viewport_fill_rect(layer, b, vp_col_background);
 
-        /* Ground grid on the z = 0 plane (no picking). One line per world
-         * unit — the basic unit is one cell — with every 4th line drawn as
-         * a major line in the stronger grid colour. */
+        /* Ground grid on the z = 0 plane (no picking). MAJOR lines only —
+         * every 4th cell edge in the stronger grid colour; the minor unit
+         * lines are gone (the voxel wireframe overlay already shows the
+         * per-cell structure when enabled). */
         if (ext->bx1 > ext->bx0 && ext->by1 > ext->by0) {
             for (int32_t gx = ext->bx0; gx <= ext->bx1; ++gx) {
-                const uint32_t col = (gx % 4 == 0) ? vp_col_grid : vp_col_grid_minor;
+                if (gx % 4 != 0) continue;   /* major every 4th, no minor lines */
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by0, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)gx, (float)ext->by1, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, col);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
             }
             for (int32_t gy = ext->by0; gy <= ext->by1; ++gy) {
-                const uint32_t col = (gy % 4 == 0) ? vp_col_grid : vp_col_grid_minor;
+                if (gy % 4 != 0) continue;
                 float x0, y0, x1, y1;
                 field_viewport_project_t(&vt, (float)ext->bx0, (float)gy, 0.0f, &x0, &y0);
                 field_viewport_project_t(&vt, (float)ext->bx1, (float)gy, 0.0f, &x1, &y1);
-                field_viewport_draw_line(layer, b, x0, y0, x1, y1, col);
+                field_viewport_draw_line(layer, b, x0, y0, x1, y1, vp_col_grid);
             }
         }
         LOOM_ZONE_END(); }

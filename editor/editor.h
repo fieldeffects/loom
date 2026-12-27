@@ -5715,11 +5715,43 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.field->repaint = true;
     }
 
+    /* ground grid: MAJOR lines only (every 4th cell edge, vp_col_grid) — no
+     * minor unit lines (vp_col_grid_minor). Checked on an EMPTY world so the
+     * mesh cannot cover the z=0 grid; the demo scene is restored after. */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->mode = VP_MODE_LIT;
+        sfield_clear(&ed.world);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* ng = ed.field->layer[NG];
+        const ltrb32u vb = ed.viewport->bounds;
+        uint64_t maj = 0, min = 0;
+        for (uint32_t y = vb.t; y <= vb.b && y < ng->height; ++y)
+            for (uint32_t x = vb.l; x <= vb.r && x < ng->width; ++x) {
+                const uint32_t px = ng->data[y * ng->width + x];
+                if (px == vp_col_grid) ++maj;
+                else if (px == vp_col_grid_minor) ++min;
+            }
+        CHECK(maj > 500 && min == 0,
+              "ground grid draws major lines only (%llu major px, %llu minor px — want 0)",
+              (unsigned long long)maj, (unsigned long long)min);
+        /* restore the demo scene for the following checks */
+        sfield_scene_demo(&ed.world, 20260101u);
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = true;
+        editor_remesh_dirty(&ed);
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+    }
+
     /* voxel WIREFRAME overlay (VOXWIRE toggle, hexagon-3d): occupied cells'
-     * camera-facing EDGES are drawn into FG in the highlight colour, ON TOP of
-     * the mesh, in EVERY view mode — checked at yaw 0 AND yaw pi (cells are
-     * sorted far-to-near by the view-depth key, correct at any yaw), and in
-     * two different view modes */
+     * camera-facing EDGES are drawn into FG with the z colour gradient, ON TOP
+     * of the mesh, in EVERY view mode — checked at yaw 0 AND yaw pi (cells
+     * are sorted far-to-near by the view-depth key, correct at any yaw), and
+     * in two different view modes */
     {
         auto ext = (Viewport*)ed.viewport->extension;
         CHECK(field_viewport_z_color(&ed.world, ed.world.bmin.z) !=
