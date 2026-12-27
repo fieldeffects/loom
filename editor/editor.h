@@ -4406,6 +4406,51 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.field->repaint = true;
     }
 
+    /* regression: wheeling over the scene must NOT paint it grey. field_scroll
+     * used to clear current[IP_ENTITY] after dispatching, so the NEXT hit test
+     * at the same pixel saw a phantom hover transition: the viewport node's
+     * carrier (at[0]) got repaint=true and painted its grey panel over the
+     * whole NG rect, while the viewport entity's signature was unchanged and
+     * it skipped its NG refill — the grey stayed on screen. */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        ext->mode = VP_MODE_LIT;
+        ed.viewport->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame out;
+        field_frame_init(&out, w, h);
+        field_composite(ed.field, &out, 0, 0);
+        const int cx = (int)(w / 2), cy = (int)(h / 2);
+        const uint32_t before = field_frame_get(&out, cx, cy);
+        CHECK(before != (uint32_t)SECONDBACKGROUND,
+              "scene centre is not the grey panel before wheeling (0x%08x)", before);
+        editor_cursor_at(&ed, cx, cy);            /* motion: hover the viewport */
+        field_scroll(ed.field, cx, cy, 0, 2);     /* wheel #1 over the scene */
+        field_scroll(ed.field, cx, cy, 0, -2);    /* wheel #2 — phantom trigger pre-fix */
+        field_hit_test(ed.field, cx, cy);         /* any later hit test, same pixel */
+        CHECK(!ed.viewport->parent->at[0].repaint,
+              "wheeling over the scene never flags the viewport node's carrier "
+              "(no grey panel repaint)");
+        uint64_t grey_before = 0;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = w / 2; x < w; ++x)
+                if (field_frame_get(&out, x, y) == (uint32_t)SECONDBACKGROUND) ++grey_before;
+        field_draw_scene(ed.field);
+        field_composite(ed.field, &out, 0, 0);
+        const uint32_t after = field_frame_get(&out, cx, cy);
+        CHECK(after != (uint32_t)SECONDBACKGROUND,
+              "scene centre is not the grey panel after wheeling (0x%08x)", after);
+        uint64_t grey = 0;   /* right half of the screen is pure viewport */
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = w / 2; x < w; ++x)
+                if (field_frame_get(&out, x, y) == (uint32_t)SECONDBACKGROUND) ++grey;
+        CHECK(grey == grey_before,
+              "wheeling over the scene adds no grey panel pixels (%llu -> %llu)",
+              (unsigned long long)grey_before, (unsigned long long)grey);
+        field_frame_flush(&out);
+    }
+
     /* wheel over a slider adjusts it: the hit test uses the cursor position,
      * and the fine-step delta lands in CP_FINE, folded into coarse by the
      * next poll so the grip tracks the wheel */
