@@ -92,9 +92,10 @@ editor/stats.scm         chart-candle / background / graph icons) show/hide the
                          mesh/tools widget
                          (mesh.scm: VIEW/NORM/SNETS/DCON/SAVE/LOAD), the
                          texture widget (texture.scm: TEXTURE switch + the
-                         PLANAR/TRIPLANAR uv-mapping radio + the BLEND toggle
-                         and BLEND width slider for the 1/2 texture border)
-                         and
+                         16-slot TEX radio grid (2x8, no captions, only slots
+                         1/2 usable) + the PLANAR/TRIPLANAR uv-mapping radio
+                         + the BLEND toggle and BLEND width slider for the
+                         1/2 texture border) and
                          the stats panel (stats.scm: FPS/stats readouts),
                          stacked top-left right of the strip
 editor/init.scm        — entry point: (load-module "<prefix>") + (place-node …)
@@ -183,8 +184,11 @@ same values.
   which repaints the node frame also repaints the custom sector right after it
   (same node, later entity index). Otherwise the frame's grey panel wins and
   the screen "goes grey" while FG/TL labels stay visible.
-- `TRANSPARENT` entities are skipped when stamping the `SC` stencil, so clicks
-  pass through them to whatever is below.
+- `TRANSPARENT` entities are skipped when stamping the `SC` stencil. A visible
+  node clears its whole SC rect before its entity buffer is copied, so the
+  topmost node owns its entire frame: clicks on its bare frame or on a
+  TRANSPARENT caption read SC 0 and resolve to the node's carrier entity
+  (`at[0]`, `ST_NODE`) — a panel click, not a fall-through to the node below.
 
 ---
 

@@ -180,6 +180,16 @@
             Width: ui-label-w Height: ui-row-h
             Type: ST_TEXTBOX Label: text CoreType: F_CT_STATIC Flags: TRANSPARENT)))
 
+;; A BARE checkbox at (x, row) — NO caption textbox, for checkbox grids
+;; (e.g. the TEX radio grid in texture.scm). flags carries RADIO (join the
+;; radio group); add TRANSPARENT for a placeholder that renders but cannot
+;; be clicked (hit-test passes through), e.g. "not usable yet" slots.
+(define (ui-check-at node uid x row radio dv flags)
+  (sector ID: uid NodeID: node
+          Left: x Top: row Width: ui-check Height: ui-check
+          Type: ST_CHECKBOX DefaultValue: dv RadioID: radio
+          CoreType: F_CT_CONTROL Flags: flags))
+
 ;; A slider at (x, row) with width w.
 ;; Slider visual styles (field SubType): SS_GRIP draws a grip thumb at the
 ;; value — for sliders that TUNE a parameter (rates, directions, colours,

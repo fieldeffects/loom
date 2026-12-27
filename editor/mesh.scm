@@ -3,7 +3,9 @@
  |
  | Loaded by the host after common.scm, before init.scm. Toggled from the
  | sidebar with the chart-candle icon (sb-mesh-uid in sidebar.scm).
- | Textboxes are TRANSPARENT so clicks pass through to the viewport below.
+ | Textboxes are TRANSPARENT: they stamp no SC stencil, so a click on a
+ | caption resolves to the panel's carrier entity — i.e. it counts as a click on
+ | the widget itself (not on any control).
  |
  | Everything that is NOT a brush control lives here: the VIEW cycle + mode
  | readout, the NORM gradient-step slider, the SNETS/DCON extractor radio,
@@ -20,6 +22,8 @@
  |   NORM   — normal gradient step h slider (cells; both extractors)
  |   SNETS / DCON — radio group 2: the iso-extractor; switching = full remesh
  |   SAVE/LOAD — write/read the volume as a .manifold asset
+ | Clicking the panel's BARE FRAME (or a caption) does NOTHING — panel clicks
+ | are inert; only clicking a control itself fires it (see editor_press).
  |#
 
 (define mesh-id     (encode-uid mt-mesh 0 pt-node 0))

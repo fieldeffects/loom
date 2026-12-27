@@ -120,12 +120,13 @@ Brushes are analytic rounded boxes (spheres are the `half == round` case):
 4. Only meshes whose `revision` moved are uploaded (`mesh_gpu_frame`);
    uploads are counted per frame in the stats line.
 
-Edits are driven from the toolbar (s7-declared): ADD/SUB radio group, the
-TEX 1/2 radio (the texture index the brush stamps as the cells' material id —
-net parts drawn with 1 render with `assets/1.png`, with 2 with `assets/2.png`
-when the TEXTURE switch is on) and the brush-radius slider, applied at the
-picked surface point (orthographic ray vs the extracted triangles,
-Möller–Trumbore). The texture widget's BLEND toggle smooths the border
+Edits are driven from the panels (s7-declared): the brush widget's ADD/SUB
+radio group and brush-radius slider, and the texture widget's TEX radio grid
+(2x8 caption-less radios, only slots 1/2 usable for now — the picked texture
+index is stamped as the cells' material id, so net parts drawn with 1 render
+with `assets/1.png`, with 2 with `assets/2.png` when the TEXTURE switch is
+on), applied at the picked surface point (orthographic ray vs the extracted
+triangles, Möller–Trumbore). The texture widget's BLEND toggle smooths the border
 between the two texture slots: extraction bakes a per-vertex blend weight
 (fraction of slot-2 material in a cell neighbourhood, radius set by the
 BLEND slider) that the renderers interpolate, instead of the hard per-quad

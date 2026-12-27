@@ -218,13 +218,13 @@ typedef struct {
     Entity*     fps_box;
     Entity*     stats_box;
     Entity*     add_box, *sub_box;
-    Entity*     tex1_box, *tex2_box;      ///< TEX 1/2 radio (brush widget): texture index the brush stamps
     Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
     Entity*     texture_box;               ///< TEXTURE toggle checkbox
     Entity*     tex_planar_box;            ///< PLANAR mapping radio (texture widget)
     Entity*     tex_tri_box;               ///< TRIPLANAR mapping radio
     Entity*     blend_box;                 ///< BLEND toggle (texture widget): smooth 1/2 texture border
     Entity*     blend_slider;              ///< BLEND width slider: blend radius in cells
+    Entity*     tex1_box, *tex2_box;      ///< TEX grid slots 1/2 (texture widget, radio group 4): texture index the brush stamps
     bool        textured;                  ///< TEXTURE checkbox state
     int         tex_mode;                   ///< uv mapping: 0 planar, 1 triplanar
     bool        tex_blend_on;              ///< BLEND toggle state
@@ -1298,14 +1298,11 @@ static void editor_poll_sidebar(Editor* restrict ed) {
     }
 }
 
-/** @brief Poll the brush widget (toolbar.scm): ADD/SUB radio, BRUSH radius,
- *  and the TEX 1/2 radio — the texture index the brush stamps as the cells'
- *  material id (net parts drawn with 1 render with 1.png, with 2 with 2.png). */
+/** @brief Poll the brush widget (toolbar.scm): ADD/SUB radio + BRUSH radius.
+ *  (The TEX texture-index picker lives in the texture widget — editor_poll_texture.) */
 static void editor_poll_toolbar(Editor* restrict ed) {
     if (ed->add_box && ed->add_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_UNION;
     else if (ed->sub_box && ed->sub_box->value[CP_COARSE] > 0.5f) ed->brush_op = SFIELD_SUBTRACT;
-    if (ed->tex2_box && ed->tex2_box->value[CP_COARSE] > 0.5f) ed->brush_material = 2;
-    else if (ed->tex1_box && ed->tex1_box->value[CP_COARSE] > 0.5f) ed->brush_material = 1;
     if (ed->brush_slider) {
         const float v = ed->brush_slider->value[CP_COARSE] + ed->brush_slider->value[CP_FINE];
         /* the slider's min is the minimal usable radius — clamp, never dead-zone */
@@ -1323,6 +1320,12 @@ static void editor_poll_texture(Editor* restrict ed) {
         const bool on = ed->texture_box->value[CP_COARSE] > 0.5f;
         if (on != ed->textured) editor_set_texture(ed, on);
     }
+    /* TEX radio grid (group 4, rows 1..2): the texture index the brush
+     * stamps as the cells' material id — net parts drawn with 1 render with
+     * 1.png, with 2 with 2.png. Only slots 1/2 exist as live radios (the
+     * other 14 grid placeholders are TRANSPARENT and cannot be set). */
+    if (ed->tex2_box && ed->tex2_box->value[CP_COARSE] > 0.5f) ed->brush_material = 2;
+    else if (ed->tex1_box && ed->tex1_box->value[CP_COARSE] > 0.5f) ed->brush_material = 1;
     /* mapping radio (group 3): PLANAR (default) / TRIPLANAR */
     const int want = (ed->tex_tri_box && ed->tex_tri_box->value[CP_COARSE] > 0.5f) ? 1 : 0;
     if (want != ed->tex_mode) {
@@ -1361,6 +1364,7 @@ static void editor_poll_texture(Editor* restrict ed) {
             LOOM_ERR("[editor] texture border blend width %.2f cells (full remesh queued)\n", c);
         }
     }
+    editor_sync_readouts(ed->texture_node);   /* the BLEND slider's value readout */
 }
 
 /** @brief Poll the mesh/tools widget (mesh.scm): SNETS/DCON extractor radio,
@@ -2226,6 +2230,11 @@ static void editor_cursor_at(Editor* restrict ed, int fx, int fy) {
 static void editor_press(Editor* restrict ed, int x, int y, uint32_t bm, SDL_Keymod mods) {
     Field* f = ed->field;
     field_hit_test_down(f, x, y, bm);
+    /* NOTE: a press on a panel's BARE FRAME resolves to the ST_NODE carrier
+     * (the field stencils give every visible node ownership of its whole SC
+     * rect), and the carrier has no press behaviour — so clicking a panel
+     * does NOTHING. Controls only fire when clicked directly on themselves;
+     * there is deliberately no panel-click action. */
     if (f->pressed == ed->viewport) {
         ed->last_fx = x;
         ed->last_fy = y;
@@ -2445,6 +2454,25 @@ static void editor_upload_dirty(Editor* restrict ed) {
 
 /** @brief Apply a pending window resize: resize the field, fix up the
  *         viewport entity, resize the renderer + mesh GPU, re-upload. */
+/** @brief Re-stamp the hit-test stencils after a resize (the windowed loop's
+ *         resize path). The viewport plugin entity is fullscreen, but
+ *         field_anchor_node's buffer resize crops/zero-fills, so the grown
+ *         area would be unstamped — re-stamp the viewport node's LOCAL
+ *         buffer first, then rebuild SC/SN via field_rebuild_stencils.
+ *         The rebuild (NOT a bare re-copy of the node buffers) is the
+ *         point: copy_at skips zero pixels, so a bare re-copy would leak the
+ *         fullscreen viewport stamp through every panel's bare frame, and
+ *         the hit test would resolve that leaked index as a node-local
+ *         entity of the panel — hovering/clicking a panel would act on a
+ *         phantom control (e.g. the mesh panel's VIEW button). */
+static void editor_stencils_after_resize(Editor* restrict ed) {
+    Node* vn = ed->viewport_node;
+    if (!vn || !ed->viewport) return;
+    const ltrb32u local = { 0, 0, vn->width - 1, vn->height - 1 };
+    field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
+    field_rebuild_stencils(ed->field);
+}
+
 static void editor_apply_pending_resize(Editor* restrict ed) {
     if (!ed->pending_w) return;
     const uint32_t w = ed->pending_w, h = ed->pending_h;
@@ -2457,18 +2485,7 @@ static void editor_apply_pending_resize(Editor* restrict ed) {
     ed->viewport->bounds.l = frame->bounds.l;
     ed->viewport->bounds.t = frame->bounds.t;
     field_viewport_set_size(ed->viewport, vn->width, vn->height);
-    const ltrb32u local = { 0, 0, vn->width - 1, vn->height - 1 };
-    field_draw_ltrb_f(&vn->buffer, &local, ed->viewport->index);
-    /* Restamp SC for every visible node (the viewport node is fullscreen). */
-    for (uint32_t n = 1; n < ed->field->nodes; ++n) {
-        Node* nd = &ed->field->node[n];
-        if (!nd->visible) continue;
-        Entity* fr = nullptr;
-        for (uint32_t i = 0; i < nd->entities; ++i)
-            if (nd->at[i].type == ST_NODE) { fr = &nd->at[i]; break; }
-        if (!fr) continue;
-        field_frame_copy_at(ed->field->layer[SC], &nd->buffer, fr->bounds.l, fr->bounds.t);
-    }
+    editor_stencils_after_resize(ed);
 
     if (renderer_resize(&ed->renderer, RENDERER_WINDOW_SDL3(ed->window), w, h))
         editor_upload_all(ed);
@@ -3444,17 +3461,55 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.brush_op == SFIELD_UNION, "and back to UNION");
     }
 
-    /* TEX radio (group 4, brush widget): TEX 2 on -> the brush stamps
-     * material/texture index 2 into the field, and the extracted net carries
-     * it per quad (the quad's material comes from the solid cell the brush
-     * claimed) — that is what makes the renderer pick 2.png for those parts */
+    /* TEX radio grid (group 4, texture widget rows 1..2, 2x8 caption-less
+     * radios): TEX 2 on -> the brush stamps material/texture index 2 into the
+     * field, and the extracted net carries it per quad (the quad's material
+     * comes from the solid cell the brush claimed) — that is what makes the
+     * renderer pick 2.png for those parts */
     {
         CHECK(ed.tex1_box && ed.tex2_box, "init.scm published the TEX 1/2 radios");
         CHECK(ed.tex1_box->value[CP_COARSE] > 0.5f && ed.tex2_box->value[CP_COARSE] < 0.5f,
               "TEX 1 is the default texture index (matches loom-brush-material)");
+        /* the grid lives in the TEXTURE widget: 16 radios, 8 columns x 2 rows
+         * from (ui-pad, ui-row 1); slots 1..2 clickable, 3..16 TRANSPARENT
+         * placeholders */
+        {
+            const Node* xn = ed.texture_node;
+            const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+            const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+            const uint32_t gap = editor_s7_uid(&ed, "ui-gap");
+            const uint32_t chk = editor_s7_uid(&ed, "ui-check");
+            const uint32_t mt = editor_s7_uid(&ed, "mt-texture");
+            const uint32_t pt = editor_s7_uid(&ed, "pt-control");
+            CHECK(xn && ed.tex1_box->parent == xn && ed.tex2_box->parent == xn,
+                  "TEX radios live in the texture widget");
+            CHECK(ed.tex1_box->bounds.l - xn->at[0].bounds.l == (int32_t)pad &&
+                  ed.tex1_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+                  ed.tex2_box->bounds.l - ed.tex1_box->bounds.l == (int32_t)(chk + gap),
+                  "TEX slots 1,2 on grid row 1, columns 0..1 (l-off=%d want %u, t-off=%d want %u, col pitch=%d want %u)",
+                  ed.tex1_box->bounds.l - xn->at[0].bounds.l, pad,
+                  ed.tex1_box->bounds.t - xn->at[0].bounds.t, pad + 1 * pitch,
+                  ed.tex2_box->bounds.l - ed.tex1_box->bounds.l, chk + gap);
+            bool all16 = true, placeholders_ok = true;
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint32_t uid = (mt << 24) | (pt << 8) | (6 + i);
+                Entity* e = field_find_entity_by_id(ed.field, uid);
+                if (!e) { all16 = false; break; }
+                const bool want_transp = i >= 2;
+                if (!(e->flags & RADIO) || ((e->flags & TRANSPARENT) != 0) != want_transp)
+                    placeholders_ok = false;
+                if (i == 8 && xn)
+                    CHECK(e->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 2 * pitch),
+                          "grid row 2 starts at ui-row 2 (slot 9 t-off=%d want %u)",
+                          (int)(e->bounds.t - xn->at[0].bounds.t), pad + 2 * pitch);
+            }
+            CHECK(all16, "all 16 TEX grid radios exist (pt-control 6..21)");
+            CHECK(placeholders_ok,
+                  "slots 1..2 are live radios, slots 3..16 are RADIO|TRANSPARENT placeholders (not clickable)");
+        }
         ed.tex1_box->value[CP_COARSE] = 0.0f;
         ed.tex2_box->value[CP_COARSE] = 1.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_texture(&ed);
         CHECK(ed.brush_material == 2, "TEX 2 radio sets brush_material = 2");
         /* clear, stamp a ground-plane blob with TEX 2, and verify the field
          * cells AND the extracted mesh vertices carry material 2 */
@@ -3486,7 +3541,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
               (unsigned long long)ed.tri_count);
         ed.tex1_box->value[CP_COARSE] = 1.0f;
         ed.tex2_box->value[CP_COARSE] = 0.0f;
-        editor_poll_toolbar(&ed);
+        editor_poll_texture(&ed);
         CHECK(ed.brush_material == 1, "TEX 1 radio sets brush_material = 1");
     }
 
@@ -3631,9 +3686,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const Node* xn = ed.texture_node;
         const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
         const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
-        CHECK(xn && ed.tex_planar_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 1 * pitch) &&
+        CHECK(xn && ed.tex_planar_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
               ed.tex_tri_box->bounds.t - ed.tex_planar_box->bounds.t == (int32_t)pitch,
-              "mapping radios on rows 1..2 of the texture widget");
+              "mapping radios on rows 3..4 of the texture widget (below the TEX grid)");
         CHECK(ed.tex_planar_box->value[CP_COARSE] > 0.5f && ed.tex_tri_box->value[CP_COARSE] < 0.5f,
               "PLANAR is the default mapping");
         editor_poll_texture(&ed);
@@ -3655,7 +3710,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_poll_texture(&ed);
     }
 
-    /* BLEND controls (texture widget rows 3..4): the toggle switches the
+    /* BLEND controls (texture widget rows 5..6): the toggle switches the
      * smooth 1/2 texture border on/off (full remesh, the weight is baked
      * into the vertices at extraction); the slider sets the blend radius in
      * cells. Extraction proof: a mat-1 blob painted half mat-2 yields
@@ -3666,9 +3721,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const Node* xn = ed.texture_node;
         const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
         const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
-        CHECK(xn && ed.blend_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 3 * pitch) &&
+        CHECK(xn && ed.blend_box->bounds.t - xn->at[0].bounds.t == (int32_t)(pad + 5 * pitch) &&
               ed.blend_slider->bounds.t - ed.blend_box->bounds.t == (int32_t)pitch,
-              "BLEND toggle on row 3, BLEND slider on row 4 of the texture widget");
+              "BLEND toggle on row 5, BLEND slider on row 6 of the texture widget");
         CHECK(ed.blend_box->value[CP_COARSE] < 0.5f && !ed.tex_blend_on,
               "BLEND is off by default");
 
@@ -3808,6 +3863,178 @@ static int editor_headless(uint32_t w, uint32_t h) {
               fabsf(ed.tex_blend_r - 1.0f) < 1e-4f,
               "BLEND back off, width back to the 1.0 default");
         editor_remesh_dirty(&ed);
+    }
+
+    /* panel-click semantics: an LMB on a panel's BARE FRAME (the ST_NODE
+     * carrier — controls stamp their own SC stencil) must do NOTHING — no
+     * control may fire from a panel click (the stencil leak that used to do
+     * exactly that is fixed in field: every visible node owns its SC rect).
+     * Controls fire only when clicked DIRECTLY on themselves. */
+    {
+        const Node* xn = ed.texture_node;
+        const Node* tb = ed.toolbar_node;
+        CHECK(xn && tb && ed.mesh_node && ed.texture_box && ed.norm_slider && ed.view_btn,
+              "panels + controls exist for the click test");
+        /* bare-frame point: 2 px inside the node's bottom-right corner (padding
+         * below/right of every control) */
+        const int px = xn->at[0].bounds.r - 2, py = xn->at[0].bounds.b - 2;
+        const bool was = ed.textured;
+        editor_press(&ed, px, py, LMB, 0);
+        editor_release(&ed, px, py, LMB);
+        editor_poll_texture(&ed);
+        CHECK(ed.textured == was &&
+              (ed.texture_box->value[CP_COARSE] > 0.5f) == was,
+              "click on the texture widget's bare frame does NOTHING (texture stays %d, checkbox untouched)",
+              (int)was);
+        /* clicking the checkbox itself toggles exactly once */
+        const int cx = (ed.texture_box->bounds.l + ed.texture_box->bounds.r) / 2;
+        const int cy = (ed.texture_box->bounds.t + ed.texture_box->bounds.b) / 2;
+        editor_press(&ed, cx, cy, LMB, 0);
+        editor_release(&ed, cx, cy, LMB);
+        editor_poll_texture(&ed);
+        CHECK(ed.textured == !was, "clicking the TEXTURE checkbox directly toggles once");
+        editor_press(&ed, cx, cy, LMB, 0);
+        editor_release(&ed, cx, cy, LMB);
+        editor_poll_texture(&ed);
+        CHECK(ed.textured == was, "and back via the checkbox alone");
+
+        auto ext = (Viewport*)ed.viewport->extension;
+        const int vmode0 = ext->mode;
+        /* bare-frame clicks on the brush and mesh panels: nothing happens */
+        const int tx = tb->at[0].bounds.r - 2, ty = tb->at[0].bounds.b - 2;
+        editor_press(&ed, tx, ty, LMB, 0);
+        editor_release(&ed, tx, ty, LMB);
+        CHECK(ext->mode == vmode0, "click on the brush widget's bare frame does nothing (%d)", ext->mode);
+        const int mx = ed.mesh_node->at[0].bounds.r - 2, my = ed.mesh_node->at[0].bounds.b - 2;
+        editor_press(&ed, mx, my, LMB, 0);
+        editor_release(&ed, mx, my, LMB);
+        CHECK(ext->mode == vmode0,
+              "click on the mesh widget's bare frame does NOT trigger the view (%d)", ext->mode);
+        /* clicking the VIEW button directly cycles once: the core's momentary
+         * toggles ON at press and back OFF at release, so the rising edge is
+         * polled between press and release (as the frame loop does) */
+        const int vx = (ed.view_btn->bounds.l + ed.view_btn->bounds.r) / 2;
+        const int vy = (ed.view_btn->bounds.t + ed.view_btn->bounds.b) / 2;
+        editor_press(&ed, vx, vy, LMB, 0);
+        editor_poll_mesh(&ed);
+        CHECK(ext->mode == (vmode0 + 1) % VP_MODE_LIMIT,
+              "clicking the VIEW button directly cycles the view once (%d -> %d)", vmode0, ext->mode);
+        editor_release(&ed, vx, vy, LMB);
+        editor_poll_mesh(&ed);
+        CHECK(ext->mode == (vmode0 + 1) % VP_MODE_LIMIT,
+              "VIEW release does not cycle again (%d)", ext->mode);
+        editor_set_view_mode(&ed, vmode0);
+    }
+
+    /* stencil consistency: inside a visible panel's rect the SC stencil is
+     * owned by that node — either 0 (carrier: bare frame / TRANSPARENT
+     * captions) or the index of an entity whose bounds actually contain the
+     * point. A leaked value from the node beneath (copy_at skips zeros, so
+     * the node must clear its rect first) would resolve to a WRONG entity —
+     * i.e. "clicking a panel triggers a control". Checked before AND after
+     * the resize path (the windowed loop resizes at startup; the old manual
+     * restamp there leaked the fullscreen viewport stamp through every
+     * panel's bare frame). */
+    {
+        const Node* panels[4] = { ed.stats_node, ed.toolbar_node, ed.mesh_node, ed.texture_node };
+        bool ok = true;
+        for (int p = 0; p < 4 && ok; ++p) {
+            const Node* pn = panels[p];
+            CHECK(pn && pn->visible, "panel %d exists and is visible", p);
+            if (!pn || !pn->visible) continue;
+            const ltrb32u r = pn->at[0].bounds;
+            for (int32_t y = r.t; y < r.b && ok; ++y)
+                for (int32_t x = r.l; x < r.r && ok; ++x) {
+                    const uint32_t sn = field_frame_get(ed.field->layer[SN], x, y);
+                    const uint32_t sc = field_frame_get(ed.field->layer[SC], x, y);
+                    if (sn != pn->index) { ok = false; break; }
+                    if (sc == 0) continue;   /* carrier */
+                    if (sc >= pn->entities) { ok = false; break; }
+                    const Entity* e = &pn->at[sc];
+                    /* stencil stamps are INCLUSIVE of r/b (field_draw_ltrb_f),
+                     * so the entity legitimately owns its edge pixels too */
+                    if (!(x >= e->bounds.l && x <= e->bounds.r &&
+                          y >= e->bounds.t && y <= e->bounds.b)) {
+                        ok = false;   /* leaked index */
+                    }
+                }
+        }
+        CHECK(ok, "all panels: SC stencil owned by the node at every pixel (startup)");
+
+        /* simulate the windowed resize path (field_resize_field +
+         * editor_stencils_after_resize — what editor_apply_pending_resize
+         * runs; the windowed app gets a resize event at startup) and check
+         * the stencils again: the panels must still own their rects */
+        field_resize_field(ed.field, w, h);
+        editor_stencils_after_resize(&ed);
+        ok = true;
+        for (int p = 0; p < 4 && ok; ++p) {
+            const Node* pn = panels[p];
+            if (!pn || !pn->visible) continue;
+            const ltrb32u r = pn->at[0].bounds;
+            for (int32_t y = r.t; y < r.b && ok; ++y)
+                for (int32_t x = r.l; x < r.r && ok; ++x) {
+                    const uint32_t sn = field_frame_get(ed.field->layer[SN], x, y);
+                    const uint32_t sc = field_frame_get(ed.field->layer[SC], x, y);
+                    if (sn != pn->index) { ok = false; break; }
+                    if (sc == 0) continue;
+                    if (sc >= pn->entities) { ok = false; break; }
+                    const Entity* e = &pn->at[sc];
+                    if (!(x >= e->bounds.l && x <= e->bounds.r &&
+                          y >= e->bounds.t && y <= e->bounds.b))
+                        ok = false;
+                }
+        }
+        CHECK(ok, "all panels: SC stencil still owned after the resize path (no viewport-stamp leak)");
+        /* post-resize end-to-end: a panel bare-frame click still resolves to
+         * the panel carrier, not to a phantom control — and since panel
+         * clicks are inert, the view must NOT change */
+        {
+            auto ext = (Viewport*)ed.viewport->extension;
+            const int m0 = ext->mode;
+            editor_press(&ed, ed.mesh_node->at[0].bounds.r - 2,
+                         ed.mesh_node->at[0].bounds.b - 2, LMB, 0);
+            editor_release(&ed, ed.mesh_node->at[0].bounds.r - 2,
+                           ed.mesh_node->at[0].bounds.b - 2, LMB);
+            CHECK(ext->mode == m0,
+                  "post-resize: mesh widget bare-frame click does NOT trigger the view button (%d)",
+                  ext->mode);
+        }
+    }
+
+    /* hover consistency: moving the cursor across a panel must never hover an
+     * entity whose bounds do NOT contain the cursor — a leaked SC value from
+     * the node beneath (copy_at skips zeros) resolves to a wrong node-local
+     * entity and would do exactly that, e.g. the mesh panel's bare frame
+     * highlighting its VIEW button while the cursor is really over the brush
+     * widget above it */
+    {
+        const Node* scan[2] = { ed.toolbar_node, ed.mesh_node };
+        uint32_t leaks = 0;
+        for (int p = 0; p < 2; ++p) {
+            const Node* pn = scan[p];
+            if (!pn || !pn->visible) continue;
+            const ltrb32u r = pn->at[0].bounds;
+            for (int32_t y = r.t; y < r.b; y += 2)
+                for (int32_t x = r.l; x < r.r; x += 2) {
+                    editor_cursor_at(&ed, x, y);
+                    const uint32_t cn = ed.field->current[IP_NODE];
+                    const uint32_t ce = ed.field->current[IP_ENTITY];
+                    if (cn >= ed.field->nodes || ce >= ed.field->node[cn].entities) continue;
+                    const Entity* e = &ed.field->node[cn].at[ce];
+                    if (e->hovered && e->type != ST_NODE &&
+                        !(x >= e->bounds.l && x <= e->bounds.r &&
+                          y >= e->bounds.t && y <= e->bounds.b))
+                        ++leaks;
+                }
+        }
+        CHECK(leaks == 0, "hover scan over the brush/mesh panels: no leaked hover (%u leaks)", leaks);
+        /* cursor parked on the brush widget's bare frame: the mesh widget's
+         * VIEW button must NOT be hovered */
+        editor_cursor_at(&ed, (ed.toolbar_node->at[0].bounds.l + ed.toolbar_node->at[0].bounds.r) / 2,
+                             ed.toolbar_node->at[0].bounds.b - 2);
+        CHECK(ed.view_btn && !ed.view_btn->hovered,
+              "cursor on the brush widget does not hover the mesh widget's VIEW button");
     }
 
     /* sidebar strip: anchored to the left window border, 18 px wide, full
