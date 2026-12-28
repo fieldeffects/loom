@@ -43,6 +43,7 @@
 (define mt-stats    #x06)
 (define mt-mesh     #x07)
 (define mt-texture  #x08)
+(define mt-placeholder #x09)
 
 ;; CC — parameter type within a module.
 (define pt-node    #x00)   ; the ST_NODE carrier entity
@@ -115,7 +116,7 @@
 ;; ui-next-x / ui-ctrl-x. No magic numbers in node files: sizes are the
 ;; ui-* constants or expressions over them (a button row that must fill
 ;; the panel is derived from the panel width, not named).
-;; Node placement in init.scm uses ui-margin.
+;; Node placement in init.scm stacks panels flush (no ui-margin between them).
 ;;
 ;; Dense grid: 2 px between elements (ui-gap). The font glyph is 8x8
 ;; (ui-text-h); to CENTRE it inside UI elements, every element is one text
@@ -128,7 +129,7 @@
 (define ui-unit 2)                                  ; basic grid size (pixels)
 (define (ui-u n) (* n ui-unit))                     ; n grid cells -> pixels
 
-(define ui-margin  (ui-u 6))                        ; 12 — window edge <-> docked panel
+(define ui-margin  (ui-u 6))                        ; 12 — window edge <-> docked panel (unused by the flush stack)
 (define ui-pad     (ui-u 4))                        ; 2  — panel inner padding (content origin)
 (define ui-gap     (ui-u 2))                        ; 2  — between elements
 (define ui-text-h  (ui-u 4))                        ; 8  — font glyph height (8x8)

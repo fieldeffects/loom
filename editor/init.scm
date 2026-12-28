@@ -20,36 +20,40 @@
 (define editor-sidebar-node (load-module "sidebar"))
 (place-node editor-sidebar-node 0 0)
 
-;; Panels are docked with the shared layout margin (common.scm), right of the
-;; sidebar strip, stacked top to bottom: stats, the brush widget (toolbar),
-;; the mesh/tools widget, the texture widget; the terragen panel hugs the
-;; right edge (clamped so it stays on screen).
+;; Panels stack FLUSH right of the sidebar strip — no window margin and no
+;; gaps between widgets (x = sidebar-width, each top = previous bottom+1),
+;; top to bottom: stats, the brush widget (toolbar), the mesh/tools widget,
+;; the texture widget, the lights panel, the terragen panel.
 (define editor-stats-node (load-module "stats"))
-(place-node editor-stats-node (+ sidebar-width ui-margin) ui-margin)
+(place-node editor-stats-node sidebar-width 0)
 
 (define editor-toolbar-node (load-module "toolbar"))
-(place-node editor-toolbar-node (+ sidebar-width ui-margin)
-            (+ ui-margin stats-height ui-gap))
+(place-node editor-toolbar-node sidebar-width stats-height)
 
 (define editor-mesh-node (load-module "mesh"))
-(place-node editor-mesh-node (+ sidebar-width ui-margin)
-            (+ ui-margin stats-height ui-gap toolbar-height ui-gap))
+(place-node editor-mesh-node sidebar-width (+ stats-height toolbar-height))
 
 (define editor-texture-node (load-module "texture"))
-(place-node editor-texture-node (+ sidebar-width ui-margin)
-            (+ ui-margin stats-height ui-gap toolbar-height ui-gap
-               mesh-height ui-gap))
+(place-node editor-texture-node sidebar-width
+            (+ stats-height toolbar-height mesh-height))
 
-(define editor-terragen-node (load-module "terragen"))
-(place-node editor-terragen-node
-            (max ui-margin (- *editor-width* terragen-width ui-margin))
-            ui-margin)
-
-;; The lights panel hugs the bottom-right corner (clamped so it stays on screen).
+;; The lights panel stacks in the left column, right after the texture widget.
 (define editor-lights-node (load-module "lights"))
-(place-node editor-lights-node
-            (max ui-margin (- *editor-width* lights-width ui-margin))
-            (max ui-margin (- *editor-height* lights-height ui-margin)))
+(place-node editor-lights-node sidebar-width
+            (+ stats-height toolbar-height mesh-height texture-height))
+
+;; The terragen panel stacks in the left column, right under the lights panel.
+(define editor-terragen-node (load-module "terragen"))
+(place-node editor-terragen-node sidebar-width
+            (+ stats-height toolbar-height mesh-height texture-height
+               lights-height))
+
+;; The generic placeholder panel fills the remaining left-column space,
+;; flush under the terragen panel, down to the bottom of the window.
+(define editor-placeholder-node (load-module "placeholder"))
+(place-node editor-placeholder-node sidebar-width
+            (+ stats-height toolbar-height mesh-height texture-height
+               lights-height terragen-height))
 
 ;; Handles published for the C host (read back via s7_name_to_value).
 (define editor-viewport-uid viewport-uid)
@@ -57,6 +61,8 @@
 (define editor-sidebar-mesh-uid sb-mesh-uid)
 (define editor-sidebar-tex-uid sb-tex-uid)
 (define editor-sidebar-stats-uid sb-stats-uid)
+(define editor-sidebar-lights-uid sb-lights-uid)
+(define editor-sidebar-terr-uid sb-terr-uid)
 (define editor-fps-uid      st-fps-uid)
 (define editor-add-uid      tb-add-uid)
 (define editor-sub-uid      tb-sub-uid)

@@ -269,7 +269,8 @@ passes `-D_GNU_SOURCE` on non-Windows. `glfw/` (tag 3.4) is the reference host
 for `field/backend/field_glfw.h`; nothing links it yet.
 
 A fresh window opens on an **empty grid** (no chunks) — terrain is
-generated on demand from the dedicated **TERRAIN** panel (top-right node,
+generated on demand from the dedicated **TERRAIN** panel (left column, right
+under the lights panel, shown/hidden by the sidebar's mountain toggle;
 `editor/terragen.scm`): **SIZE X / SIZE Y** (terrain size in cells, 32..2048 —
 2048 max for now; applied on **GENERATE**, which resizes the workspace and the
 ground grid to match, centred on the origin, z extent unchanged), **MAX H**
@@ -280,7 +281,8 @@ terrain: fractal value noise, one exact-box UNION stamp
 per column, one uniform material — the `loom-brush-material` tuning value;
 the terrain spans the full workspace x/y, the same xy size as the ground grid)
 and **CLEAR**
-(back to the empty grid). The **LIGHTS** panel (bottom-right node,
+(back to the empty grid). The **LIGHTS** panel (left column, right after
+the texture widget, shown/hidden by the sidebar's lamp-2 toggle;
 `editor/lights.scm`) edits the sun (the **SUN** group label over **X/Y/Z**
 direction, **INT**, **AMB** ambient — initialised from `tuning.scm`) and
 manages up to 4 point lights (the **LIGHTS LIST** ListView picks one — row 0

@@ -105,7 +105,7 @@ enum {
  *   common.scm   — shared helpers (sector macro, …)
  *   tuning.scm   — engine tuning table (sun / materials / brush defaults)
  *   palette.scm  — THE UI palette (all UI colours; see editor_read_palette)
- *   viewport.scm, sidebar.scm, toolbar.scm, terragen.scm, lights.scm — one file per node
+ *   viewport.scm, sidebar.scm, toolbar.scm, terragen.scm, lights.scm, placeholder.scm — one file per node
  *   init.scm     — entry point: load-module + place-node per node
  * See docs/gui.md. */
 static const char editor_common_scm[] = {
@@ -142,6 +142,10 @@ static const char editor_terragen_scm[] = {
 };
 static const char editor_lights_scm[] = {
     #embed "lights.scm"
+    , 0
+};
+static const char editor_placeholder_scm[] = {
+    #embed "placeholder.scm"
     , 0
 };
 static const char editor_mesh_scm[] = {
@@ -205,6 +209,14 @@ static const char editor_icon_gizmo_svg[] = {
     #embed "../assets/ui/icons/gizmo.svg"
     , 0
 };
+static const char editor_icon_lamp_2_svg[] = {
+    #embed "../assets/ui/icons/lamp-2.svg"
+    , 0
+};
+static const char editor_icon_mountain_svg[] = {
+    #embed "../assets/ui/icons/mountain.svg"
+    , 0
+};
 static const struct { const char* name; const char* data; } editor_icons_svg[] = {
     { "pencil",       editor_icon_pencil_svg       },
     { "chart-candle", editor_icon_chart_candle_svg },
@@ -217,6 +229,8 @@ static const struct { const char* name; const char* data; } editor_icons_svg[] =
     { "congruent-to", editor_icon_congruent_to_svg },
     { "hexagon-3d",   editor_icon_hexagon_3d_svg   },
     { "gizmo",        editor_icon_gizmo_svg        },
+    { "lamp-2",       editor_icon_lamp_2_svg       },
+    { "mountain",     editor_icon_mountain_svg     },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -232,7 +246,10 @@ enum {
 
 /** @brief Default window size. */
 #define EDITOR_WIDTH  1280
-#define EDITOR_HEIGHT 720
+/* The left panel column (stats + brush + mesh + texture + lights + terragen)
+ * needs ~790 px, so the default window is 800 tall to keep the whole stack
+ * (terragen under lights) on screen. */
+#define EDITOR_HEIGHT 800
 
 /** @brief The editor application state. */
 typedef struct {
@@ -244,11 +261,16 @@ typedef struct {
     Node*       mesh_node;         ///< The mesh/tools widget (sidebar chart-candle toggle).
     Node*       texture_node;      ///< The texture widget (sidebar background toggle).
     Node*       stats_node;        ///< The stats panel (FPS/stats readouts; sidebar graph toggle).
+    Node*       lights_node;       ///< The lights panel (left column, after texture; sidebar lamp-2 toggle).
+    Node*       terragen_node;     ///< The terragen panel (left column, under lights; sidebar mountain toggle).
+    Node*       placeholder_node;  ///< Generic placeholder panel filling the rest of the left column (always visible).
     Entity*     viewport;         ///< Viewport entity (uid: editor-viewport-uid).
     Entity*     sidebar_tb;         ///< Sidebar brush-widget toggle (editor-sidebar-tb-uid).
     Entity*     sidebar_mesh;      ///< Sidebar mesh-widget toggle (editor-sidebar-mesh-uid).
     Entity*     sidebar_tex;       ///< Sidebar texture-widget toggle (editor-sidebar-tex-uid).
     Entity*     sidebar_stats;      ///< Sidebar stats toggle (editor-sidebar-stats-uid).
+    Entity*     sidebar_lights;     ///< Sidebar lights-panel toggle (lamp-2 icon, editor-sidebar-lights-uid).
+    Entity*     sidebar_terr;       ///< Sidebar terragen-panel toggle (mountain icon, editor-sidebar-terr-uid).
 
     /* toolbar controls (uids published by init.scm) */
     Entity*     fps_box;
@@ -584,7 +606,12 @@ static void editor_cong_stroke_end(Editor* restrict ed);         /* drop the CON
 
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     LOOM_ERR("[editor] build_ui: field\n");
-    Field* f = fieldCreateField(0, 0, w, h, 8, ROOT);
+    /* Node capacity 16 (=> 17 with the root): the s7 node handles published by
+     * init.scm (editor-*-node) are raw Node* captured at load-module time, and
+     * fieldCreateNode reallocs the node array when capacity is exceeded — a
+     * realloc during UI construction would dangle every handle published so
+     * far. Reserve enough upfront that the array never moves while building. */
+    Field* f = fieldCreateField(0, 0, w, h, 16, ROOT);
     ed->field = f;
     const uint32_t vp_type = field_viewport_register(f);
     field_viewport_bind_volume(&ed->world);
@@ -612,6 +639,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         { "editor/texture.scm",  editor_texture_scm,  (s7_int)(sizeof(editor_texture_scm) - 1)  },
         { "editor/terragen.scm", editor_terragen_scm, (s7_int)(sizeof(editor_terragen_scm) - 1) },
         { "editor/lights.scm",   editor_lights_scm,   (s7_int)(sizeof(editor_lights_scm) - 1)   },
+        { "editor/placeholder.scm", editor_placeholder_scm, (s7_int)(sizeof(editor_placeholder_scm) - 1) },
         { "editor/init.scm",     editor_init_scm,     (s7_int)(sizeof(editor_init_scm) - 1)     },
     };
     for (size_t i = 0; i < sizeof(scm_files) / sizeof(scm_files[0]); ++i) {
@@ -635,10 +663,18 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->mesh_node     = s7_is_c_pointer(mn) ? (Node*)s7_c_pointer(mn) : nullptr;
     s7_pointer xn = s7_name_to_value(s7, "editor-texture-node");
     ed->texture_node  = s7_is_c_pointer(xn) ? (Node*)s7_c_pointer(xn) : nullptr;
+    s7_pointer ln = s7_name_to_value(s7, "editor-lights-node");
+    ed->lights_node   = s7_is_c_pointer(ln) ? (Node*)s7_c_pointer(ln) : nullptr;
+    s7_pointer gn = s7_name_to_value(s7, "editor-terragen-node");
+    ed->terragen_node = s7_is_c_pointer(gn) ? (Node*)s7_c_pointer(gn) : nullptr;
+    s7_pointer pn = s7_name_to_value(s7, "editor-placeholder-node");
+    ed->placeholder_node = s7_is_c_pointer(pn) ? (Node*)s7_c_pointer(pn) : nullptr;
     ed->sidebar_tb    = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-tb-uid"));
     ed->sidebar_mesh  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-mesh-uid"));
     ed->sidebar_tex   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-tex-uid"));
     ed->sidebar_stats = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-stats-uid"));
+    ed->sidebar_lights = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-lights-uid"));
+    ed->sidebar_terr  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-sidebar-terr-uid"));
     ed->viewport      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-viewport-uid"));
     ed->fps_box       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-fps-uid"));
     ed->stats_box     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-stats-uid"));
@@ -710,8 +746,10 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->lt_list_n = -1;          /* force the first list rebuild on the first poll */
     ed->lt_list_sel_last = 0;   /* row 0 = "Sun" */
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node ||
-        !ed->mesh_node || !ed->texture_node ||
+        !ed->mesh_node || !ed->texture_node || !ed->lights_node || !ed->terragen_node ||
+        !ed->placeholder_node ||
         !ed->sidebar_tb || !ed->sidebar_mesh || !ed->sidebar_tex || !ed->sidebar_stats ||
+        !ed->sidebar_lights || !ed->sidebar_terr ||
         !ed->viewport || !ed->fps_box || !ed->stats_box ||
         !ed->add_box || !ed->sub_box || !ed->tex1_box || !ed->tex2_box || !ed->fill_btn ||
         !ed->tex_box[3] || !ed->tex_box[4] || !ed->tex_box[5] || !ed->tex_box[6] ||
@@ -727,6 +765,20 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->tg_gen || !ed->tg_clear ||
         !ed->lt_gizmo_box)
         LOOM_ERR("[editor] init.scm did not publish the expected handles\n");
+
+    /* Initial scene centering respects the left panel column: reserve its
+     * width for the fit-to-window zoom and shift the initial pan right by
+     * half of it, so the world origin projects to the CENTRE of the visible
+     * area (sidebar strip + panel column) right of the panels, not the centre
+     * of the whole window. */
+    if (ed->viewport) {
+        const uint32_t colw = editor_s7_uid(ed, "sidebar-width") + editor_s7_uid(ed, "texture-width");
+        auto* vext = (Viewport*)ed->viewport->extension;
+        vext->reserved_left = (float)colw;
+        vext->pan_x = (float)colw * 0.5f;
+        LOOM_ERR("[editor] view: left panel column %u px — scene centres in the remaining %ux%u\n",
+                 colw, w - colw, h);
+    }
 
     /* attach the brush-glyph sprite to the sidebar's sprite checkbox */
     editor_sidebar_attach_sprite(ed);
@@ -1373,9 +1425,9 @@ static void editor_set_texture(Editor* restrict ed, bool on) {
  * state from the palette: ON = pal-gray (#x546E7A), OFF = pal-icon-dim
  * (#x3A4E58, still brighter than the button bg #x2E3C43). copy_at skips
  * zero pixels, so the frame composites cleanly over the widget. */
-static Sprite g_sidebar_spr[4];                 ///< toggle sprites: pencil/chart-candle/background/graph
-static bool   g_sidebar_spr_ok[4];
-static bool   g_sidebar_spr_icon[4];            ///< true when an icon glyph was used
+static Sprite g_sidebar_spr[6];                 ///< toggle sprites: pencil/chart-candle/background/graph/lamp-2/mountain
+static bool   g_sidebar_spr_ok[6];
+static bool   g_sidebar_spr_icon[6];            ///< true when an icon glyph was used
 static Sprite g_fill_spr;                       ///< FILL button sprite (droplet icon, texture widget)
 static bool   g_fill_spr_ok;
 static bool   g_fill_spr_icon;                  ///< true when the droplet glyph was used
@@ -1520,13 +1572,15 @@ static void editor_sidebar_attach_sprite(Editor* restrict ed) {
     const uint32_t tint_on = (uint32_t)GRAY;
     /* one sprite per toggle, icon by name: brush widget, mesh widget,
      * texture widget, stats panel */
-    const struct { Entity* box; const char* icon; } icons[4] = {
+    const struct { Entity* box; const char* icon; } icons[6] = {
         { ed->sidebar_tb,     "pencil"       },
         { ed->sidebar_mesh,   "chart-candle" },
         { ed->sidebar_tex,    "background"   },
         { ed->sidebar_stats,  "graph"        },
+        { ed->sidebar_lights, "lamp-2"       },
+        { ed->sidebar_terr,   "mountain"     },
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!icons[i].box) continue;
         char rel[128];
         snprintf(rel, sizeof rel, "assets/ui/icons/%s.png", icons[i].icon);  /* basename drives the embedded SVG */
@@ -1539,7 +1593,7 @@ static void editor_sidebar_attach_sprite(Editor* restrict ed) {
 }
 
 static void editor_sidebar_free_sprite(void) {
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!g_sidebar_spr_ok[i]) continue;
         for (uint32_t f = 0; f < g_sidebar_spr[i].nframes; ++f)
             field_frame_flush(&g_sidebar_spr[i].data[f]);
@@ -1714,16 +1768,18 @@ static void editor_fill_attach_sprite(Editor* restrict ed) {
     g_fill_spr_ok = true;
 }
 
-/** @brief Sidebar strip poll: each toggle checkbox shows/hides its left-docked
- *  panel node (brush widget / mesh widget / texture widget / stats). */
+/** @brief Sidebar strip poll: each toggle checkbox shows/hides its docked
+ *  panel node (brush / mesh / texture / stats / lights / terragen). */
 static void editor_poll_sidebar(Editor* restrict ed) {
-    const struct { Entity* box; Node* node; const char* name; } toggles[4] = {
-        { ed->sidebar_tb,     ed->toolbar_node, "brush"   },
-        { ed->sidebar_mesh,   ed->mesh_node,    "mesh"    },
-        { ed->sidebar_tex,    ed->texture_node, "texture" },
-        { ed->sidebar_stats,  ed->stats_node,   "stats"   },
+    const struct { Entity* box; Node* node; const char* name; } toggles[6] = {
+        { ed->sidebar_tb,     ed->toolbar_node,  "brush"    },
+        { ed->sidebar_mesh,   ed->mesh_node,     "mesh"     },
+        { ed->sidebar_tex,    ed->texture_node,  "texture"  },
+        { ed->sidebar_stats,  ed->stats_node,    "stats"    },
+        { ed->sidebar_lights, ed->lights_node,   "lights"   },
+        { ed->sidebar_terr,   ed->terragen_node, "terragen" },
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         if (!toggles[i].box || !toggles[i].node) continue;
         const bool show = toggles[i].box->value[CP_COARSE] > 0.5f;
         if (show == toggles[i].node->visible) continue;
@@ -3685,7 +3741,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                 const uint32_t u = ed.field->node[n].at[i].uid;
                 if (!u) continue;
                 const uint32_t mt = u >> 24;
-                if (mt < 1 || mt > 8) badmt = true;   /* mt-viewport..mt-texture */
+                if (mt < 1 || mt > 9) badmt = true;   /* mt-viewport..mt-placeholder */
                 for (uint32_t k = 0; k < nseen; ++k)
                     if (seen[k] == u) { dup = true; break; }
                 if (!dup && nseen < 512) seen[nseen++] = u;
@@ -3696,10 +3752,10 @@ static int editor_headless(uint32_t w, uint32_t h) {
 
     /* Layout rules (editor/common.scm): read the grid back from s7 and pin
      * the derived geometry — dense grid (ui-gap=2, all heights == ui-text-h),
-     * panels docked with ui-margin, rows on ui-row-pitch, buttons filling the
-     * content row. Rule-driven, so grid tweaks in common.scm don't break it. */
+     * panels stacked FLUSH right of the sidebar strip (x = sidebar-width, no
+     * margin, no gaps between widgets), rows on ui-row-pitch, buttons filling
+     * the content row. Rule-driven, so grid tweaks in common.scm don't break it. */
     {
-        const uint32_t m     = editor_s7_uid(&ed, "ui-margin");
         const uint32_t pad   = editor_s7_uid(&ed, "ui-pad");
         const uint32_t gap   = editor_s7_uid(&ed, "ui-gap");
         const uint32_t unit  = editor_s7_uid(&ed, "ui-unit");
@@ -3712,7 +3768,12 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const Node* st = ed.stats_node;
         const Node* me = ed.mesh_node;
         const Node* xn = ed.texture_node;
-        const Node* tg = ed.tg_gen   ? ed.tg_gen->parent   : nullptr;
+        const Node* tg = ed.terragen_node;
+        const Node* ph = ed.placeholder_node;
+        const Node* lt = ed.lights_node;
+        const uint32_t txh = editor_s7_uid(&ed, "texture-height");
+        const uint32_t lth = editor_s7_uid(&ed, "lights-height");
+        const uint32_t tgh = editor_s7_uid(&ed, "terragen-height");
         CHECK(gap == 4 && texth == 8 && rowh == texth + unit && btnh == rowh &&
               pitch == rowh + gap,
               "dense centred grid: unit=%u gap=%u text-h=%u row-h=%u btn-h=%u pitch=%u"
@@ -3728,40 +3789,64 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.mode_box ? (int)(ed.mode_box->bounds.b - ed.mode_box->bounds.t) : -1, rowh,
               ed.mode_box && me ? (int)(ed.mode_box->bounds.t - me->at[0].bounds.t) : -1,
               pad + 0 * pitch);
-        /* the left-docked panels stack right of the sidebar strip, top to
-         * bottom: stats, brush widget (toolbar), mesh widget, texture widget */
+        /* the panels stack FLUSH right of the sidebar strip (x = sidebar-width,
+         * no margin), top to bottom with NO gaps: stats, brush widget (toolbar),
+         * mesh widget, texture widget, lights panel, terragen panel */
         const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
         const uint32_t sth = editor_s7_uid(&ed, "stats-height");
         const uint32_t tbh = editor_s7_uid(&ed, "toolbar-height");
         const uint32_t meh = editor_s7_uid(&ed, "mesh-height");
         CHECK(st && ed.stats_box && ed.stats_box->parent == st &&
-              st->at[0].bounds.l == (int32_t)(sbw + m) && st->at[0].bounds.t == (int32_t)m &&
+              st->at[0].bounds.l == (int32_t)sbw && st->at[0].bounds.t == 0 &&
               st->at[0].bounds.r - st->at[0].bounds.l == (int32_t)st->width,
-              "stats panel docked at (%u,%u), holds the stats readout, %ux%u",
-              sbw + m, m, st ? st->width : 0, st ? st->height : 0);
-        CHECK(tb && tb->at[0].bounds.l == (int32_t)(sbw + m) &&
-              tb->at[0].bounds.t == (int32_t)(m + sth + gap) &&
+              "stats panel flush right of the sidebar at (%u,%u), holds the stats readout, %ux%u",
+              sbw, 0u, st ? st->width : 0, st ? st->height : 0);
+        CHECK(tb && tb->at[0].bounds.l == (int32_t)sbw &&
+              tb->at[0].bounds.t == (int32_t)sth &&
               tb->at[0].bounds.r - tb->at[0].bounds.l == (int32_t)tb->width &&
               tb->at[0].bounds.b - tb->at[0].bounds.t == (int32_t)tb->height,
-              "brush widget docked right of the sidebar, below the stats panel at (%u,%u), frame matches node %ux%u",
-              sbw + m, m + sth + gap, tb ? tb->width : 0, tb ? tb->height : 0);
-        CHECK(me && me->at[0].bounds.l == (int32_t)(sbw + m) &&
-              me->at[0].bounds.t == (int32_t)(m + sth + gap + tbh + gap) &&
+              "brush widget flush right of the sidebar, directly below the stats panel at (%u,%u), frame matches node %ux%u",
+              sbw, sth, tb ? tb->width : 0, tb ? tb->height : 0);
+        CHECK(me && me->at[0].bounds.l == (int32_t)sbw &&
+              me->at[0].bounds.t == (int32_t)(sth + tbh) &&
               me->at[0].bounds.r - me->at[0].bounds.l == (int32_t)me->width,
-              "mesh widget docked below the brush widget at (%u,%u), %ux%u",
-              sbw + m, m + sth + gap + tbh + gap, me ? me->width : 0, me ? me->height : 0);
+              "mesh widget flush below the brush widget at (%u,%u), %ux%u",
+              sbw, sth + tbh, me ? me->width : 0, me ? me->height : 0);
         CHECK(xn && ed.texture_box && ed.texture_box->parent == xn &&
-              xn->at[0].bounds.l == (int32_t)(sbw + m) &&
-              xn->at[0].bounds.t == (int32_t)(m + sth + gap + tbh + gap + meh + gap) &&
+              xn->at[0].bounds.l == (int32_t)sbw &&
+              xn->at[0].bounds.t == (int32_t)(sth + tbh + meh) &&
               xn->at[0].bounds.r - xn->at[0].bounds.l == (int32_t)xn->width,
-              "texture widget docked below the mesh widget at (%u,%u), holds the TEXTURE toggle, %ux%u",
-              sbw + m, m + sth + gap + tbh + gap + meh + gap, xn ? xn->width : 0, xn ? xn->height : 0);
-        CHECK(tg && tg->at[0].bounds.t == (int32_t)m &&
-              tg->at[0].bounds.r == (int32_t)w - (int32_t)m &&
+              "texture widget flush below the mesh widget at (%u,%u), holds the TEXTURE toggle, %ux%u",
+              sbw, sth + tbh + meh, xn ? xn->width : 0, xn ? xn->height : 0);
+        CHECK(lt && lt->at[0].bounds.l == (int32_t)sbw &&
+              lt->at[0].bounds.t == (int32_t)(sth + tbh + meh + txh),
+              "lights panel flush below the texture widget at (%d,%d)",
+              lt ? (int)lt->at[0].bounds.l : -1, lt ? (int)lt->at[0].bounds.t : -1);
+        CHECK(tg && tg->at[0].bounds.l == (int32_t)sbw &&
+              tg->at[0].bounds.t == (int32_t)(sth + tbh + meh + txh + lth) &&
               tg->at[0].bounds.r - tg->at[0].bounds.l == (int32_t)tg->width,
-              "terragen docked top-right: r=%d want w-margin=%d, frame w=%u",
-              tg ? (int)tg->at[0].bounds.r : -1, (int)w - (int)m,
+              "terragen flush in the left column right under the lights panel at (%d,%d), w=%u",
+              tg ? (int)tg->at[0].bounds.l : -1, tg ? (int)tg->at[0].bounds.t : -1,
               tg ? tg->width : 0);
+        CHECK(ph && ph->at[0].bounds.l == (int32_t)sbw &&
+              ph->at[0].bounds.t == (int32_t)(sth + tbh + meh + txh + lth + tgh) &&
+              ph->at[0].bounds.b == (int32_t)h &&
+              ph->at[0].bounds.r - ph->at[0].bounds.l == ph->width,
+              "placeholder panel fills the rest of the column flush under terragen at (%d,%d), down to the window bottom (b=%d, h=%u), w=%u",
+              ph ? (int)ph->at[0].bounds.l : -1, ph ? (int)ph->at[0].bounds.t : -1,
+              ph ? (int)ph->at[0].bounds.b : -1, h, ph ? ph->width : 0);
+        /* no gaps anywhere in the column: each panel's top == previous panel's
+         * bottom (node bounds are exclusive: r = l+width, b = t+height), and the
+         * left edge == sidebar right edge (sidebar spans 0..sbw-1) */
+        CHECK(st && tb && me && xn && lt && tg && ph &&
+              tb->at[0].bounds.t == st->at[0].bounds.b &&
+              me->at[0].bounds.t == tb->at[0].bounds.b &&
+              xn->at[0].bounds.t == me->at[0].bounds.b &&
+              lt->at[0].bounds.t == xn->at[0].bounds.b &&
+              tg->at[0].bounds.t == lt->at[0].bounds.b &&
+              ph->at[0].bounds.t == tg->at[0].bounds.b &&
+              st->at[0].bounds.l == (int32_t)sbw,
+              "no gaps: sidebar | stats | brush | mesh | texture | lights | terragen | placeholder all flush");
         /* slider rows on the pitch grid, in the control column, text height
          * (terragen.scm: title row 0, SIZE X row 1, SIZE Y row 2, MAX H row 3) */
         CHECK(ed.tg_sizex && ed.tg_maxh && ed.tg_feature && tg &&
@@ -5408,8 +5493,10 @@ static int editor_headless(uint32_t w, uint32_t h) {
      * window height; its toggle checkbox shows/hides the toolbar node */
     {
         CHECK(ed.sidebar_node && ed.toolbar_node && ed.mesh_node && ed.texture_node && ed.stats_node &&
-              ed.sidebar_tb && ed.sidebar_mesh && ed.sidebar_tex && ed.sidebar_stats,
-              "init.scm published the sidebar handles");
+              ed.lights_node && ed.terragen_node &&
+              ed.sidebar_tb && ed.sidebar_mesh && ed.sidebar_tex && ed.sidebar_stats && ed.sidebar_lights &&
+              ed.sidebar_terr,
+              "init.scm published the sidebar handles (incl. the lamp-2 + mountain toggles)");
         CHECK(ed.sidebar_node->anchors == (LEFT | TOP | BOTTOM),
               "sidebar anchored LEFT|TOP|BOTTOM (left border, full height)");
         const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
@@ -5421,14 +5508,16 @@ static int editor_headless(uint32_t w, uint32_t h) {
         const Entity* tbx = ed.sidebar_tb;
         const uint32_t sbx = editor_s7_uid(&ed, "sb-check-x");
         const uint32_t sbp = editor_s7_uid(&ed, "sb-pitch");
-        /* all four toggles: brush / mesh / texture / stats panels */
-        const struct { Entity* box; Node* node; Entity* probe; const char* name; } tog[4] = {
-            { ed.sidebar_tb,     ed.toolbar_node, ed.add_box,     "brush"   },
-            { ed.sidebar_mesh,   ed.mesh_node,    ed.save_btn,    "mesh"    },
-            { ed.sidebar_tex,    ed.texture_node, ed.texture_box, "texture" },
-            { ed.sidebar_stats,  ed.stats_node,   ed.fps_box,     "stats"   },
+        /* all six toggles: brush / mesh / texture / stats / lights / terragen */
+        const struct { Entity* box; Node* node; Entity* probe; const char* name; } tog[6] = {
+            { ed.sidebar_tb,     ed.toolbar_node,  ed.add_box,     "brush"    },
+            { ed.sidebar_mesh,   ed.mesh_node,     ed.save_btn,    "mesh"     },
+            { ed.sidebar_tex,    ed.texture_node,  ed.texture_box, "texture"  },
+            { ed.sidebar_stats,  ed.stats_node,    ed.fps_box,     "stats"    },
+            { ed.sidebar_lights, ed.lights_node,   ed.lt_sunx,     "lights"   },
+            { ed.sidebar_terr,   ed.terragen_node, ed.tg_gen,      "terragen" },
         };
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             Entity* bx = tog[i].box;
             CHECK(bx && tog[i].node && tog[i].probe,
                   "toggle %d (%s) has its checkbox, panel node and probe control", i, tog[i].name);
@@ -5470,8 +5559,13 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   "%s panel SC/SN stencils restored on show", tog[i].name);
         }
         CHECK(ed.toolbar_node->visible && ed.mesh_node->visible &&
-              ed.texture_node->visible && ed.stats_node->visible,
-              "all four panels visible again after the toggle round-trips");
+              ed.texture_node->visible && ed.stats_node->visible && ed.lights_node->visible &&
+              ed.terragen_node->visible,
+              "all six panels visible again after the toggle round-trips");
+        CHECK(g_sidebar_spr_ok[4] && g_sidebar_spr_icon[4],
+              "lamp-2.svg icon embedded + rasterized onto the lights toggle (no circle fallback)");
+        CHECK(g_sidebar_spr_ok[5] && g_sidebar_spr_icon[5],
+              "mountain.svg icon embedded + rasterized onto the terragen toggle (no circle fallback)");
         /* the sprite checkbox carries the 2-frame icon sprite, 2 px smaller
          * than the button (side = sbw-4) and drawn centred inside it */
         const Sprite* spr = ((const Checkbox*)ed.sidebar_tb->extension)->sprite;
@@ -6268,6 +6362,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
     /* view transform round-trip (project a ground cell, invert it back) */
     {
         auto ext = (Viewport*)ed.viewport->extension;
+        const float s_rot = ext->rot, s_zoom = ext->zoom, s_px = ext->pan_x, s_py = ext->pan_y;
         ext->rot = 0.7f; ext->zoom = 1.5f; ext->pan_x = 30.0f; ext->pan_y = -20.0f;
         float sx, sy;
         field_viewport_project(ed.viewport, 5.5f, -2.5f, 0.0f, &sx, &sy);
@@ -6275,7 +6370,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
         field_viewport_pick_plane(ed.viewport, (int)sx, (int)sy, 0, &wx, &wy);
         CHECK(fabsf(wx - 5.5f) < 1.0f && fabsf(wy + 2.5f) < 1.0f,
               "view transform round-trip: (%.1f,%.1f) -> (%.1f,%.1f)", 5.5f, -2.5f, wx, wy);
-        ext->rot = 0; ext->zoom = 1; ext->pan_x = 0; ext->pan_y = 0;
+        ext->rot = s_rot; ext->zoom = s_zoom; ext->pan_x = s_px; ext->pan_y = s_py;
     }
 
     /* grid fit-to-window: the fit zoom must shrink (grid is bigger than the
@@ -6297,6 +6392,42 @@ static int editor_headless(uint32_t w, uint32_t h) {
             }
         CHECK(inside, "all workspace grid corners inside the window after fit");
         ext->zoom = saved_zoom;   /* restore */
+    }
+
+    /* initial centering respects the left panel column: reserved_left is the
+     * column width, the initial pan shifts the origin to the centre of the
+     * visible area, and the fit zoom makes the grid land inside [colw, w] */
+    {
+        auto ext = (Viewport*)ed.viewport->extension;
+        const uint32_t sbw = editor_s7_uid(&ed, "sidebar-width");
+        const uint32_t txw = editor_s7_uid(&ed, "texture-width");
+        const uint32_t colw = sbw + txw;
+        CHECK(ext->reserved_left == (float)colw && ext->pan_x == (float)colw * 0.5f,
+              "view reserves the left column (%u px) and pans +%.0f (origin centres in the visible area)",
+              colw, ext->pan_x);
+        const float saved_zoom = ext->zoom;
+        const float saved_pan = ext->pan_x;
+        field_viewport_fit_grid(ed.viewport);
+        float minx = 1e30f, maxx = -1e30f;
+        const float xs[2] = { (float)ext->bx0, (float)ext->bx1 };
+        const float ys[2] = { (float)ext->by0, (float)ext->by1 };
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) {
+                float sx, sy;
+                field_viewport_project(ed.viewport, xs[i], ys[j], 0.0f, &sx, &sy);
+                if (sx < minx) minx = sx;
+                if (sx > maxx) maxx = sx;
+            }
+        CHECK(minx >= (float)colw - 1.0f && maxx <= (float)w + 1.0f,
+              "after fit the grid spans the VISIBLE area only (x %.0f..%.0f in [%u,%u])",
+              minx, maxx, colw, w);
+        /* the world origin projects to the visible-area centre, not window centre */
+        float ox, oy;
+        field_viewport_project(ed.viewport, 0.0f, 0.0f, 0.0f, &ox, &oy);
+        CHECK(fabsf(ox - ((float)colw + (float)w) * 0.5f) < 1.0f,
+              "world origin at visible-area centre x=%.0f (want %.0f)", ox, ((float)colw + w) * 0.5f);
+        ext->zoom = saved_zoom;
+        ext->pan_x = saved_pan;
     }
 
     /* TERRAIN GEN node: set the parameter sliders, press GENERATE through
@@ -6409,9 +6540,10 @@ static int editor_headless(uint32_t w, uint32_t h) {
               (unsigned long long)ed.tri_count);
     }
 
-    /* LIGHTS node: handles published, docked bottom-right on the rule grid,
-     * and the poll path drives the sun + point lights (same as the windowed
-     * host: sliders -> ed.light / ed.points, ADD/DEL on the rising edge) */
+    /* LIGHTS node: handles published, docked in the left column right after
+     * the texture panel on the rule grid, and the poll path drives the sun +
+     * point lights (same as the windowed host: sliders -> ed.light /
+     * ed.points, ADD/DEL on the rising edge) */
     {
         CHECK(ed.lt_sunx && ed.lt_suny && ed.lt_sunz && ed.lt_amb && ed.lt_sunint &&
               ed.lt_list && ed.lt_px && ed.lt_py && ed.lt_pz && ed.lt_pr && ed.lt_pg &&
@@ -6471,13 +6603,16 @@ static int editor_headless(uint32_t w, uint32_t h) {
                       "slider captions are bare — sun X and point X are both \"X\"");
             }
         }
-        const Node* lt = ed.lt_add ? ed.lt_add->parent : nullptr;
-        const uint32_t m = editor_s7_uid(&ed, "ui-margin");
-        CHECK(lt && lt->at[0].bounds.r == (int32_t)(w - m) &&
-              lt->at[0].bounds.b == (int32_t)(h - m),
-              "lights panel docked bottom-right at (%d,%d), window %ux%u margin %u",
-              lt ? (int)lt->at[0].bounds.l : -1, lt ? (int)lt->at[0].bounds.t : -1,
-              w, h, m);
+        const Node* lt = ed.lights_node;
+        const uint32_t sbw2 = editor_s7_uid(&ed, "sidebar-width");
+        const uint32_t sth2 = editor_s7_uid(&ed, "stats-height");
+        const uint32_t tbh2 = editor_s7_uid(&ed, "toolbar-height");
+        const uint32_t meh2 = editor_s7_uid(&ed, "mesh-height");
+        const uint32_t txh2 = editor_s7_uid(&ed, "texture-height");
+        CHECK(lt && lt->at[0].bounds.l == (int32_t)sbw2 &&
+              lt->at[0].bounds.t == (int32_t)(sth2 + tbh2 + meh2 + txh2),
+              "lights panel flush in the left column right after the texture panel at (%d,%d)",
+              lt ? (int)lt->at[0].bounds.l : -1, lt ? (int)lt->at[0].bounds.t : -1);
         /* the panel starts showing the tuning-table sun */
         CHECK(fabsf(editor_slider_val(ed.lt_sunx) - ed.light.dx) < 1e-4f &&
               fabsf(editor_slider_val(ed.lt_amb) - ed.light.ambient) < 1e-4f,
@@ -6898,14 +7033,15 @@ static int editor_headless(uint32_t w, uint32_t h) {
             field_viewport_project(ed.viewport, ed.points[0].x, ed.points[0].y,
                                    ed.points[0].z, &msx, &msy);
             const int px = (int)msx, py = (int)msy;
-            /* away from the marker and from the panels (the left-docked
-             * stack top-left, terragen top-right, lights bottom-right):
-             * derive the drag row from the bottom of the left column (the
-             * texture widget) so layout growth can never cover the target */
-            const Node* tb = ed.texture_node;
-            const int tb_bottom = tb ? tb->at[0].bounds.b : 0;
-            const int farx = px > 640 ? 200 : 900;
-            const int fary = tb_bottom + 60 > 260 ? tb_bottom + 60 : 260;
+            /* away from the marker and from the panels (the left-docked stack
+             * top-left ends with the terragen panel; the right half of the
+             * window is all viewport): pick x right of the panel column and
+             * below the marker, clamped into the window */
+            const Node* lt = ed.terragen_node;
+            const int lt_bottom = lt ? lt->at[0].bounds.b : 0;
+            const int farx = px > 640 ? 400 : 900;
+            int fary = lt_bottom + 60 > 260 ? lt_bottom + 60 : 260;
+            if (fary > (int)h - 20) fary = (int)h / 2;
             const uint64_t rev0 = ed.world.revision;
             editor_press(&ed, px, py, RMB, 0);
             CHECK(ed.light_sel == 0 && ed.drag_mode == DRAG_NONE && ed.world.revision == rev0,

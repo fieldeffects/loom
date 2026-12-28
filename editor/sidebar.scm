@@ -27,6 +27,8 @@
 (define sb-mesh-uid   (encode-uid mt-sidebar 0 pt-control 2))   ; mesh widget toggle (chart-candle icon)
 (define sb-tex-uid     (encode-uid mt-sidebar 0 pt-control 3))   ; texture widget toggle (background icon)
 (define sb-stats-uid   (encode-uid mt-sidebar 0 pt-control 4))   ; stats panel toggle (graph icon)
+(define sb-lights-uid  (encode-uid mt-sidebar 0 pt-control 5))   ; lights panel toggle (lamp-2 icon)
+(define sb-terr-uid    (encode-uid mt-sidebar 0 pt-control 6))   ; terragen panel toggle (mountain icon)
 
 (define sidebar-width  (ui-u 18))             ; 36 px strip
 (define sidebar-height *editor-height*)       ; re-anchored to the window height anyway
@@ -80,6 +82,20 @@
       (list
         (sector ID: sb-stats-uid NodeID: sidebar-id
                 Left: sb-check-x Top: (sb-row 3)
+                Width: sb-check-side Height: sb-check-side
+                Type: ST_SPRITE_CHECKBOX DefaultValue: 1
+                CoreType: F_CT_CONTROL Flags: 0))
+      ;; Row 4 — the lights panel show/hide toggle (lamp-2 icon).
+      (list
+        (sector ID: sb-lights-uid NodeID: sidebar-id
+                Left: sb-check-x Top: (sb-row 4)
+                Width: sb-check-side Height: sb-check-side
+                Type: ST_SPRITE_CHECKBOX DefaultValue: 1
+                CoreType: F_CT_CONTROL Flags: 0))
+      ;; Row 5 — the terragen panel show/hide toggle (mountain icon).
+      (list
+        (sector ID: sb-terr-uid NodeID: sidebar-id
+                Left: sb-check-x Top: (sb-row 5)
                 Width: sb-check-side Height: sb-check-side
                 Type: ST_SPRITE_CHECKBOX DefaultValue: 1
                 CoreType: F_CT_CONTROL Flags: 0)))))

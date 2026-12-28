@@ -157,7 +157,7 @@ positions, indices — e.g. SIZE X/Y, ROCKS, BRUSH, PT SEL/X/Y/Z) use the
 ribbon style (`SS_RIBBON`, filled track up to the value) via `ui-ribbon-at` /
 `ui-ribbon-label-slider`. "How much/many" → ribbon, "how strongly/which
 way" → grip.
-Node scripts (`viewport.scm`, `sidebar.scm`, `stats.scm`, `toolbar.scm`, `mesh.scm`, `texture.scm`, `terragen.scm`, `lights.scm`) derive every
+Node scripts (`viewport.scm`, `sidebar.scm`, `stats.scm`, `toolbar.scm`, `mesh.scm`, `texture.scm`, `terragen.scm`, `lights.scm`, `placeholder.scm` — a generic filler panel occupying the remaining left-column space) derive every
 `Left:`/`Top:`/`Width:`/`Height:` from these; the only lengths a node file may
 name are content widths expressed as grid multiples (e.g.
 `(define tb-brush-w (ui-u 60))`), and panel sizes are computed from the

@@ -136,6 +136,9 @@ typedef struct Viewport {
     float rot;             ///< Yaw angle (radians).
     float zoom;            ///< Uniform scale (> 0).
     float pan_x, pan_y;    ///< Screen-space pan offset (pixels).
+    float reserved_left;   ///< Width of the left panel column (px): fit/centering
+                           ///< skip it, so the scene centres in the VISIBLE area
+                           ///< right of the panels (host sets it once at startup).
 
     /* Workspace bounds (inclusive min, exclusive max) — grid extent; the
      * volume clips edits to these. */
@@ -274,9 +277,13 @@ static inline float field_viewport_fit_grid(Entity* restrict e) {
             if (sy > maxy) maxy = sy;
         }
     const float gw = maxx - minx, gh = maxy - miny;
+    /* fit into the VISIBLE viewport: full height, width minus the reserved
+     * left panel column (reserved_left, set by the host) */
+    const float vis_w = e->width  > (uint32_t)ext->reserved_left ? (float)e->width  - ext->reserved_left : 1.0f;
+    const float vis_h = e->height > 0 ? (float)e->height : 1.0f;
     float z = 1.0f;
-    if (gw > 1e-6f && gh > 1e-6f && e->width > 0 && e->height > 0)
-        z = fminf((float)e->width / gw, (float)e->height / gh) * VP_FIT_MARGIN;
+    if (gw > 1e-6f && gh > 1e-6f)
+        z = fminf(vis_w / gw, vis_h / gh) * VP_FIT_MARGIN;
     if (z > 1.0f) z = 1.0f;
     if (z < 0.01f) z = 0.01f;
     ext->zoom = z;
@@ -295,6 +302,7 @@ static void* field_viewport_create(Entity* restrict entity, const SectorDescript
     ext->zoom = 1.0f;
     ext->pan_x = 0.0f;
     ext->pan_y = 0.0f;
+    ext->reserved_left = 0.0f;
     ext->mode = VP_MODE_LIT;
     ext->slice_z = 8.0f;
     field_viewport_entity = entity;
