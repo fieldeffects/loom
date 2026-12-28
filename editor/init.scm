@@ -100,7 +100,7 @@
 (define editor-lt-sunz-uid    lt-sunz-uid)
 (define editor-lt-amb-uid     lt-amb-uid)
 (define editor-lt-sunint-uid lt-sunint-uid)
-(define editor-lt-sel-uid     lt-sel-uid)
+(define editor-lt-list-uid    lt-list-uid)
 (define editor-lt-px-uid      lt-px-uid)
 (define editor-lt-py-uid      lt-py-uid)
 (define editor-lt-pz-uid      lt-pz-uid)

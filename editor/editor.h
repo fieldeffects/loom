@@ -50,6 +50,7 @@
 
 #include "../field/field.h"
 #include "../field/field_s7.h"
+#include "../field/plugins/listview.h"
 #include "sfield.h"
 #include "snets.h"
 #include "dcon.h"
@@ -291,13 +292,14 @@ typedef struct {
 
     /* lights node (editor/lights.scm): sun sliders + point-light editor */
     Entity*     lt_sunx, *lt_suny, *lt_sunz, *lt_amb, *lt_sunint;
-    Entity*     lt_sel, *lt_px, *lt_py, *lt_pz, *lt_pr, *lt_pg, *lt_pb, *lt_pint;
+    Entity*     lt_list, *lt_px, *lt_py, *lt_pz, *lt_pr, *lt_pg, *lt_pb, *lt_pint;  ///< lt_list = LIGHTS LIST (ListView plugin)
+    int         lt_list_n;         ///< point_count the list items were last rebuilt for (-1 = never)
+    int         lt_list_sel_last;  ///< last list row selection (edge-detect list vs scene changes)
     Entity*     lt_add, *lt_del;
     bool        lt_add_was, lt_del_was;
     EditorPointLight points[EDITOR_MAX_POINT_LIGHTS];  ///< active point lights
     uint32_t    point_count;         ///< how many of points[] are active
     int         light_sel;           ///< scene-selected light: -1 = the sun (default), >=0 = point index
-    float       lt_sel_last;          ///< last PT SEL slider value (edge-detect panel changes)
 
     /** @brief Blender-like transform of the selected light (G/S/R). */
     enum {
@@ -578,11 +580,13 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->field = f;
     const uint32_t vp_type = field_viewport_register(f);
     field_viewport_bind_volume(&ed->world);
+    field_plugin_listview_register(f);   /* registers the ST_LISTVIEW sector type */
 
     LOOM_ERR("[editor] build_ui: s7\n");
     s7_scheme* s7 = s7_init();
     ed->s7 = s7;
     field_s7_bind(s7, f);   /* *field*, constants, create-node / place-node / load-module / … */
+    field_plugin_listview_s7_bind(s7);   /* ST_LISTVIEW + (listview-… …) */
     s7_define_variable(s7, "ST_VIEWPORT",     s7_make_integer(s7, (s7_int)vp_type));
     s7_define_variable(s7, "*editor-width*",  s7_make_integer(s7, (s7_int)w));
     s7_define_variable(s7, "*editor-height*", s7_make_integer(s7, (s7_int)h));
@@ -674,7 +678,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->lt_sunz       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-sunz-uid"));
     ed->lt_amb        = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-amb-uid"));
     ed->lt_sunint     = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-sunint-uid"));
-    ed->lt_sel        = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-sel-uid"));
+    ed->lt_list       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-list-uid"));
     ed->lt_px         = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-px-uid"));
     ed->lt_py         = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-py-uid"));
     ed->lt_pz         = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-pz-uid"));
@@ -693,7 +697,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     if (ed->lt_sunint){ ed->lt_sunint->value[CP_COARSE] = ed->light.intensity; ed->lt_sunint->value[CP_FINE] = 0.0f; }
     /* with no point lights yet, the sun is the selected light (light_sel = -1) */
     ed->light_sel = -1;
-    ed->lt_sel_last = ed->lt_sel ? ed->lt_sel->value[CP_COARSE] + ed->lt_sel->value[CP_FINE] : 0.0f;
+    ed->lt_list_n = -1;          /* force the first list rebuild on the first poll */
+    ed->lt_list_sel_last = 0;   /* row 0 = "Sun" */
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node ||
         !ed->mesh_node || !ed->texture_node ||
         !ed->sidebar_tb || !ed->sidebar_mesh || !ed->sidebar_tex || !ed->sidebar_stats ||
@@ -2022,6 +2027,36 @@ static void editor_lights_show_point(Editor* restrict ed, uint32_t sel) {
     editor_set_slider(ed->lt_pint, pl->intensity);
 }
 
+/** @brief Rebuild the LIGHTS LIST (ListView) items when the point-light count
+ *         changed: row 0 = "Sun", row i = "Point i". On a rebuild the selection
+ *         follows light_sel (row = light_sel + 1). Does NOT touch the selection
+ *         when the count is unchanged, so a list click survives the poll. */
+static void editor_lights_list_rebuild(Editor* restrict ed) {
+    if (!ed->lt_list) return;
+    if ((int)ed->point_count == ed->lt_list_n) return;
+    const char* items[EDITOR_MAX_POINT_LIGHTS + 1];
+    char bufs[EDITOR_MAX_POINT_LIGHTS + 1][16];
+    items[0] = "Sun";
+    const uint32_t n = ed->point_count > EDITOR_MAX_POINT_LIGHTS ? EDITOR_MAX_POINT_LIGHTS : ed->point_count;
+    for (uint32_t i = 0; i < n; ++i) {
+        snprintf(bufs[i + 1], sizeof bufs[i + 1], "Point %u", i + 1);
+        items[i + 1] = bufs[i + 1];
+    }
+    field_listview_set_items(ed->lt_list, items, n + 1);
+    ed->lt_list_n = (int)ed->point_count;
+    field_listview_select(ed->lt_list, ed->light_sel + 1);   /* content changed: selection follows */
+    ed->lt_list_sel_last = ed->light_sel + 1;
+}
+
+/** @brief Full list sync (manifold LOAD path): rebuild items if needed and
+ *         assert the selection from light_sel. */
+static void editor_lights_list_sync(Editor* restrict ed) {
+    editor_lights_list_rebuild(ed);
+    if (!ed->lt_list) return;
+    field_listview_select(ed->lt_list, ed->light_sel + 1);
+    ed->lt_list_sel_last = ed->light_sel + 1;
+}
+
 /** @brief Push ed->light / ed->points into the LIGHTS panel sliders — used
  *         after a manifold LOAD so the panel reflects the restored scene
  *         light (the poll then reads the same values back, keeping them). */
@@ -2031,10 +2066,10 @@ static void editor_lights_sync_panel(Editor* restrict ed) {
     editor_set_slider(ed->lt_sunz, ed->light.dz);
     editor_set_slider(ed->lt_sunint, ed->light.intensity);
     editor_set_slider(ed->lt_amb, ed->light.ambient);
+    editor_lights_list_sync(ed);
     uint32_t sel = ed->light_sel >= 0 ? (uint32_t)ed->light_sel : 0;
     if (ed->point_count == 0) sel = 0;
     if (sel >= ed->point_count) sel = ed->point_count - 1;
-    editor_set_slider(ed->lt_sel, (float)sel);
     if (ed->point_count > 0) editor_lights_show_point(ed, sel);
 }
 
@@ -2064,8 +2099,23 @@ static void editor_poll_lights(Editor* restrict ed) {
         ed->light.intensity = v < 0.0f ? 0.0f : v;
     }
 
-    /* which point light the panel edits (clamped to the active range) */
-    uint32_t sel = (uint32_t)editor_slider_val(ed->lt_sel);
+    /* which light the panel edits: the LIGHTS LIST drives light_sel (row 0 =
+     * Sun, row i = Point i); scene clicks (marker/gizmo) set light_sel and the
+     * poll pushes that back into the list. Two-way edge detect. */
+    editor_lights_list_rebuild(ed);
+    if (ed->lt_list) {
+        int32_t lsel = field_listview_selected(ed->lt_list);
+        if (lsel < 0) lsel = 0;
+        if (lsel > (int32_t)ed->point_count) lsel = (int32_t)ed->point_count;
+        if (lsel != ed->lt_list_sel_last) {          /* the list drove the selection */
+            ed->light_sel = lsel - 1;
+            ed->lt_list_sel_last = lsel;
+        } else if (ed->light_sel + 1 != lsel) {      /* the scene drove light_sel */
+            field_listview_select(ed->lt_list, ed->light_sel + 1);
+            ed->lt_list_sel_last = ed->light_sel + 1;
+        }
+    }
+    uint32_t sel = ed->light_sel >= 0 ? (uint32_t)ed->light_sel : 0;
     if (sel >= EDITOR_MAX_POINT_LIGHTS) sel = EDITOR_MAX_POINT_LIGHTS - 1;
     if (ed->point_count > 0 && sel >= ed->point_count) sel = ed->point_count - 1;
     EditorPointLight* pl = &ed->points[sel];
@@ -2090,7 +2140,8 @@ static void editor_poll_lights(Editor* restrict ed) {
         if (down && !ed->lt_add_was && ed->point_count < EDITOR_MAX_POINT_LIGHTS) {
             const uint32_t idx = ed->point_count++;
             ed->points[idx] = (EditorPointLight){ 0.0f, 0.0f, 24.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-            editor_set_slider(ed->lt_sel, (float)idx);
+            ed->light_sel = (int)idx;   /* the list follows on the next sync/poll */
+            if (ed->lt_list) { field_listview_select(ed->lt_list, (int32_t)idx + 1); ed->lt_list_sel_last = (int32_t)idx + 1; }
             editor_lights_show_point(ed, idx);
             LOOM_ERR("[editor] light: added point %u at (%.0f %.0f %.0f) — %u active\n",
                    idx, ed->points[idx].x, ed->points[idx].y, ed->points[idx].z,
@@ -2104,20 +2155,14 @@ static void editor_poll_lights(Editor* restrict ed) {
             for (uint32_t i = sel; i + 1 < ed->point_count; ++i)
                 ed->points[i] = ed->points[i + 1];
             --ed->point_count;
+            if (ed->light_sel >= (int)ed->point_count)
+                ed->light_sel = ed->point_count > 0 ? (int)ed->point_count - 1 : -1;
             LOOM_ERR("[editor] light: removed point %u — %u active\n", sel, ed->point_count);
-            if (ed->lt_sel) editor_set_slider(ed->lt_sel, (float)(sel < ed->point_count ? sel : 0));
             if (ed->point_count > 0) editor_lights_show_point(ed, sel < ed->point_count ? sel : 0);
         }
         ed->lt_del_was = down;
     }
-    /* Keep the scene selection in sync with the panel's PT SEL — but only on a
-     * panel change: clicking the sun gizmo in the scene (light_sel = -1) must
-     * survive the poll. With no point lights, the sun is the selection. */
-    const float selv = editor_slider_val(ed->lt_sel);
-    if (ed->point_count == 0 || fabsf(selv - ed->lt_sel_last) > 1e-6f) {
-        ed->light_sel = ed->point_count > 0 ? (int)sel : -1;
-        ed->lt_sel_last = selv;
-    }
+    editor_lights_list_rebuild(ed);   /* ADD/DEL changed the count: refresh items now */
     editor_sync_readouts(ed->lt_sunx ? ed->lt_sunx->parent : nullptr);
 }
 
@@ -2153,7 +2198,7 @@ static void editor_poll_lights(Editor* restrict ed) {
 static void editor_light_select(Editor* restrict ed, int i) {
     if (i >= 0 && (uint32_t)i >= ed->point_count) i = (int)ed->point_count - 1;
     ed->light_sel = i;
-    editor_set_slider(ed->lt_sel, (float)(i < 0 ? 0 : i));
+    /* the LIGHTS LIST follows on the next poll (two-way sync in editor_poll_lights) */
     if (i >= 0)
         LOOM_ERR("[editor] light: selected point %d at (%.1f %.1f %.1f)\n",
                i, ed->points[i].x, ed->points[i].y, ed->points[i].z);
@@ -2184,7 +2229,7 @@ static void editor_sun_tip(const Editor* restrict ed, float* restrict wx,
 
 /** @brief Select the sun (the default light) as the transform target. */
 static void editor_sun_select(Editor* restrict ed) {
-    ed->light_sel = -1;   /* PT SEL slider untouched: it edits point lights */
+    ed->light_sel = -1;   /* the LIGHTS LIST follows on the next poll (row 0 = Sun) */
     LOOM_ERR("[editor] light: selected the sun (dir %.2f %.2f %.2f)\n",
            ed->light.dx, ed->light.dy, ed->light.dz);
 }
@@ -5937,6 +5982,92 @@ static int editor_headless(uint32_t w, uint32_t h) {
         field_frame_flush(&out);
     }
 
+    /* ListView plugin (field/plugins/listview.h): a scratch node hosts a
+     * listview entity; items come in through the s7 bindings, rows render
+     * alternating grey/dark-grey in FG with texts in TL, LMB selects a row,
+     * the wheel scrolls with clamping */
+    {
+        const uint32_t lv_type = editor_s7_uid(&ed, "ST_LISTVIEW");
+        CHECK(lv_type != 0 && lv_type != (uint32_t)FIELD_SECTOR_INVALID,
+              "ST_LISTVIEW registered + bound to s7 (%u)", lv_type);
+        Node* tn = fieldCreateNode(ed.field, 120, 50, 8);
+        fieldPlaceNode(ed.field, tn, 500, 420);
+        const uint32_t mt = editor_s7_uid(&ed, "mt-texture");
+        const uint32_t pt = editor_s7_uid(&ed, "pt-control");
+        const uint32_t lv_uid = (mt << 24) | (pt << 8) | 30;
+        SectorDescriptor d = {0};
+        d.id = lv_uid;
+        d.type = (SectorType)lv_type;
+        d.core_type = F_CT_CONTROL;
+        d.bounds.l = 0; d.bounds.t = 0; d.bounds.w = 120; d.bounds.h = 50;  /* 5 visible rows */
+        Entity* lv = fieldCreateEntity(tn, &d);
+        CHECK(lv && lv->type == (SectorType)lv_type && field_listview_count(lv) == 0,
+              "listview entity created (type=%u)", lv ? lv->type : 0);
+        /* fill 10 items through the Scheme bindings */
+        {
+            char cmd[512];
+            snprintf(cmd, sizeof cmd,
+                     "(listview-set-items %u '(\"i0\" \"i1\" \"i2\" \"i3\" \"i4\" \"i5\" \"i6\" \"i7\" \"i8\" \"i9\"))",
+                     lv_uid);
+            s7_eval_c_string(ed.s7, cmd);
+            snprintf(cmd, sizeof cmd, "(listview-count %u)", lv_uid);
+            s7_pointer v = s7_eval_c_string(ed.s7, cmd);
+            CHECK(s7_is_integer(v) && s7_integer(v) == 10,
+                  "(listview-set-items/count) through s7: %lld items", (long long)(s7_is_integer(v) ? s7_integer(v) : -1));
+        }
+        CHECK(field_listview_count(lv) == 10, "C API sees 10 items");
+        lv->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        Frame* fg = ed.field->layer[FG];
+        Frame* tl = ed.field->layer[TL];
+        const ltrb32u b = lv->bounds;
+        const uint32_t px_fg = fg->data[(b.t + 5) * fg->width + (b.l + 5)];
+        const uint32_t px_fg1 = fg->data[(b.t + 15) * fg->width + (b.l + 5)];
+        CHECK(px_fg == (uint32_t)BACKGROUND && px_fg1 == (uint32_t)SECONDBACKGROUND,
+              "rows alternate dark-grey/grey in FG (row0=%08x want %08x, row1=%08x want %08x)",
+              px_fg, (uint32_t)BACKGROUND, px_fg1, (uint32_t)SECONDBACKGROUND);
+        uint64_t ink = 0;
+        for (uint32_t y = b.t; y <= b.t + 9 && y < tl->height; ++y)
+            for (uint32_t x = b.l; x <= b.r && x < tl->width; ++x)
+                if (tl->data[y * tl->width + x] == (uint32_t)TEXT) ++ink;
+        CHECK(ink > 10, "row text rendered into TL in TEXT colour (%llu px)", (unsigned long long)ink);
+        /* LMB press on row 2 selects it */
+        set_entity[lv->type](lv, (int)b.l + 5, (int)b.t + 2 * (int)FIELD_LISTVIEW_ROW_H + 5);
+        CHECK(field_listview_selected(lv) == 2, "press selects row 2 (sel=%d)", (int)field_listview_selected(lv));
+        lv->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        const uint32_t px_sel = fg->data[(b.t + 25) * fg->width + (b.l + 5)];
+        CHECK(px_sel == (uint32_t)SELECTIONBACKGROUND,
+              "selected row renders SELECTIONBACKGROUND (%08x want %08x)", px_sel, (uint32_t)SELECTIONBACKGROUND);
+        {
+            char cmd[128];
+            snprintf(cmd, sizeof cmd, "(listview-selected %u)", lv_uid);
+            s7_pointer v = s7_eval_c_string(ed.s7, cmd);
+            CHECK(s7_is_integer(v) && s7_integer(v) == 2, "(listview-selected) reads back 2");
+        }
+        /* wheel scroll: dy<0 moves down, clamped to count-visible = 5 */
+        scroll_entity[lv->type](lv, 0, -6);
+        CHECK(((ListView*)lv->extension)->scroll == 5, "wheel scroll clamped to max (scroll=%d)", (int)((ListView*)lv->extension)->scroll);
+        lv->repaint = true;
+        ed.field->repaint = true;
+        field_draw_scene(ed.field);
+        const uint32_t px_top = fg->data[(b.t + 5) * fg->width + (b.l + 5)];
+        CHECK(px_top == (uint32_t)SECONDBACKGROUND,
+              "after scrolling to 5, first visible row is item 5 (odd -> grey %08x)", px_top);
+        scroll_entity[lv->type](lv, 0, +20);
+        CHECK(((ListView*)lv->extension)->scroll == 0, "wheel back up clamps to 0 (scroll=%d)", (int)((ListView*)lv->extension)->scroll);
+        /* clear via s7 */
+        {
+            char cmd[128];
+            snprintf(cmd, sizeof cmd, "(begin (listview-clear %u) (listview-count %u))", lv_uid, lv_uid);
+            s7_pointer v = s7_eval_c_string(ed.s7, cmd);
+            CHECK(s7_is_integer(v) && s7_integer(v) == 0 && field_listview_selected(lv) == -1,
+                  "(listview-clear) empties the list, selection resets to -1");
+        }
+    }
+
     /* wheel over a slider adjusts it: the hit test uses the cursor position,
      * and the fine-step delta lands in CP_FINE, folded into coarse by the
      * next poll so the grip tracks the wheel */
@@ -6206,9 +6337,27 @@ static int editor_headless(uint32_t w, uint32_t h) {
      * host: sliders -> ed.light / ed.points, ADD/DEL on the rising edge) */
     {
         CHECK(ed.lt_sunx && ed.lt_suny && ed.lt_sunz && ed.lt_amb && ed.lt_sunint &&
-              ed.lt_sel && ed.lt_px && ed.lt_py && ed.lt_pz && ed.lt_pr && ed.lt_pg &&
+              ed.lt_list && ed.lt_px && ed.lt_py && ed.lt_pz && ed.lt_pr && ed.lt_pg &&
               ed.lt_pb && ed.lt_pint && ed.lt_add && ed.lt_del,
-              "init.scm published the lights handles");
+              "init.scm published the lights handles (incl. the ST_LISTVIEW light list)");
+        /* the LIGHTS LIST sits directly above the ADD/DEL buttons, and the
+         * whole widget carries a BORDER-colour outline like the sliders */
+        {
+            const int32_t pitch = (int32_t)editor_s7_uid(&ed, "ui-row-pitch");
+            CHECK(ed.lt_list->bounds.b < ed.lt_add->bounds.t &&
+                  ed.lt_pint->bounds.b < ed.lt_list->bounds.t &&
+                  ed.lt_add->bounds.t - ed.lt_list->bounds.b <= pitch,
+                  "light list sits directly above the ADD/DEL buttons (list b=%d, add t=%d)",
+                  (int)ed.lt_list->bounds.b, (int)ed.lt_add->bounds.t);
+            draw_entity[ed.lt_list->type](ed.lt_list);   /* repaint the list into FG/TL */
+            const Frame* fg = ed.field->layer[FG];
+            const ltrb32u lb = ed.lt_list->bounds;
+            const uint32_t corner = fg->data[(size_t)lb.t * fg->width + lb.l];
+            const uint32_t midl   = fg->data[(size_t)((lb.t + lb.b) / 2) * fg->width + lb.l];
+            CHECK(corner == (uint32_t)BORDER && midl == (uint32_t)BORDER,
+                  "list widget has a BORDER outline on all edges (corner #%08X, mid-left #%08X)",
+                  corner, midl);
+        }
         const Node* lt = ed.lt_add ? ed.lt_add->parent : nullptr;
         const uint32_t m = editor_s7_uid(&ed, "ui-margin");
         CHECK(lt && lt->at[0].bounds.r == (int32_t)(w - m) &&
@@ -6240,8 +6389,23 @@ static int editor_headless(uint32_t w, uint32_t h) {
         ed.lt_add->value[CP_COARSE] = 1.0f;    /* press */
         editor_poll_lights(&ed);
         CHECK(ed.point_count == 1, "ADD POINT appended a light (%u)", ed.point_count);
-        CHECK(fabsf(editor_slider_val(ed.lt_sel) - 0.0f) < 1e-4f,
-              "new light is selected (sel=%.0f)", editor_slider_val(ed.lt_sel));
+        CHECK(ed.light_sel == 0 && field_listview_selected(ed.lt_list) == 1 &&
+              field_listview_count(ed.lt_list) == 2,
+              "new light selected: light_sel=0, list row 1 of [Sun, Point 1] (rows=%u)",
+              field_listview_count(ed.lt_list));
+        /* clicking a list row drives the selection (list -> scene sync) */
+        {
+            const ltrb32u lb = ed.lt_list->bounds;
+            const int lx = (int)((lb.l + lb.r) / 2);
+            set_entity[ed.lt_list->type](ed.lt_list, lx, (int)lb.t + 5);   /* row 0 = Sun */
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == -1 && field_listview_selected(ed.lt_list) == 0,
+                  "clicking list row 0 selects the sun (light_sel=%d)", ed.light_sel);
+            set_entity[ed.lt_list->type](ed.lt_list, lx, (int)lb.t + (int)FIELD_LISTVIEW_ROW_H + 5);   /* row 1 = Point 1 */
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == 0 && field_listview_selected(ed.lt_list) == 1,
+                  "clicking list row 1 selects Point 1 (light_sel=%d)", ed.light_sel);
+        }
         editor_set_slider(ed.lt_px, 10.0f);
         editor_set_slider(ed.lt_pr, 1.0f);
         editor_set_slider(ed.lt_pg, 0.0f);
@@ -6265,8 +6429,9 @@ static int editor_headless(uint32_t w, uint32_t h) {
             CHECK(editor_pick_light_marker(&ed, (int)sx + 200, (int)sy + 200) < 0,
                   "click far from any marker picks nothing");
             editor_light_select(&ed, 0);
-            CHECK(ed.light_sel == 0 && fabsf(editor_slider_val(ed.lt_sel)) < 1e-4f,
-                  "selecting sets light_sel and the PT SEL slider");
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == 0 && field_listview_selected(ed.lt_list) == 1,
+                  "selecting sets light_sel=0 and list row 1 (scene -> list sync)");
             /* the selected marker renders solid (full alpha) at LIGHT_MARKER_R px */
             {
                 editor_markers_clear(&ed);
@@ -6418,7 +6583,8 @@ static int editor_headless(uint32_t w, uint32_t h) {
             editor_sun_select(&ed);
             CHECK(ed.light_sel == -1, "selecting the sun sets light_sel = -1");
             editor_poll_lights(&ed);
-            CHECK(ed.light_sel == -1, "panel poll keeps the sun selected (PT SEL unchanged)");
+            CHECK(ed.light_sel == -1 && field_listview_selected(ed.lt_list) == 0,
+                  "panel poll keeps the sun selected (list row 0 = Sun)");
             /* with the sun selected, the point marker renders at 30% opacity */
             {
                 editor_markers_clear(&ed);

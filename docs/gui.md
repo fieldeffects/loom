@@ -224,6 +224,11 @@ uint32_t t = field_register_sector(&(SectorHandlers){
   and hover marker / light gizmos in TL — layers are persistent, so anything
   whose erase/redraw cycle runs every frame must sit in a layer ABOVE the
   overlay, or it punches holes into it (see `field_viewport_draw`).
+- `field/plugins/listview.h` is a scrollable list-of-selectable-text-lines
+  plugin (ST_LISTVIEW, alternating row colours, wheel scroll, row select on
+  press, a BORDER-colour outline around the whole widget drawn last so rows
+  never cover it, `listview-*` s7 bindings). Its `free` handler must NOT free
+  `entity->extension` — `fieldDestroyField` frees it after the handler.
 
 ---
 

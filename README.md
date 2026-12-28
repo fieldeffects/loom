@@ -283,7 +283,7 @@ and **CLEAR**
 (back to the empty grid). The **LIGHTS** panel (bottom-right node,
 `editor/lights.scm`) edits the sun (**SUN X/Y/Z** direction, **SUN INT**,
 **AMB** ambient — initialised from `tuning.scm`) and manages up to 4 point
-lights (**PT SEL** picks one, **PT X/Y/Z** position, **PR/PG/PB** colour,
+lights (the **LIGHTS LIST** ListView picks one — row 0 is the sun, row i is Point i — **PT X/Y/Z** position, **PR/PG/PB** colour,
 **PT INT** intensity; **ADD POINT** appends one above the origin and selects
 it, **DEL POINT** removes the selected one). Point lights are unshadowed,
 distance-attenuated Lambert in both render paths. Each light (point lights and
