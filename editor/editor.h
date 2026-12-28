@@ -2027,6 +2027,16 @@ static void editor_lights_show_point(Editor* restrict ed, uint32_t sel) {
     editor_set_slider(ed->lt_pint, pl->intensity);
 }
 
+/** @brief Push ed->light into the sun sliders — called when the SUN becomes
+ *         the selected light, so the poll's slider->light writeback cannot
+ *         clobber the sun direction with stale slider values. */
+static void editor_lights_show_sun(Editor* restrict ed) {
+    editor_set_slider(ed->lt_sunx, ed->light.dx);
+    editor_set_slider(ed->lt_suny, ed->light.dy);
+    editor_set_slider(ed->lt_sunz, ed->light.dz);
+    editor_set_slider(ed->lt_sunint, ed->light.intensity);
+}
+
 /** @brief Rebuild the LIGHTS LIST (ListView) items when the point-light count
  *         changed: row 0 = "Sun", row i = "Point i". On a rebuild the selection
  *         follows light_sel (row = light_sel + 1). Does NOT touch the selection
@@ -2110,6 +2120,13 @@ static void editor_poll_lights(Editor* restrict ed) {
         if (lsel != ed->lt_list_sel_last) {          /* the list drove the selection */
             ed->light_sel = lsel - 1;
             ed->lt_list_sel_last = lsel;
+            /* refresh the panel to the newly selected light, so the slider
+             * writeback below cannot clobber it with the previous light's
+             * stale values (the light would teleport onto the other one) */
+            if (ed->light_sel >= 0 && (uint32_t)ed->light_sel < ed->point_count)
+                editor_lights_show_point(ed, (uint32_t)ed->light_sel);
+            else
+                editor_lights_show_sun(ed);
         } else if (ed->light_sel + 1 != lsel) {      /* the scene drove light_sel */
             field_listview_select(ed->lt_list, ed->light_sel + 1);
             ed->lt_list_sel_last = ed->light_sel + 1;
@@ -2198,6 +2215,11 @@ static void editor_poll_lights(Editor* restrict ed) {
 static void editor_light_select(Editor* restrict ed, int i) {
     if (i >= 0 && (uint32_t)i >= ed->point_count) i = (int)ed->point_count - 1;
     ed->light_sel = i;
+    /* refresh the panel to the newly selected light NOW — otherwise the next
+     * poll's slider writeback would teleport the light to the previously
+     * selected light's slider values (gizmo "disappears" on re-select) */
+    if (i >= 0 && (uint32_t)i < ed->point_count) editor_lights_show_point(ed, (uint32_t)i);
+    else if (i < 0) editor_lights_show_sun(ed);
     /* the LIGHTS LIST follows on the next poll (two-way sync in editor_poll_lights) */
     if (i >= 0)
         LOOM_ERR("[editor] light: selected point %d at (%.1f %.1f %.1f)\n",
@@ -2230,6 +2252,7 @@ static void editor_sun_tip(const Editor* restrict ed, float* restrict wx,
 /** @brief Select the sun (the default light) as the transform target. */
 static void editor_sun_select(Editor* restrict ed) {
     ed->light_sel = -1;   /* the LIGHTS LIST follows on the next poll (row 0 = Sun) */
+    editor_lights_show_sun(ed);   /* keep the sun sliders in sync with ed->light */
     LOOM_ERR("[editor] light: selected the sun (dir %.2f %.2f %.2f)\n",
            ed->light.dx, ed->light.dy, ed->light.dz);
 }
@@ -6849,6 +6872,59 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_set_slider(ed.lt_amb, ed.light.ambient);
         editor_set_slider(ed.lt_sunint, ed.light.intensity);
         editor_poll_lights(&ed);
+
+        /* regression: two lights at the same spot — RMB-select the first, move
+         * it, then RMB-select the second: the second must NOT be teleported by
+         * stale panel sliders (its marker/gizmo must stay where it was) */
+        {
+            ed.lt_add->value[CP_COARSE] = 1.0f;    /* ADD POINT #1 */
+            editor_poll_lights(&ed);
+            ed.lt_add->value[CP_COARSE] = 0.0f;
+            editor_poll_lights(&ed);
+            ed.lt_add->value[CP_COARSE] = 1.0f;    /* ADD POINT #2 (same spot) */
+            editor_poll_lights(&ed);
+            ed.lt_add->value[CP_COARSE] = 0.0f;
+            editor_poll_lights(&ed);
+            CHECK(ed.point_count == 2 && ed.light_sel == 1,
+                  "two ADD POINTs appended at the same spot (count=%u, sel=%d)",
+                  ed.point_count, ed.light_sel);
+            float sx, sy;
+            field_viewport_project(ed.viewport, ed.points[1].x, ed.points[1].y,
+                                   ed.points[1].z, &sx, &sy);
+            CHECK(editor_pick_light_marker(&ed, (int)sx, (int)sy) == 0,
+                  "overlapping markers: the pick returns the first light");
+            editor_light_select(&ed, 0);           /* RMB on the overlap */
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == 0, "RMB on the overlap selects light 0");
+            ed.mouse_fx = (int)sx; ed.mouse_fy = (int)sy;
+            editor_xform_begin(&ed, XFORM_GRAB);   /* G + move + confirm */
+            editor_xform_motion(&ed, (int)sx + 80, (int)sy + 30);
+            editor_xform_confirm(&ed);
+            const float moved_x = ed.points[0].x;
+            CHECK(fabsf(moved_x - ed.points[1].x) > 1.0f,
+                  "light 0 moved away (x=%.1f, light 1 x=%.1f)", moved_x, ed.points[1].x);
+            editor_poll_lights(&ed);
+            CHECK(fabsf(ed.points[0].x - moved_x) < 1e-3f,
+                  "poll does not clobber the moved light 0 (x=%.1f)", ed.points[0].x);
+            CHECK(editor_pick_light_marker(&ed, (int)sx, (int)sy) == 1,
+                  "pick at the original spot now returns light 1");
+            editor_light_select(&ed, 1);           /* RMB on light 1's marker */
+            editor_poll_lights(&ed);
+            CHECK(ed.light_sel == 1 && field_listview_selected(ed.lt_list) == 2,
+                  "RMB selects light 1 (list row 2)");
+            CHECK(fabsf(ed.points[1].x) < 1e-3f && fabsf(ed.points[1].z - 24.0f) < 1e-3f,
+                  "light 1 NOT teleported by stale sliders (pos %.1f,%.1f,%.1f)",
+                  ed.points[1].x, ed.points[1].y, ed.points[1].z);
+            CHECK(fabsf(editor_slider_val(ed.lt_px) - ed.points[1].x) < 1e-4f,
+                  "panel sliders refreshed to the newly selected light (px=%.1f)",
+                  editor_slider_val(ed.lt_px));
+            editor_markers_clear(&ed);
+            ed.field->repaint = true;
+            field_draw_scene(ed.field);
+            editor_markers_draw(&ed);
+            CHECK(ed.marker_valid[1] && ed.marker_valid[MARKER_SLOT_AXES],
+                  "marker + axis gizmo drawn for light 1 after selecting it");
+        }
     }
 
     for (uint32_t i = 0; i < ed.mesh_cap; ++i) free(ed.meshes[i].v);
