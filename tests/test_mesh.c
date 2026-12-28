@@ -731,15 +731,15 @@ static void test_dcon_qef_sharp_edges(void) {
 
     /* all dcon vertices finite and clamped near the surface (each vertex
      * lives in a dual cell straddling the surface -> within ~1 cell of it) */
-    bool finite = true, near = true;
+    bool finite = true, near_surf = true;   /* near: reserved macro on Windows (minwindef.h) */
     for (uint32_t i = 0; i < md->vert_count; ++i) {
         const SNVertex* v = &md->v[i];
         if (!isfinite(v->px) || !isfinite(v->py) || !isfinite(v->pz) ||
             !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) finite = false;
-        if (fabsf(box_surface_dist(v->px, v->py, v->pz, lo, hi)) > 1.0f) near = false;
+        if (fabsf(box_surface_dist(v->px, v->py, v->pz, lo, hi)) > 1.0f) near_surf = false;
     }
     CHECK(finite, "all dcon vertices/normals finite");
-    CHECK(near, "all dcon vertices within 1 cell of the box surface (clamp holds)");
+    CHECK(near_surf, "all dcon vertices within 1 cell of the box surface (clamp holds)");
 
     /* the QEF discriminator: a dual cell straddling a sharp EDGE has crossing
      * normals from both faces, so the QEF vertex lands ON the edge line,

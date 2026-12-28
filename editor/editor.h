@@ -85,6 +85,20 @@
     #include <sys/stat.h>  /* mkdir  */
 #endif
 
+#if defined(_WIN32)
+    /* windows.h (pulled in via SDL) defines macros that collide with field.h's
+     * SectorFlags enum names and with plain local variables: near/far
+     * (minwindef.h) and TRANSPARENT/OPAQUE/ERROR (wingdi.h, e.g. TRANSPARENT=1).
+     * field.h itself was parsed before windows.h in this TU, so undefining here
+     * restores the enum constants (TRANSPARENT = 1<<3, ...) for the code below —
+     * without this, `flags & TRANSPARENT` silently tests bit 0 (VERTICAL). */
+    #undef near
+    #undef far
+    #undef TRANSPARENT
+    #undef OPAQUE
+    #undef ERROR
+#endif
+
 /** @brief Minimal usable brush radius: 1 cell. Smaller spheres never reach
  *         d < 0 at any cell centre (the brush centre sits on a cell corner,
  *         whose nearest cell centre is ~0.87 away), so they would stamp
@@ -5186,7 +5200,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
          * cover pure regions */
         {
             const int32_t R = (int32_t)ceilf(ed.snctx.tex_blend) + 1;
-            uint64_t tot = 0, mid = 0, far = 0;
+            uint64_t tot = 0, mid = 0, far_cnt = 0;   /* near/far: reserved macros on Windows (minwindef.h) */
             for (uint32_t i = 0; i < ed.world.chunk_count; ++i)
                 for (uint32_t vi = 0; vi < ed.meshes[i].vert_count; ++vi) {
                     const SNVertex* sv = &ed.meshes[i].v[vi];
@@ -5195,18 +5209,18 @@ static int editor_headless(uint32_t w, uint32_t h) {
                     ++mid;
                     const int32_t cx = (int32_t)floorf(sv->px), cy = (int32_t)floorf(sv->py),
                                   cz = (int32_t)floorf(sv->pz);
-                    bool near = false;
-                    for (int32_t z = cz - R; z <= cz + R && !near; ++z)
-                        for (int32_t y = cy - R; y <= cy + R && !near; ++y)
-                            for (int32_t x = cx - R; x <= cx + R && !near; ++x)
+                    bool near_border = false;
+                    for (int32_t z = cz - R; z <= cz + R && !near_border; ++z)
+                        for (int32_t y = cy - R; y <= cy + R && !near_border; ++y)
+                            for (int32_t x = cx - R; x <= cx + R && !near_border; ++x)
                                 if (sfield_get_sdf(&ed.world, x, y, z) < 0.0f &&
                                     sfield_get_mat(&ed.world, x, y, z) != sv->mat)
-                                    near = true;
-                    if (!near) ++far;
+                                    near_border = true;
+                    if (!near_border) ++far_cnt;
                 }
-            CHECK(mid > 0 && far == 0,
+            CHECK(mid > 0 && far_cnt == 0,
                   "BLEND on: %llu of %llu vertices fractional, ALL within %d cells of a material border (%llu far)",
-                  (unsigned long long)mid, (unsigned long long)tot, R, (unsigned long long)far);
+                  (unsigned long long)mid, (unsigned long long)tot, R, (unsigned long long)far_cnt);
         }
 
         /* software raster proof: one triangle with tw=0.5 over red/blue
