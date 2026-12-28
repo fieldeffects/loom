@@ -110,3 +110,4 @@
 (define editor-lt-pint-uid    lt-pint-uid)
 (define editor-lt-add-uid     lt-add-uid)
 (define editor-lt-del-uid     lt-del-uid)
+(define editor-lt-gizmo-uid   lt-gizmo-uid)

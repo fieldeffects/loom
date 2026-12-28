@@ -281,11 +281,14 @@ per column, one uniform material — the `loom-brush-material` tuning value;
 the terrain spans the full workspace x/y, the same xy size as the ground grid)
 and **CLEAR**
 (back to the empty grid). The **LIGHTS** panel (bottom-right node,
-`editor/lights.scm`) edits the sun (**SUN X/Y/Z** direction, **SUN INT**,
-**AMB** ambient — initialised from `tuning.scm`) and manages up to 4 point
-lights (the **LIGHTS LIST** ListView picks one — row 0 is the sun, row i is Point i — **PT X/Y/Z** position, **PR/PG/PB** colour,
-**PT INT** intensity; **ADD POINT** appends one above the origin and selects
-it, **DEL POINT** removes the selected one). Point lights are unshadowed,
+`editor/lights.scm`) edits the sun (the **SUN** group label over **X/Y/Z**
+direction, **INT**, **AMB** ambient — initialised from `tuning.scm`) and
+manages up to 4 point lights (the **LIGHTS LIST** ListView picks one — row 0
+is the sun, row i is Point i — and the **POINT** group label over its
+**X/Y/Z** position, **R/G/B** colour, **INT** intensity sliders; **ADD POINT** appends one above the origin and selects
+it, **DEL POINT** removes the selected one; the **GIZMOS** toggle (gizmo icon,
+row above the buttons) shows/hides all light gizmos — point markers, the sun
+arrow, and the axis triad). Point lights are unshadowed,
 distance-attenuated Lambert in both render paths. Each light (point lights and
 the sun, which has an arrow gizmo from the workspace centre) is drawn as a
 60 px diamond marker — **pal-green (#C3E88D) when selected, pal-accent

@@ -201,6 +201,10 @@ static const char editor_icon_hexagon_3d_svg[] = {
     #embed "../assets/ui/icons/hexagon-3d.svg"
     , 0
 };
+static const char editor_icon_gizmo_svg[] = {
+    #embed "../assets/ui/icons/gizmo.svg"
+    , 0
+};
 static const struct { const char* name; const char* data; } editor_icons_svg[] = {
     { "pencil",       editor_icon_pencil_svg       },
     { "chart-candle", editor_icon_chart_candle_svg },
@@ -212,6 +216,7 @@ static const struct { const char* name; const char* data; } editor_icons_svg[] =
     { "square",       editor_icon_square_svg       },
     { "congruent-to", editor_icon_congruent_to_svg },
     { "hexagon-3d",   editor_icon_hexagon_3d_svg   },
+    { "gizmo",        editor_icon_gizmo_svg        },
 };
 
 /* Renderer layer slots (compositing order) — map to the backend's textures. */
@@ -297,6 +302,8 @@ typedef struct {
     int         lt_list_sel_last;  ///< last list row selection (edge-detect list vs scene changes)
     Entity*     lt_add, *lt_del;
     bool        lt_add_was, lt_del_was;
+    Entity*     lt_gizmo_box;   ///< GIZMOS toggle (gizmo icon, lights widget): show/hide all light gizmos
+    bool        show_gizmos;    ///< light gizmos (markers, sun arrow, axis triad) visible — default ON
     EditorPointLight points[EDITOR_MAX_POINT_LIGHTS];  ///< active point lights
     uint32_t    point_count;         ///< how many of points[] are active
     int         light_sel;           ///< scene-selected light: -1 = the sun (default), >=0 = point index
@@ -572,6 +579,7 @@ static void editor_freeze_attach_sprite(Editor* restrict ed);    /* stack-push i
 static void editor_shape_attach_sprite(Editor* restrict ed);     /* circle/square icons on the SHAPE radios */
 static void editor_cong_attach_sprite(Editor* restrict ed);       /* congruent-to icon on the CONG toggle */
 static void editor_voxw_attach_sprite(Editor* restrict ed);       /* hexagon-3d icon on the VOXWIRE toggle */
+static void editor_gizmo_attach_sprite(Editor* restrict ed);      /* gizmo icon on the lights GIZMOS toggle */
 static void editor_cong_stroke_end(Editor* restrict ed);         /* drop the CONG per-stroke top snapshot */
 
 static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
@@ -688,6 +696,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->lt_pint       = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-pint-uid"));
     ed->lt_add        = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-add-uid"));
     ed->lt_del        = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-del-uid"));
+    ed->lt_gizmo_box  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-lt-gizmo-uid"));
     /* the panel starts showing the tuning-table sun (loom-sun/loom-ambient/
      * loom-sun-intensity read from tuning.scm above) */
     if (ed->lt_sunx) { ed->lt_sunx->value[CP_COARSE] = ed->light.dx; ed->lt_sunx->value[CP_FINE] = 0.0f; }
@@ -697,6 +706,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     if (ed->lt_sunint){ ed->lt_sunint->value[CP_COARSE] = ed->light.intensity; ed->lt_sunint->value[CP_FINE] = 0.0f; }
     /* with no point lights yet, the sun is the selected light (light_sel = -1) */
     ed->light_sel = -1;
+    ed->show_gizmos = true;      /* the GIZMOS toggle defaults to ON (scm DefaultValue: 1) */
     ed->lt_list_n = -1;          /* force the first list rebuild on the first poll */
     ed->lt_list_sel_last = 0;   /* row 0 = "Sun" */
     if (!ed->viewport_node || !ed->sidebar_node || !ed->stats_node ||
@@ -714,7 +724,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->save_btn || !ed->load_btn ||
         !ed->tg_sizex || !ed->tg_sizey ||
         !ed->tg_maxh || !ed->tg_feature || !ed->tg_seed || !ed->tg_rocks ||
-        !ed->tg_gen || !ed->tg_clear)
+        !ed->tg_gen || !ed->tg_clear ||
+        !ed->lt_gizmo_box)
         LOOM_ERR("[editor] init.scm did not publish the expected handles\n");
 
     /* attach the brush-glyph sprite to the sidebar's sprite checkbox */
@@ -729,6 +740,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     editor_cong_attach_sprite(ed);
     /* attach the hexagon-3d icon to the mesh widget's VOXWIRE toggle */
     editor_voxw_attach_sprite(ed);
+    /* attach the gizmo icon to the lights widget's GIZMOS toggle */
+    editor_gizmo_attach_sprite(ed);
 
     /* Fold each slider's fine fraction into the coarse value at startup:
      * fieldCreateEntity splits default_value into coarse=(int)dv + fine=frac,
@@ -1378,6 +1391,9 @@ static bool   g_cong_spr_icon;
 static Sprite g_voxw_spr;                       ///< VOXWIRE toggle sprite (hexagon-3d icon, mesh widget)
 static bool   g_voxw_spr_ok;
 static bool   g_voxw_spr_icon;
+static Sprite g_gizmo_spr;                      ///< GIZMOS toggle sprite (gizmo icon, lights widget)
+static bool   g_gizmo_spr_ok;
+static bool   g_gizmo_spr_icon;
 
 /** @brief Build one 2-frame side×side sprite for a sidebar toggle: widget
  *  bg + border in both frames, plus the glyph. Glyph = the icon's SVG twin
@@ -1573,6 +1589,14 @@ static void editor_sidebar_free_sprite(void) {
         g_voxw_spr_ok = false;
         g_voxw_spr_icon = false;
     }
+    if (g_gizmo_spr_ok) {
+        for (uint32_t f = 0; f < g_gizmo_spr.nframes; ++f)
+            field_frame_flush(&g_gizmo_spr.data[f]);
+        free(g_gizmo_spr.data);
+        g_gizmo_spr.data = nullptr;
+        g_gizmo_spr_ok = false;
+        g_gizmo_spr_icon = false;
+    }
 }
 
 /** @brief Attach the circle/square icon sprites to the brush widget's SHAPE
@@ -1633,6 +1657,23 @@ static void editor_voxw_attach_sprite(Editor* restrict ed) {
     ((Checkbox*)ed->voxw_box->extension)->sprite = &g_voxw_spr;
     ed->voxw_box->repaint = true;
     g_voxw_spr_ok = true;
+}
+
+/** @brief Attach the gizmo-icon sprite to the lights widget's GIZMOS toggle
+ *  (ST_SPRITE_CHECKBOX, row 18 of the LIGHTS panel) — same 2-frame sprite:
+ *  frame 0 = off (dim), frame 1 = on. DefaultValue: 1, so gizmos start ON. */
+static void editor_gizmo_attach_sprite(Editor* restrict ed) {
+    if (g_gizmo_spr_ok || !ed->lt_gizmo_box) return;
+    const uint32_t bw = ed->lt_gizmo_box->width, bh = ed->lt_gizmo_box->height;
+    const uint32_t btn = bw < bh ? bw : bh;
+    const uint32_t side = btn >= 2 ? btn - 2 : btn;
+    s7_pointer dv = s7_name_to_value(ed->s7, "pal-icon-dim");
+    const uint32_t tint_off = s7_is_integer(dv) ? (uint32_t)s7_integer(dv) : 0x3A4E58FFu;
+    editor_sidebar_build_sprite(&g_gizmo_spr, &g_gizmo_spr_icon,
+                                "assets/ui/icons/gizmo.png", side, tint_off, (uint32_t)GRAY);
+    ((Checkbox*)ed->lt_gizmo_box->extension)->sprite = &g_gizmo_spr;
+    ed->lt_gizmo_box->repaint = true;
+    g_gizmo_spr_ok = true;
 }
 
 /** @brief Attach the stack-push-icon sprite to the brush widget's FREEZE toggle
@@ -2089,6 +2130,18 @@ static void editor_lights_sync_panel(Editor* restrict ed) {
  *        ed->points[sel], and ADD/DEL POINT fire on the rising edge of a click.
  */
 static void editor_poll_lights(Editor* restrict ed) {
+    if (ed->lt_gizmo_box) {
+        /* GIZMOS toggle (gizmo icon): show/hide ALL light gizmos (point markers,
+         * sun arrow, axis triad). The frame's scene pass clears the marker stamps
+         * every repaint and only redraws them when show_gizmos is set, so flipping
+         * this off erases them on the next repaint. */
+        const bool on = ed->lt_gizmo_box->value[CP_COARSE] > 0.5f;
+        if (on != ed->show_gizmos) {
+            ed->show_gizmos = on;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] light gizmos: %s\n", on ? "ON" : "OFF");
+        }
+    }
     if (ed->lt_sunx && ed->lt_suny && ed->lt_sunz) {
         const float vx = editor_slider_val(ed->lt_sunx);
         const float vy = editor_slider_val(ed->lt_suny);
@@ -3237,7 +3290,8 @@ static int editor_run(uint32_t w, uint32_t h) {
             editor_markers_clear(&ed);
             LOOM_ZONE("field_draw_scene");
             field_draw_scene(ed.field);
-            editor_markers_draw(&ed);
+            if (ed.show_gizmos)   /* GIZMOS toggle OFF: leave the marker stamps cleared */
+                editor_markers_draw(&ed);
             t_draw = editor_now() - t0;
             LOOM_ZONE_END();
         }
@@ -6361,17 +6415,35 @@ static int editor_headless(uint32_t w, uint32_t h) {
     {
         CHECK(ed.lt_sunx && ed.lt_suny && ed.lt_sunz && ed.lt_amb && ed.lt_sunint &&
               ed.lt_list && ed.lt_px && ed.lt_py && ed.lt_pz && ed.lt_pr && ed.lt_pg &&
-              ed.lt_pb && ed.lt_pint && ed.lt_add && ed.lt_del,
-              "init.scm published the lights handles (incl. the ST_LISTVIEW light list)");
-        /* the LIGHTS LIST sits directly above the ADD/DEL buttons, and the
-         * whole widget carries a BORDER-colour outline like the sliders */
+              ed.lt_pb && ed.lt_pint && ed.lt_add && ed.lt_del && ed.lt_gizmo_box,
+              "init.scm published the lights handles (incl. the ST_LISTVIEW light list + GIZMOS toggle)");
+        /* stacking: PT sliders -> LIGHTS LIST -> GIZMOS toggle -> ADD/DEL buttons */
         {
             const int32_t pitch = (int32_t)editor_s7_uid(&ed, "ui-row-pitch");
-            CHECK(ed.lt_list->bounds.b < ed.lt_add->bounds.t &&
-                  ed.lt_pint->bounds.b < ed.lt_list->bounds.t &&
-                  ed.lt_add->bounds.t - ed.lt_list->bounds.b <= pitch,
-                  "light list sits directly above the ADD/DEL buttons (list b=%d, add t=%d)",
-                  (int)ed.lt_list->bounds.b, (int)ed.lt_add->bounds.t);
+            const uint32_t btnh = editor_s7_uid(&ed, "ui-btn-h");
+            CHECK(ed.lt_gizmo_box->width == 2 * btnh && ed.lt_gizmo_box->height == 2 * btnh,
+                  "GIZMOS toggle is 2x the button size (%ux%u, btn-h=%u)",
+                  ed.lt_gizmo_box->width, ed.lt_gizmo_box->height, btnh);
+            CHECK(g_gizmo_spr_ok && g_gizmo_spr_icon,
+                  "gizmo.svg icon embedded + rasterized onto the GIZMOS toggle (no circle fallback)");
+            CHECK(ed.lt_pint->bounds.b < ed.lt_list->bounds.t &&
+                  ed.lt_list->bounds.b < ed.lt_gizmo_box->bounds.t &&
+                  ed.lt_gizmo_box->bounds.t - ed.lt_list->bounds.b <= pitch &&
+                  ed.lt_gizmo_box->bounds.b < ed.lt_add->bounds.t,
+                  "list above the GIZMOS toggle above the ADD/DEL buttons (list b=%d, gizmo t=%d b=%d, add t=%d)",
+                  (int)ed.lt_list->bounds.b, (int)ed.lt_gizmo_box->bounds.t,
+                  (int)ed.lt_gizmo_box->bounds.b, (int)ed.lt_add->bounds.t);
+            /* the GIZMOS toggle (gizmo icon) defaults to ON and drives show_gizmos */
+            CHECK(ed.lt_gizmo_box->value[CP_COARSE] > 0.5f,
+                  "GIZMOS toggle defaults to ON (DefaultValue: 1)");
+            editor_poll_lights(&ed);
+            CHECK(ed.show_gizmos, "gizmos ON after the first poll");
+            ed.lt_gizmo_box->value[CP_COARSE] = 0.0f;
+            editor_poll_lights(&ed);
+            CHECK(!ed.show_gizmos, "GIZMOS off -> show_gizmos=false");
+            ed.lt_gizmo_box->value[CP_COARSE] = 1.0f;
+            editor_poll_lights(&ed);
+            CHECK(ed.show_gizmos, "GIZMOS back on -> show_gizmos=true");
             draw_entity[ed.lt_list->type](ed.lt_list);   /* repaint the list into FG/TL */
             const Frame* fg = ed.field->layer[FG];
             const ltrb32u lb = ed.lt_list->bounds;
@@ -6380,6 +6452,24 @@ static int editor_headless(uint32_t w, uint32_t h) {
             CHECK(corner == (uint32_t)BORDER && midl == (uint32_t)BORDER,
                   "list widget has a BORDER outline on all edges (corner #%08X, mid-left #%08X)",
                   corner, midl);
+            /* group labels: "SUN" one row above the sun sliders, "POINT" one row
+             * above the point sliders; slider captions carry no SUN/PT prefix */
+            {
+                const Entity* sun_lbl = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "lt-sungrp-uid"));
+                const Entity* pt_lbl  = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "lt-ptgrp-uid"));
+                const Entity* sx_lbl  = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "lt-sunx-label-uid"));
+                const Entity* px_lbl  = field_find_entity_by_id(ed.field, editor_s7_uid(&ed, "lt-px-label-uid"));
+                const char* sun_t = sun_lbl ? ((const Textbox*)sun_lbl->extension)->text : "";
+                const char* pt_t  = pt_lbl  ? ((const Textbox*)pt_lbl->extension)->text  : "";
+                const char* sx_t  = sx_lbl  ? ((const Textbox*)sx_lbl->extension)->text  : "";
+                const char* px_t  = px_lbl  ? ((const Textbox*)px_lbl->extension)->text  : "";
+                CHECK(sun_lbl && pt_lbl && strcmp(sun_t, "SUN") == 0 && strcmp(pt_t, "POINT") == 0 &&
+                      sun_lbl->bounds.t == ed.lt_sunx->bounds.t - pitch &&
+                      pt_lbl->bounds.t == ed.lt_px->bounds.t - pitch,
+                      "SUN/POINT group labels sit one row above their slider groups");
+                CHECK(sx_lbl && px_lbl && strcmp(sx_t, "X") == 0 && strcmp(px_t, "X") == 0,
+                      "slider captions are bare — sun X and point X are both \"X\"");
+            }
         }
         const Node* lt = ed.lt_add ? ed.lt_add->parent : nullptr;
         const uint32_t m = editor_s7_uid(&ed, "ui-margin");
@@ -6675,7 +6765,7 @@ static int editor_headless(uint32_t w, uint32_t h) {
                   "R rotated the sun (%.2f,%.2f,%.2f -> %.2f,%.2f,%.2f)",
                   dx0, dy0, dz0, ed.light.dx, ed.light.dy, ed.light.dz);
             CHECK(fabsf(editor_slider_val(ed.lt_sunx) - ed.light.dx) < 1e-4f,
-                  "SUN X slider synced to the rotated direction");
+                  "X slider of the SUN group synced to the rotated direction");
             editor_xform_cancel(&ed);
             CHECK(fabsf(ed.light.dx - dx0) < 1e-4f && fabsf(ed.light.dz - dz0) < 1e-4f,
                   "cancel restores the sun direction");
