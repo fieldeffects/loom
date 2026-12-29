@@ -53,12 +53,17 @@
  * sharp field discontinuities.
  *
  * TUNABLES: the iso level (solid = sdf < ctx->iso, default 0), the gradient
- * step ctx->h (default 0.5) and the projection step count ctx->proj (default
- * 0) live in SNetsCtx so the host can drive them (editor toolbar ISO / NORM /
- * PROJ sliders); snets_ctx_init sets the classic defaults, so existing
- * callers are unaffected. proj > 0 Newton-refines the crossing-average vertex
- * onto the true iso-surface of the trilinear field (proj = 0 keeps the plain
- * average bitwise).
+ * step ctx->h (default 0.5), the projection step count ctx->proj (default
+ * 0) and the geometry style ctx->style (SN_STYLE_*, default SMOOTH) live in
+ * SNetsCtx so the host can drive them (editor mesh panel NORM / PROJ / STYLE);
+ * snets_ctx_init sets the classic defaults, so existing callers are
+ * unaffected. proj > 0 Newton-refines the crossing-average vertex onto the
+ * true iso-surface of the trilinear field (proj = 0 keeps the plain average
+ * bitwise). style = STRICT quantizes normals to the dominant axis and snaps
+ * vertices to cell-boundary planes; CRYSTAL snaps normals to the 26 crystal
+ * directions and bakes flat per-quad facet normals; SMOOTH keeps the plain
+ * gradient normals bitwise. All styles are pure functions of world samples,
+ * so border vertices stay bitwise identical across chunks.
  *
  * Header-only, single-translation-unit style like the rest of editor/.
  */
@@ -98,6 +103,94 @@ typedef struct {
     bool      empty;       ///< last extraction produced nothing
 } SNMesh;
 
+/* --- geometry styles (STRICT / CRYSTAL) ---------------------------------------
+ * Applied per dual vertex / per quad as PURE functions of world samples, so
+ * border vertices stay bitwise identical across chunks (crack-free) for any
+ * style. SN_STYLE_SMOOTH (0) is the default and leaves everything bitwise
+ * untouched. Shared with dcon.h (which includes this file). */
+enum { SN_STYLE_SMOOTH = 0, SN_STYLE_STRICT = 1, SN_STYLE_CRYSTAL = 2 };
+
+/** 26 crystallographic directions: 6 face {100}, 8 corner {111}, 12 edge
+ *  {110}, unit length (r = 1/sqrt(3), s = 1/sqrt(2)). */
+static const float SN_CRYSTAL_DIRS[26][3] = {
+    { 1.0f, 0.0f, 0.0f }, { -1.0f, 0.0f, 0.0f },
+    { 0.0f, 1.0f, 0.0f }, { 0.0f, -1.0f, 0.0f },
+    { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, -1.0f },
+    { 0.57735027f,  0.57735027f,  0.57735027f }, { -0.57735027f,  0.57735027f,  0.57735027f },
+    { 0.57735027f, -0.57735027f,  0.57735027f }, { -0.57735027f, -0.57735027f,  0.57735027f },
+    { 0.57735027f,  0.57735027f, -0.57735027f }, { -0.57735027f,  0.57735027f, -0.57735027f },
+    { 0.57735027f, -0.57735027f, -0.57735027f }, { -0.57735027f, -0.57735027f, -0.57735027f },
+    { 0.70710678f,  0.70710678f, 0.0f }, {  0.70710678f, -0.70710678f, 0.0f },
+    { -0.70710678f,  0.70710678f, 0.0f }, { -0.70710678f, -0.70710678f, 0.0f },
+    { 0.70710678f, 0.0f,  0.70710678f }, {  0.70710678f, 0.0f, -0.70710678f },
+    { -0.70710678f, 0.0f,  0.70710678f }, { -0.70710678f, 0.0f, -0.70710678f },
+    { 0.0f,  0.70710678f,  0.70710678f }, { 0.0f,  0.70710678f, -0.70710678f },
+    { 0.0f, -0.70710678f,  0.70710678f }, { 0.0f, -0.70710678f, -0.70710678f },
+};
+
+/** @brief Quantize a unit normal per style: STRICT -> its dominant axis
+ *         (±x/±y/±z, ties broken toward the lowest axis — deterministic);
+ *         CRYSTAL -> the nearest of the 26 crystal directions (ties -> lowest
+ *         index). SMOOTH is a no-op (bitwise untouched). */
+static inline void sn_quantize_normal(int style, float* nx, float* ny, float* nz) {
+    if (style == SN_STYLE_SMOOTH) return;
+    if (style == SN_STYLE_STRICT) {
+        const float ax = fabsf(*nx), ay = fabsf(*ny), az = fabsf(*nz);
+        if (ax >= ay && ax >= az)      { *nx = *nx >= 0.0f ? 1.0f : -1.0f; *ny = 0.0f; *nz = 0.0f; }
+        else if (ay >= az)             { *nx = 0.0f; *ny = *ny >= 0.0f ? 1.0f : -1.0f; *nz = 0.0f; }
+        else                           { *nx = 0.0f; *ny = 0.0f; *nz = *nz >= 0.0f ? 1.0f : -1.0f; }
+        return;
+    }
+    /* SN_STYLE_CRYSTAL */
+    int best = 0;
+    float bd = -2.0f;
+    for (int i = 0; i < 26; ++i) {
+        const float d = *nx * SN_CRYSTAL_DIRS[i][0] + *ny * SN_CRYSTAL_DIRS[i][1] + *nz * SN_CRYSTAL_DIRS[i][2];
+        if (d > bd) { bd = d; best = i; }
+    }
+    *nx = SN_CRYSTAL_DIRS[best][0];
+    *ny = SN_CRYSTAL_DIRS[best][1];
+    *nz = SN_CRYSTAL_DIRS[best][2];
+}
+
+/** @brief Apply the style to one dual VERTEX (position + normal): quantize the
+ *         normal; STRICT additionally snaps the dominant-axis coordinate to
+ *         the nearest cell-boundary plane (integer world coord), giving flat
+ *         axis-aligned faces. */
+static inline void sn_style_vertex(int style, float* vx, float* vy, float* vz,
+                                   float* nx, float* ny, float* nz) {
+    if (style == SN_STYLE_SMOOTH) return;
+    sn_quantize_normal(style, nx, ny, nz);
+    if (style == SN_STYLE_STRICT) {
+        if (fabsf(*nx) > 0.5f)      *vx = roundf(*vx);
+        else if (fabsf(*ny) > 0.5f) *vy = roundf(*vy);
+        else                        *vz = roundf(*vz);
+    }
+}
+
+/** @brief Per-quad FLAT normal for STRICT/CRYSTAL (baked into every emitted
+ *         vertex copy in pass 3): face normal from the quad's diagonals
+ *         (winding-independent), oriented outward along the primal edge axis
+ *         (solid first sample -> +axis), then quantized per style. Pure
+ *         function of the corner positions (world-sample-derived) -> bitwise
+ *         identical across chunk borders. */
+static inline void sn_style_quad_normal(int style, const float p[4][3],
+                                        float ex, float ey, float ez, bool solid_first,
+                                        float* nx, float* ny, float* nz) {
+    const float d1x = p[2][0] - p[0][0], d1y = p[2][1] - p[0][1], d1z = p[2][2] - p[0][2];
+    const float d2x = p[3][0] - p[1][0], d2y = p[3][1] - p[1][1], d2z = p[3][2] - p[1][2];
+    float fx = d1y * d2z - d1z * d2y;
+    float fy = d1z * d2x - d1x * d2z;
+    float fz = d1x * d2y - d1y * d2x;
+    const float l = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (l < 1e-12f) { fx = ex; fy = ey; fz = ez; }   /* degenerate quad: edge axis */
+    else { fx /= l; fy /= l; fz /= l; }
+    const float s = solid_first ? 1.0f : -1.0f;
+    if ((fx * ex + fy * ey + fz * ez) * s < 0.0f) { fx = -fx; fy = -fy; fz = -fz; }
+    *nx = fx; *ny = fy; *nz = fz;
+    sn_quantize_normal(style, nx, ny, nz);
+}
+
 /** @brief Reusable extraction scratch (per thread). */
 typedef struct {
     uint32_t  n;            ///< chunk edge this scratch was sized for
@@ -109,6 +202,7 @@ typedef struct {
     float     h;             ///< normal gradient central-difference step (default 0.5)
     int       proj;          ///< Newton/gradient-projection refinement steps applied to the
                              ///< crossing-average vertex (0..2; default 0 = plain average, bitwise)
+    int       style;         ///< geometry style SN_STYLE_* (default SMOOTH = bitwise classic)
     float     tex_blend;     ///< texture-border blend radius in cells (0 = hard
                              ///< border; the BLEND width slider in texture.scm)
 } SNetsCtx;
@@ -119,6 +213,7 @@ static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
     c->iso = 0.0f;
     c->h = 0.5f;
     c->proj = 0;
+    c->style = SN_STYLE_SMOOTH;
     c->tex_blend = 0.0f;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
@@ -418,6 +513,13 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     /* SDF grows away from solid -> +grad is the outward normal */
                     if (gl > 1e-6f) { nx = gx / gl; ny = gy / gl; nz = gz / gl; }
 
+                    /* STYLE (ctx->style): SMOOTH = bitwise classic; STRICT =
+                     * dominant-axis normal + position snapped to the nearest
+                     * cell-boundary plane; CRYSTAL = normal snapped to the
+                     * nearest crystal direction. Pure functions of world
+                     * samples -> border vertices stay bitwise identical. */
+                    sn_style_vertex(ctx->style, &vx, &vy, &vz, &nx, &ny, &nz);
+
                     if (mesh->vert_count == mesh->vert_cap) {
                         mesh->vert_cap = mesh->vert_cap ? mesh->vert_cap * 2 : 4096;
                         mesh->v = realloc(mesh->v, (size_t)mesh->vert_cap * sizeof(SNVertex));
@@ -514,6 +616,22 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                             ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
                             : (const int32_t*)&(const int32_t[4]){ 0, 3, 2, 1 };
 
+                        /* STRICT/CRYSTAL: flat per-quad normal (quantized face
+                         * normal of the 4 corners) baked into every emitted
+                         * vertex copy — pure function of the corners, so
+                         * border quads stay bitwise identical */
+                        float qnx = 0.0f, qny = 0.0f, qnz = 1.0f;
+                        if (ctx->style != SN_STYLE_SMOOTH) {
+                            float p[4][3];
+                            for (int k = 0; k < 4; ++k) {
+                                p[k][0] = mesh->v[vid[k]].px;
+                                p[k][1] = mesh->v[vid[k]].py;
+                                p[k][2] = mesh->v[vid[k]].pz;
+                            }
+                            sn_style_quad_normal(ctx->style, p, (float)ex, (float)ey, (float)ez,
+                                                 s0 < iso, &qnx, &qny, &qnz);
+                        }
+
                         /* append 2 triangles (6 vertices), each carrying m */
                         static const int32_t TRI[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
                         for (int t = 0; t < 2; ++t)
@@ -528,6 +646,9 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                                 sv->mat = m;
                                 sv->nmat = cnmat[c];
                                 sv->tw = ctw[c];
+                                if (ctx->style != SN_STYLE_SMOOTH) {
+                                    sv->nx = qnx; sv->ny = qny; sv->nz = qnz;
+                                }
                             }
                         mesh->tri_count += 2;
                     }

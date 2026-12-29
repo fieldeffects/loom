@@ -53,7 +53,10 @@
  * 0 = uniform weights) are DC-specific. wpow > 0 weights each crossing row of
  * the QEF by w = |n.e|^wpow (edge alignment with its own gradient), which
  * is what makes DC reproduce sharp edges; wpow = 0 keeps every weight at 1,
- * bitwise the classic uniform QEF.
+ * bitwise the classic uniform QEF. style (SN_STYLE_*, default SMOOTH) quantizes
+ * the QEF row normals / vertex normal (STRICT: dominant axis + vertex snapped
+ * to cell-boundary planes; CRYSTAL: nearest of the 26 crystal directions +
+ * flat per-quad facet normals) — see snets.h for the shared helpers.
  *
  * Header-only, single-translation-unit style like the rest of editor/.
  */
@@ -79,6 +82,7 @@ typedef struct {
     bool      clamp;         ///< clamp the QEF vertex into its dual cell (default true)
     float     wpow;          ///< per-edge sharpness exponent: each QEF crossing row is weighted
                              ///< w = |n.e|^wpow (edge/gradient alignment; default 0 = uniform 1)
+    int       style;         ///< geometry style SN_STYLE_* (default SMOOTH = bitwise classic; shared helpers in snets.h)
     float     tex_blend;     ///< texture-border blend radius in cells (0 = hard border; same as SNetsCtx)
 } DConCtx;
 
@@ -90,6 +94,7 @@ static inline bool dcon_ctx_init(DConCtx* restrict c, uint32_t n) {
     c->lambda = 0.01f;
     c->clamp = true;
     c->wpow = 0.0f;
+    c->style = SN_STYLE_SMOOTH;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
     c->mat  = malloc((size_t)g * g * g);
@@ -331,6 +336,12 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         if (!dc_gradient(f, ctx, c0, px, py, pz, &nx, &ny, &nz)) {
                             nx = ex; ny = ey; nz = ez;
                         }
+                        /* STYLE: STRICT/CRYSTAL quantize the QEF row normal
+                         * (dominant axis / nearest crystal direction), so the
+                         * solve itself leans toward axis/crystal planes;
+                         * SMOOTH is a bitwise no-op. World-exact gradient ->
+                         * border vertices stay bitwise identical. */
+                        sn_quantize_normal(ctx->style, &nx, &ny, &nz);
                         /* per-edge sharpness weight (1.0f exactly when
                          * wpow == 0); a real crossing always has n.e != 0, but
                          * floor the weight so a degenerate case can never NaN */
@@ -380,6 +391,10 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                     if (!dc_gradient(f, ctx, c0, vx, vy, vz, &nx, &ny, &nz)) {
                         nx = 0.0f; ny = 0.0f; nz = 1.0f;
                     }
+                    /* STYLE: quantize the vertex normal per style; STRICT also
+                     * snaps the dominant-axis coordinate to the nearest
+                     * cell-boundary plane. SMOOTH = bitwise classic. */
+                    sn_style_vertex(ctx->style, &vx, &vy, &vz, &nx, &ny, &nz);
 
                     if (mesh->vert_count == mesh->vert_cap) {
                         mesh->vert_cap = mesh->vert_cap ? mesh->vert_cap * 2 : 4096;
@@ -475,6 +490,21 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                             ? (const int32_t*)&(const int32_t[4]){ 0, 1, 2, 3 }
                             : (const int32_t*)&(const int32_t[4]){ 0, 3, 2, 1 };
 
+                        /* STRICT/CRYSTAL: flat per-quad normal (quantized face
+                         * normal of the 4 corners) baked into every emitted
+                         * vertex copy — same rule as snets pass 3 */
+                        float qnx = 0.0f, qny = 0.0f, qnz = 1.0f;
+                        if (ctx->style != SN_STYLE_SMOOTH) {
+                            float p[4][3];
+                            for (int k = 0; k < 4; ++k) {
+                                p[k][0] = mesh->v[vid[k]].px;
+                                p[k][1] = mesh->v[vid[k]].py;
+                                p[k][2] = mesh->v[vid[k]].pz;
+                            }
+                            sn_style_quad_normal(ctx->style, p, (float)ex, (float)ey, (float)ez,
+                                                 s0 < iso, &qnx, &qny, &qnz);
+                        }
+
                         /* append 2 triangles (6 vertices), each carrying m */
                         static const int32_t TRI[2][3] = { { 0, 1, 2 }, { 0, 2, 3 } };
                         for (int t = 0; t < 2; ++t)
@@ -489,6 +519,9 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                                 sv->mat = m;
                                 sv->nmat = cnmat[c];
                                 sv->tw = ctw[c];
+                                if (ctx->style != SN_STYLE_SMOOTH) {
+                                    sv->nx = qnx; sv->ny = qny; sv->nz = qnz;
+                                }
                             }
                         mesh->tri_count += 2;
                     }

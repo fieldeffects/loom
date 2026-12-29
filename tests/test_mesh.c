@@ -913,6 +913,111 @@ static void test_dcon_wpow(void) {
     sfield_free(&f);
 }
 
+/* Wall-tri count for the full-grid slab scene (same classification as
+ * test_boundary_no_side_faces): triangles below the top band lying IN a
+ * workspace boundary plane, plus the top-face count. */
+static void slab_wall_census(const SField* f, const MeshStore* s,
+                             uint32_t* wall_tris, uint32_t* top_tris) {
+    *wall_tris = 0;
+    *top_tris = 0;
+    const float topz = 10.0f;
+    for (uint32_t ci = 0; ci < f->chunk_count; ++ci) {
+        const SNMesh* m = &s->m[ci];
+        for (uint32_t i = 0; i + 2 < m->vert_count; i += 3) {
+            const SNVertex* a = &m->v[i];
+            const SNVertex* b = &m->v[i + 1];
+            const SNVertex* c = &m->v[i + 2];
+            const float cz = (a->pz + b->pz + c->pz) / 3.0f;
+            const float mnx = fminf(a->px, fminf(b->px, c->px));
+            const float mny = fminf(a->py, fminf(b->py, c->py));
+            const float mxx = fmaxf(a->px, fmaxf(b->px, c->px));
+            const float mxy = fmaxf(a->py, fmaxf(b->py, c->py));
+            if (cz > topz - 1.5f) { ++*top_tris; continue; }
+            if ((mxx > f->bmax.x - 0.75f && mnx > f->bmax.x - 1.75f) ||
+                (mnx < f->bmin.x + 0.75f && mxx < f->bmin.x + 1.75f) ||
+                (mxy > f->bmax.y - 0.75f && mny > f->bmax.y - 1.75f) ||
+                (mny < f->bmin.y + 0.75f && mxy < f->bmin.y + 1.75f))
+                ++*wall_tris;
+        }
+    }
+}
+
+static void style_set(MeshStore* s, int style) {
+    if (s->mode == EXT_DCON) s->dc.style = style;
+    else                     s->sn.style = style;
+}
+
+/* STYLE strict/crystal (SN_STYLE_STRICT / SN_STYLE_CRYSTAL) on top of either
+ * extractor: the 8-chunk corner sphere must stay watertight (0 cracks/0 dups)
+ * and byte-identical across stores (determinism — styles are pure functions
+ * of world samples), stay finite, differ from SMOOTH, and the full-grid slab
+ * must keep 0 boundary wall triangles. */
+static void test_styles(int mode, const char* tag) {
+    printf("[%s] STYLE strict/crystal: watertight + deterministic + slab-clean\n", tag);
+    for (int style = SN_STYLE_STRICT; style <= SN_STYLE_CRYSTAL; ++style) {
+        SField f;
+        sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+        sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);
+        MeshStore a, b, sm;
+        mstore_init(&a, f.chunk, mode);
+        mstore_init(&b, f.chunk, mode);
+        mstore_init(&sm, f.chunk, mode);
+        style_set(&a, style);
+        style_set(&b, style);
+        remesh_all(&f, &a);
+        remesh_all(&f, &b);
+        remesh_all(&f, &sm);
+
+        uint32_t dups = 0;
+        CHECK(census_open_edges(&f, &a, &dups) == 0,
+              "style=%d watertight across 8 chunks (%u dups)", style, dups);
+
+        bool finite = true;
+        for (uint32_t ci = 0; ci < a.cap && finite; ++ci)
+            for (uint32_t i = 0; i < a.m[ci].vert_count; ++i) {
+                const SNVertex* v = &a.m[ci].v[i];
+                if (!isfinite(v->px) || !isfinite(v->py) || !isfinite(v->pz) ||
+                    !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) { finite = false; break; }
+            }
+        CHECK(finite, "style=%d all vertices/normals finite", style);
+
+        bool identical = a.cap == b.cap;
+        for (uint32_t ci = 0; identical && ci < a.cap; ++ci)
+            if (a.m[ci].vert_count != b.m[ci].vert_count ||
+                memcmp(a.m[ci].v, b.m[ci].v, (size_t)a.m[ci].vert_count * sizeof(SNVertex)) != 0)
+                identical = false;
+        CHECK(identical, "style=%d byte-identical across stores (determinism)", style);
+
+        bool same = a.cap == sm.cap;
+        for (uint32_t ci = 0; same && ci < a.cap; ++ci)
+            if (a.m[ci].vert_count != sm.m[ci].vert_count ||
+                (a.m[ci].vert_count != 0 &&
+                 memcmp(a.m[ci].v, sm.m[ci].v, (size_t)a.m[ci].vert_count * sizeof(SNVertex)) != 0))
+                same = false;
+        CHECK(!same, "style=%d differs from SMOOTH", style);
+
+        /* full-grid slab: boundary cull still holds under the style */
+        SField g;
+        sfield_init(&g, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 48 });
+        sfield_brush_box(&g, (SFCoord){ 0, 0, 5 }, 64.0f, 64.0f, 5.0f, 0.0f, 2, SFIELD_UNION);
+        MeshStore sl;
+        mstore_init(&sl, g.chunk, mode);
+        style_set(&sl, style);
+        remesh_all(&g, &sl);
+        uint32_t walls = 0, tops = 0;
+        slab_wall_census(&g, &sl, &walls, &tops);
+        CHECK(tops > 100 && walls == 0,
+              "style=%d slab: top present (%u), no boundary walls (%u)", style, tops, walls);
+
+        mstore_free(&sl);
+        sfield_free(&g);
+        mstore_free(&a);
+        mstore_free(&b);
+        mstore_free(&sm);
+        sfield_free(&f);
+    }
+}
+
 /* A slab filling the WHOLE workspace xy (grid-sized terrain footprint) must
  * mesh with NO vertical side faces at the workspace boundary planes — the
  * camera-facing "walls". (The far-side boundary edges are unowned, so they
@@ -1014,6 +1119,8 @@ int main(void) {
     test_dcon_qef_sharp_edges();
     test_dcon_wpow();
     test_snets_proj();
+    test_styles(EXT_SNETS, "snets");
+    test_styles(EXT_DCON,  "dcon ");
     test_determinism_and_dirty();
     test_plane_roundtrip();
     test_terrain();

@@ -69,6 +69,14 @@ remesh; the render path never notices. Extraction samples cell **centres**
     additionally weights each crossing row by `|nᵢ·eᵢ|^WPOW` (edge alignment
     with its own gradient — the classic sharp-feature weighting); 0 keeps
     uniform weights.
+- **Geometry styles** (mesh panel **STYLE** radio, one row; applies to the
+  active extractor, default **SMOOTH** = bitwise classic): **STRICT**
+  quantizes normals to the dominant axis and snaps vertices to cell-boundary
+  planes (flat axis-aligned faces, crisp edges); **CRYSTAL** snaps normals to
+  the nearest of 26 crystallographic directions ({100}/{111}/{110}) and bakes
+  flat per-quad facet normals — a faceted gemstone look. All styles are pure
+  functions of world samples, so border vertices stay bitwise identical
+  (watertightness-tested for both extractors).
 - A **primal edge** (two adjacent samples along an axis) that straddles
   iso-zero emits one **quad** joining the 4 dual vertices around it. Winding
   flips by the sign of the first sample, so front faces point out of the

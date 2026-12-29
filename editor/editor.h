@@ -297,7 +297,8 @@ typedef struct {
     Entity*     cong_box;                  ///< CONG toggle (congruent-to icon, freeze-mode only)
     bool        brush_congruent;           ///< CONG state (FREEZE only): the 1-layer stamp follows the terrain height per column
     int32_t*    cong_snap;                 ///< CONG stroke snapshot: per-column top solid cell captured at brush PRESS (INT32_MIN = not yet captured); edits made during the same press..release drag are ignored, the next stroke re-snapshots. nullptr = no stroke in progress
-    Entity*     snets_box, *dcon_box;       ///< MESH radio group: the extractor
+    Entity*     snets_box, *dcon_box;       ///< MESH radio group 2: the extractor
+    Entity*     style_smooth_box, *style_strict_box, *style_crystal_box;  ///< MESH radio group 5: STYLE (SMOOTH/STRICT/CRYSTAL)
     Entity*     texture_box;               ///< TEXTURE toggle checkbox
     Entity*     tex_planar_box;            ///< PLANAR mapping radio (texture widget)
     Entity*     tex_tri_box;               ///< TRIPLANAR mapping radio
@@ -384,6 +385,7 @@ typedef struct {
     float       snets_h;        ///< normal gradient step h; shared by both extractors
     int         snets_proj;     ///< snets Newton projection steps 0..2 (0 = plain average); SNetsCtx.proj
     float       dcon_wpow;      ///< dcon QEF per-edge sharpness exponent |n.e|^p (0 = uniform); DConCtx.wpow
+    int         mesh_style;     ///< geometry style SN_STYLE_* (default SMOOTH); SNetsCtx.style / DConCtx.style
 
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
@@ -723,6 +725,9 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
     ed->wpow_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-wpow-uid"));
     ed->proj_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-proj-uid"));
+    ed->style_smooth_box  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-style-smooth-uid"));
+    ed->style_strict_box  = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-style-strict-uid"));
+    ed->style_crystal_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-style-crystal-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->voxw_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxw-uid"));
     ed->voxo_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxo-uid"));
@@ -777,6 +782,7 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->texture_box || !ed->tex_planar_box || !ed->tex_tri_box ||
         !ed->blend_box || !ed->blend_slider ||
         !ed->brush_slider || !ed->norm_slider || !ed->wpow_slider || !ed->proj_slider ||
+        !ed->style_smooth_box || !ed->style_strict_box || !ed->style_crystal_box ||
         !ed->freeze_box ||
         !ed->shape_circle_box || !ed->shape_square_box || !ed->cong_box ||
         !ed->view_btn || !ed->mode_box || !ed->voxw_box || !ed->voxo_slider ||
@@ -884,6 +890,7 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     ed->snets_h   = 0.5f;
     ed->snets_proj = 0;        /* plain crossing average (bitwise classic) */
     ed->dcon_wpow  = 0.0f;     /* uniform QEF weights (bitwise classic) */
+    ed->mesh_style = SN_STYLE_SMOOTH;   /* bitwise classic geometry */
     /* texture-border blend defaults (match texture.scm's BLEND toggle/slider dv) */
     ed->tex_blend_on = false;
     ed->tex_blend_r  = 1.0f;
@@ -1116,9 +1123,11 @@ static void editor_remesh_dirty_impl(Editor* restrict ed, double budget_s) {
     ed->snctx.iso   = ed->snets_iso;
     ed->snctx.h     = ed->snets_h;
     ed->snctx.proj  = ed->snets_proj;
+    ed->snctx.style = ed->mesh_style;
     ed->dconctx.iso = ed->snets_iso;
     ed->dconctx.h   = ed->snets_h;
     ed->dconctx.wpow = ed->dcon_wpow;
+    ed->dconctx.style = ed->mesh_style;
     /* the blend weight is baked into the vertices at extraction, so the
      * BLEND state goes to the scratch too (0 = off -> hard border) */
     ed->snctx.tex_blend  = ed->tex_blend_on ? ed->tex_blend_r : 0.0f;
@@ -1916,8 +1925,8 @@ static void editor_poll_texture(Editor* restrict ed) {
 }
 
 /** @brief Poll the mesh/tools widget (mesh.scm): SNETS/DCON extractor radio,
- *  the extraction tunables (NORM h, WPOW, PROJ — the latter two queue a
- *  full remesh on change), VIEW cycle, SAVE/LOAD. */
+ *  the STYLE radio (SMOOTH/STRICT/CRYSTAL), the extraction tunables (NORM h,
+ *  WPOW, PROJ — changes queue a full remesh), VIEW cycle, SAVE/LOAD. */
 static void editor_poll_mesh(Editor* restrict ed) {
     /* MESH radio (group 2): SNETS (default) / DCON — a change queues a full
      * remesh with the new extractor via editor_set_extractor */
@@ -1960,6 +1969,22 @@ static void editor_poll_mesh(Editor* restrict ed) {
                 ed->world.chunks[i].dirty = true;
             ed->field->repaint = true;
             LOOM_ERR("[editor] snets proj steps %d (full remesh queued)\n", p);
+        }
+    }
+    /* STYLE radio (group 5): SMOOTH (default) / STRICT / CRYSTAL — geometry
+     * style of the active extractor; a change queues a full remesh */
+    if (ed->style_smooth_box || ed->style_strict_box || ed->style_crystal_box) {
+        const int want = (ed->style_strict_box && ed->style_strict_box->value[CP_COARSE] > 0.5f)
+                         ? SN_STYLE_STRICT
+                         : (ed->style_crystal_box && ed->style_crystal_box->value[CP_COARSE] > 0.5f)
+                           ? SN_STYLE_CRYSTAL : SN_STYLE_SMOOTH;
+        if (want != ed->mesh_style) {
+            ed->mesh_style = want;
+            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+                ed->world.chunks[i].dirty = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] mesh style %s (full remesh queued)\n",
+                     want == SN_STYLE_STRICT ? "STRICT" : want == SN_STYLE_CRYSTAL ? "CRYSTAL" : "SMOOTH");
         }
     }
     if (ed->voxo_slider) {
@@ -4018,6 +4043,51 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_set_slider(ed.proj_slider, 0.0f);
         editor_poll_mesh(&ed);
         CHECK(ed.dcon_wpow == 0.0f && ed.snets_proj == 0, "WPOW/PROJ restored to 0");
+    }
+
+    /* STYLE radio (group 5, one row 9): SMOOTH default on; switching to
+     * STRICT/CRYSTAL updates mesh_style and queues a full remesh */
+    {
+        const Node* me = ed.mesh_node;
+        const uint32_t pad = editor_s7_uid(&ed, "ui-pad");
+        const uint32_t pitch = editor_s7_uid(&ed, "ui-row-pitch");
+        CHECK(ed.style_smooth_box && ed.style_strict_box && ed.style_crystal_box && me &&
+              ed.style_smooth_box->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 9 * pitch) &&
+              ed.style_strict_box->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 9 * pitch) &&
+              ed.style_crystal_box->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 9 * pitch),
+              "STYLE radios share ui-row 9 (t-off=%d want %u)",
+              ed.style_smooth_box && me ? (int)(ed.style_smooth_box->bounds.t - me->at[0].bounds.t) : -1,
+              pad + 9 * pitch);
+        CHECK(ed.style_smooth_box->value[CP_COARSE] > 0.5f &&
+              ed.style_strict_box->value[CP_COARSE] < 0.5f &&
+              ed.style_crystal_box->value[CP_COARSE] < 0.5f &&
+              ed.mesh_style == SN_STYLE_SMOOTH && ed.snctx.style == SN_STYLE_SMOOTH &&
+              ed.dconctx.style == SN_STYLE_SMOOTH,
+              "STYLE starts SMOOTH (radios + ctx)");
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+        ed.style_smooth_box->value[CP_COARSE] = 0.0f;
+        ed.style_strict_box->value[CP_COARSE] = 1.0f;
+        editor_poll_mesh(&ed);
+        bool all_dirty = ed.world.chunk_count > 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+            all_dirty = ed.world.chunks[i].dirty;
+        CHECK(ed.mesh_style == SN_STYLE_STRICT && all_dirty,
+              "STYLE radio -> STRICT + full remesh queued");
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "strict remesh via radio (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.style_strict_box->value[CP_COARSE] = 0.0f;
+        ed.style_crystal_box->value[CP_COARSE] = 1.0f;
+        editor_poll_mesh(&ed);
+        CHECK(ed.mesh_style == SN_STYLE_CRYSTAL, "STYLE radio -> CRYSTAL");
+        editor_remesh_dirty(&ed);
+        CHECK(ed.tri_count > 2000, "crystal remesh via radio (%llu tris)",
+              (unsigned long long)ed.tri_count);
+        ed.style_crystal_box->value[CP_COARSE] = 0.0f;
+        ed.style_smooth_box->value[CP_COARSE] = 1.0f;
+        editor_poll_mesh(&ed);
+        CHECK(ed.mesh_style == SN_STYLE_SMOOTH, "STYLE radio back to SMOOTH");
+        editor_remesh_dirty(&ed);
     }
 
     /* tuning table actually drove the host values; texture-index materials 1
