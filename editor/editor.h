@@ -312,6 +312,7 @@ typedef struct {
     int         tex_mode;                   ///< uv mapping: 0 planar, 1 triplanar
     bool        tex_blend_on;              ///< BLEND toggle state
     float       tex_blend_r;               ///< BLEND width (cells, 0..2) — pushed into the extractors' tex_blend
+    float       blend_r_applied;          ///< BLEND width last baked into the mesh (remesh on release)
     /** @brief Decoded albedo textures, one per texture index (owned; null =
      *  slot not loaded). 1-based: tex_px[n] is assets/<n>.png, applied to net
      *  parts whose material id is n (the brush's TEX radio picks n). */
@@ -386,6 +387,9 @@ typedef struct {
     int         snets_proj;     ///< snets Newton projection steps 0..2 (0 = plain average); SNetsCtx.proj
     float       dcon_wpow;      ///< dcon QEF per-edge sharpness exponent |n.e|^p (0 = uniform); DConCtx.wpow
     int         mesh_style;     ///< geometry style SN_STYLE_* (default SMOOTH); SNetsCtx.style / DConCtx.style
+    float       norm_applied;   ///< NORM value last baked into the mesh (remesh fires on change at rest)
+    float       wpow_applied;  ///< WPOW value last baked into the mesh
+    int         proj_applied;   ///< PROJ value last baked into the mesh
 
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
@@ -856,18 +860,38 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
  *        is generated (bench/headless); the interactive window starts on an
  *        EMPTY grid — terrain is generated on demand via the GEN button.
  */
+/* --- mesh-baked control rule ---------------------------------------------------
+ * RULE (AGENTS.md #22): any SLIDER whose value is baked into the extracted
+ * mesh at remesh time (extraction tunables NORM/WPOW/PROJ, texture-border
+ * blend width, any future one) queues its full remesh only when the grip is
+ * RELEASED — or the value is set programmatically (headless/tests) — never
+ * mid-drag; mid-drag only the live value may move. Discrete clicks (radios,
+ * toggles, buttons, the extractor switch) stay edge-triggered/immediate. */
+
+/** @brief Mark every chunk dirty + repaint: queue a full remesh. */
+static void editor_queue_full_remesh(Editor* restrict ed) {
+    for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+        ed->world.chunks[i].dirty = true;
+    ed->field->repaint = true;
+}
+
+/** @brief True when the slider's grip is not held (released / never grabbed /
+ *         set programmatically). Gate mesh-baked remesh queues on this. */
+[[nodiscard]] static inline bool editor_slider_at_rest(const Editor* restrict ed,
+                                                       const Entity* restrict s) {
+    return !s || ed->field->pressed != s;
+}
+
 /**
  * @brief Switch the active iso-extractor (EXT_SNETS / EXT_DCON). Marks every
  *        chunk dirty so the next per-frame remesh rebuilds all meshes with
  *        the new algorithm; the mesh array and the downstream render path
- *        are extractor-agnostic.
+ *        are extractor-agnostic. Discrete click — remesh is immediate.
  */
 static void editor_set_extractor(Editor* restrict ed, int mode) {
     if (mode == ed->extractor) return;
     ed->extractor = mode;
-    for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-        ed->world.chunks[i].dirty = true;
-    ed->field->repaint = true;
+    editor_queue_full_remesh(ed);
     LOOM_ERR("[editor] extractor: %s (full remesh queued)\n",
             mode == EXT_DCON ? "DUAL CONTOURING (QEF)" : "NAIVE SURFACE NETS");
 }
@@ -891,9 +915,13 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     ed->snets_proj = 0;        /* plain crossing average (bitwise classic) */
     ed->dcon_wpow  = 0.0f;     /* uniform QEF weights (bitwise classic) */
     ed->mesh_style = SN_STYLE_SMOOTH;   /* bitwise classic geometry */
+    ed->norm_applied = 0.5f;      /* matches the NORM slider default */
+    ed->wpow_applied = 0.0f;
+    ed->proj_applied = 0;
     /* texture-border blend defaults (match texture.scm's BLEND toggle/slider dv) */
     ed->tex_blend_on = false;
     ed->tex_blend_r  = 1.0f;
+    ed->blend_r_applied = 1.0f;   /* matches the BLEND width slider default */
     ed->extractor = EXT_SNETS;
     if (seed_demo) sfield_scene_demo(&ed->world, 20260101u);
     /* LOOM_MESHER=dcon starts on the dual-contouring extractor (headless/tests) */
@@ -1893,32 +1921,31 @@ static void editor_poll_texture(Editor* restrict ed) {
     }
     /* BLEND toggle: smooth the border between texture slot 1 and slot 2. The
      * blend weight is baked into the mesh vertices at extraction, so a change
-     * queues a full remesh (like the extractor switch). Edge-triggered. */
+     * queues a full remesh (like the extractor switch). Discrete click —
+     * edge-triggered, immediate. */
     if (ed->blend_box) {
         const bool on = ed->blend_box->value[CP_COARSE] > 0.5f;
         if (on != ed->tex_blend_on) {
             ed->tex_blend_on = on;
             ed->mesh_gpu.tex_blend_on = on ? 1 : 0;
             ++field_viewport_tex_gen;   /* software overlay must re-raster */
-            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-                ed->world.chunks[i].dirty = true;
-            ed->field->repaint = true;
+            editor_queue_full_remesh(ed);
             LOOM_ERR("[editor] texture border BLEND %s (full remesh queued)\n",
                      on ? "ON" : "OFF");
         }
     }
     /* BLEND width slider: the material-neighbourhood radius (cells) the blend
-     * weight is computed over at extraction; 0..2 (halo-limited). Also a full
-     * remesh on change. */
+     * weight is computed over at extraction; 0..2 (halo-limited). Mesh-baked
+     * slider — per the rule (AGENTS.md #22) the full remesh queues on grip
+     * RELEASE, not mid-drag; mid-drag only the live value moves. */
     if (ed->blend_slider) {
         const float v = ed->blend_slider->value[CP_COARSE] + ed->blend_slider->value[CP_FINE];
         const float c = v < 0.0f ? 0.0f : (v > 2.0f ? 2.0f : v);
-        if (c != ed->tex_blend_r) {
-            ed->tex_blend_r = c;
-            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-                ed->world.chunks[i].dirty = true;
-            ed->field->repaint = true;
-            LOOM_ERR("[editor] texture border blend width %.2f cells (full remesh queued)\n", c);
+        ed->tex_blend_r = c;
+        if (c != ed->blend_r_applied && editor_slider_at_rest(ed, ed->blend_slider)) {
+            ed->blend_r_applied = c;
+            editor_queue_full_remesh(ed);
+            LOOM_ERR("[editor] texture border blend width %.2f cells (full remesh queued on grip release)\n", c);
         }
     }
     editor_sync_readouts(ed->texture_node);   /* the BLEND slider's value readout */
@@ -1926,7 +1953,10 @@ static void editor_poll_texture(Editor* restrict ed) {
 
 /** @brief Poll the mesh/tools widget (mesh.scm): SNETS/DCON extractor radio,
  *  the STYLE radio (SMOOTH/STRICT/CRYSTAL), the extraction tunables (NORM h,
- *  WPOW, PROJ — changes queue a full remesh), VIEW cycle, SAVE/LOAD. */
+ *  WPOW, PROJ — a change at rest queues a full remesh), VIEW cycle, SAVE/LOAD.
+ *  The extraction-baked sliders (NORM/WPOW/PROJ) only queue that remesh once the
+ *  grip is RELEASED (field->pressed no longer on the slider) or when set
+ *  programmatically; mid-drag just the live value moves. */
 static void editor_poll_mesh(Editor* restrict ed) {
     /* MESH radio (group 2): SNETS (default) / DCON — a change queues a full
      * remesh with the new extractor via editor_set_extractor */
@@ -1942,33 +1972,39 @@ static void editor_poll_mesh(Editor* restrict ed) {
          * gradient step), so the dirty marking must reach that far or
          * un-remeshed neighbours keep stale border vertices (gaps) */
         ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);
+        /* h is baked into the vertex normals at extraction: while the grip is
+         * held only the live value moves; on release a changed value queues the
+         * full remesh, so the net updates without needing a field edit */
+        if (ed->snets_h != ed->norm_applied && editor_slider_at_rest(ed, ed->norm_slider)) {
+            ed->norm_applied = ed->snets_h;
+            editor_queue_full_remesh(ed);
+            LOOM_ERR("[editor] NORM h %.2f (full remesh queued on grip release)\n", ed->norm_applied);
+        }
     }
     /* WPOW: dcon QEF per-edge sharpness exponent |n.e|^p — baked into the QEF
-     * vertices at extraction, so a change queues a full remesh */
+     * vertices at extraction; same grip-release remesh semantics as NORM */
     if (ed->wpow_slider) {
         const float v = ed->wpow_slider->value[CP_COARSE] + ed->wpow_slider->value[CP_FINE];
         const float c = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
-        if (c != ed->dcon_wpow) {
-            ed->dcon_wpow = c;
-            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-                ed->world.chunks[i].dirty = true;
-            ed->field->repaint = true;
-            LOOM_ERR("[editor] dcon QEF wpow %.2f (full remesh queued)\n", c);
+        ed->dcon_wpow = c;
+        if (c != ed->wpow_applied && editor_slider_at_rest(ed, ed->wpow_slider)) {
+            ed->wpow_applied = c;
+            editor_queue_full_remesh(ed);
+            LOOM_ERR("[editor] dcon QEF wpow %.2f (full remesh queued on grip release)\n", c);
         }
     }
     /* PROJ: snets Newton projection steps (integer count 0..2) — likewise baked
-     * into the vertices at extraction, so a change queues a full remesh */
+     * into the vertices at extraction; same grip-release remesh semantics */
     if (ed->proj_slider) {
         const float v = ed->proj_slider->value[CP_COARSE] + ed->proj_slider->value[CP_FINE];
         int p = (int)floorf(v + 0.5f);
         if (p < 0) p = 0;
         if (p > 2) p = 2;
-        if (p != ed->snets_proj) {
-            ed->snets_proj = p;
-            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-                ed->world.chunks[i].dirty = true;
-            ed->field->repaint = true;
-            LOOM_ERR("[editor] snets proj steps %d (full remesh queued)\n", p);
+        ed->snets_proj = p;
+        if (p != ed->proj_applied && editor_slider_at_rest(ed, ed->proj_slider)) {
+            ed->proj_applied = p;
+            editor_queue_full_remesh(ed);
+            LOOM_ERR("[editor] snets proj steps %d (full remesh queued on grip release)\n", p);
         }
     }
     /* STYLE radio (group 5): SMOOTH (default) / STRICT / CRYSTAL — geometry
@@ -1980,9 +2016,7 @@ static void editor_poll_mesh(Editor* restrict ed) {
                            ? SN_STYLE_CRYSTAL : SN_STYLE_SMOOTH;
         if (want != ed->mesh_style) {
             ed->mesh_style = want;
-            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
-                ed->world.chunks[i].dirty = true;
-            ed->field->repaint = true;
+            editor_queue_full_remesh(ed);   /* discrete click — immediate */
             LOOM_ERR("[editor] mesh style %s (full remesh queued)\n",
                      want == SN_STYLE_STRICT ? "STRICT" : want == SN_STYLE_CRYSTAL ? "CRYSTAL" : "SMOOTH");
         }
@@ -4045,6 +4079,65 @@ static int editor_headless(uint32_t w, uint32_t h) {
         CHECK(ed.dcon_wpow == 0.0f && ed.snets_proj == 0, "WPOW/PROJ restored to 0");
     }
 
+    /* Grip-release semantics for the extraction-baked sliders (NORM/WPOW/PROJ):
+     * while the grip is HELD (field->pressed on the slider) only the live value
+     * moves and NO remesh is queued; on RELEASE a changed value queues the full
+     * remesh — the net updates after the grip is let go, not only on edits.
+     * (Programmatic sets in headless have pressed == NULL, i.e. at rest.) */
+    {
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+        ed.field->pressed = ed.norm_slider;                    /* grip held */
+        editor_set_slider(ed.norm_slider, 1.5f);
+        editor_poll_mesh(&ed);
+        bool any_dirty = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) any_dirty |= ed.world.chunks[i].dirty;
+        CHECK(fabsf(ed.snets_h - 1.5f) < 1e-6f && !any_dirty,
+              "NORM mid-drag: live h=1.5, no remesh while the grip is held");
+        ed.field->pressed = nullptr;                         /* grip released */
+        editor_poll_mesh(&ed);
+        bool all_dirty = ed.world.chunk_count > 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+            all_dirty = ed.world.chunks[i].dirty;
+        CHECK(all_dirty && fabsf(ed.snets_h - 1.5f) < 1e-6f,
+              "NORM on release: full remesh queued");
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+        ed.field->pressed = ed.wpow_slider;
+        editor_set_slider(ed.wpow_slider, 3.0f);
+        editor_poll_mesh(&ed);
+        any_dirty = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) any_dirty |= ed.world.chunks[i].dirty;
+        CHECK(fabsf(ed.dcon_wpow - 3.0f) < 1e-6f && !any_dirty,
+              "WPOW mid-drag: live 3.0, no remesh while the grip is held");
+        ed.field->pressed = nullptr;
+        editor_poll_mesh(&ed);
+        all_dirty = ed.world.chunk_count > 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+            all_dirty = ed.world.chunks[i].dirty;
+        CHECK(all_dirty && fabsf(ed.dcon_wpow - 3.0f) < 1e-6f,
+              "WPOW on release: full remesh queued");
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+        ed.field->pressed = ed.proj_slider;
+        editor_set_slider(ed.proj_slider, 2.0f);
+        editor_poll_mesh(&ed);
+        any_dirty = false;
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) any_dirty |= ed.world.chunks[i].dirty;
+        CHECK(ed.snets_proj == 2 && !any_dirty,
+              "PROJ mid-drag: live 2, no remesh while the grip is held");
+        ed.field->pressed = nullptr;
+        editor_poll_mesh(&ed);
+        all_dirty = ed.world.chunk_count > 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+            all_dirty = ed.world.chunks[i].dirty;
+        CHECK(all_dirty && ed.snets_proj == 2, "PROJ on release: full remesh queued");
+        /* restore defaults (at rest -> each change queues a remesh, harmless here) */
+        editor_set_slider(ed.norm_slider, 0.5f);
+        editor_set_slider(ed.wpow_slider, 0.0f);
+        editor_set_slider(ed.proj_slider, 0.0f);
+        editor_poll_mesh(&ed);
+        CHECK(fabsf(ed.snets_h - 0.5f) < 1e-6f && ed.dcon_wpow == 0.0f && ed.snets_proj == 0,
+              "NORM/WPOW/PROJ restored to defaults");
+    }
+
     /* STYLE radio (group 5, one row 9): SMOOTH default on; switching to
      * STRICT/CRYSTAL updates mesh_style and queues a full remesh */
     {
@@ -5222,6 +5315,28 @@ static int editor_headless(uint32_t w, uint32_t h) {
         editor_poll_texture(&ed);
         CHECK(!ed.tex_blend_on && fabsf(ed.tex_blend_r - 2.0f) < 1e-4f,
               "BLEND off + width 2 polled (on=%d r=%.2f)", (int)ed.tex_blend_on, ed.tex_blend_r);
+        /* mesh-baked slider rule (AGENTS.md #22): mid-drag no remesh, on
+         * release the full remesh queues */
+        {
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+            ed.field->pressed = ed.blend_slider;              /* grip held */
+            editor_set_slider(ed.blend_slider, 0.5f);
+            editor_poll_texture(&ed);
+            bool any_dirty = false;
+            for (uint32_t i = 0; i < ed.world.chunk_count; ++i) any_dirty |= ed.world.chunks[i].dirty;
+            CHECK(fabsf(ed.tex_blend_r - 0.5f) < 1e-4f && !any_dirty,
+                  "BLEND width mid-drag: live 0.5, no remesh while the grip is held");
+            ed.field->pressed = nullptr;                    /* grip released */
+            editor_poll_texture(&ed);
+            bool all_dirty = ed.world.chunk_count > 0;
+            for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+                all_dirty = ed.world.chunks[i].dirty;
+            CHECK(all_dirty && fabsf(ed.tex_blend_r - 0.5f) < 1e-4f,
+                  "BLEND width on release: full remesh queued");
+            editor_set_slider(ed.blend_slider, 2.0f);         /* restore, at rest */
+            editor_poll_texture(&ed);
+            CHECK(fabsf(ed.tex_blend_r - 2.0f) < 1e-4f, "BLEND width restored to 2.0");
+        }
         editor_remesh_dirty(&ed);
         CHECK(fabsf(ed.snctx.tex_blend - 0.0f) < 1e-6f,
               "blend off pushes radius 0 into the extraction scratch (%.2f)", ed.snctx.tex_blend);

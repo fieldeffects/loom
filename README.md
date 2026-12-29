@@ -77,6 +77,12 @@ remesh; the render path never notices. Extraction samples cell **centres**
   flat per-quad facet normals — a faceted gemstone look. All styles are pure
   functions of world samples, so border vertices stay bitwise identical
   (watertightness-tested for both extractors).
+- Mesh-baked **sliders** (mesh panel **NORM**/**WPOW**/**PROJ**, texture panel
+  **BLEND width**) queue their full remesh when the grip is **released** (or
+  the value is set programmatically) — never mid-drag: mid-drag only the live
+  value moves, so dragging never stalls the frame on a remesh; the net updates
+  as soon as you let go. This is a standing rule (AGENTS.md #22), implemented
+  via `editor_slider_at_rest()` + `editor_queue_full_remesh()`.
 - A **primal edge** (two adjacent samples along an axis) that straddles
   iso-zero emits one **quad** joining the 4 dual vertices around it. Winding
   flips by the sign of the first sample, so front faces point out of the
