@@ -57,12 +57,18 @@ remesh; the render path never notices. Extraction samples cell **centres**
   iso-zero it gets one vertex:
   - **Surface Nets** (`editor/snets.h`): the average of its 12-edge
     zero-crossings (linear interpolation — smooth silhouettes, no
-    stair-steps).
+    stair-steps). The mesh panel's **PROJ** slider (0..2, default 0) then
+    Newton-refines that vertex onto the true iso-surface of the trilinear
+    field (`x ← x − f·∇f/|∇f|²`, sampled world-exact, so border vertices
+    stay bitwise identical) — 0 keeps the plain average.
   - **Dual Contouring** (`editor/dcon.h`): the QEF minimiser
     `min Σ (nᵢ·(x−pᵢ))²` over the edge crossings (pᵢ, with nᵢ the field
     gradient at pᵢ), Tikhonov-regularised toward the crossing centroid and
     clamped into the dual cell — sharp edges/corners are reproduced where
-    snets rounds them.
+    snets rounds them. The mesh panel's **WPOW** slider (0..4, default 0)
+    additionally weights each crossing row by `|nᵢ·eᵢ|^WPOW` (edge alignment
+    with its own gradient — the classic sharp-feature weighting); 0 keeps
+    uniform weights.
 - A **primal edge** (two adjacent samples along an axis) that straddles
   iso-zero emits one **quad** joining the 4 dual vertices around it. Winding
   flips by the sign of the first sample, so front faces point out of the

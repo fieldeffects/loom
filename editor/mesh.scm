@@ -17,7 +17,7 @@
  | derives from common.scm (ui-pad, ui-row, ui-gap, ui-btn-h, ui-next-x, …).
  | Row map: 0 VIEW + mode label + VOXWIRE icon square (spans rows 0..1 at the
  | right end), 2 NORM slider, 3..4 SNETS/DCON radio, 5 SAVE/LOAD,
- | 6 VOX OPACITY slider. No magic numbers.
+ | 6 VOX OPACITY slider, 7 WPOW slider, 8 PROJ slider. No magic numbers.
  |
  | Controls (the C host polls these via editor_poll_mesh; see editor.h):
  |   VIEW    — cycles the render views; current mode shows in me-mode-uid
@@ -26,6 +26,11 @@
  |   OPACITY — slider (grip): the wire overlay's alpha, 0..1 (default 0.5)
  |   NORM   — normal gradient step h slider (cells; both extractors)
  |   SNETS / DCON — radio group 2: the iso-extractor; switching = full remesh
+ |   WPOW   — slider (grip): dcon QEF per-edge sharpness exponent |n.e|^p,
+ |             0..4 (default 0 = uniform weights); DCON only; full remesh
+ |   PROJ   — slider (ribbon, a COUNT of Newton refinement steps): snets
+ |             vertex projection onto the trilinear iso-surface, 0..2 (default
+ |             0 = plain crossing average); SNETS only; full remesh
  |   SAVE/LOAD — write/read the volume as a .manifold asset
  | Clicking the panel's BARE FRAME (or a caption) does NOTHING — panel clicks
  | are inert; only clicking a control itself fires it (see editor_press).
@@ -40,6 +45,8 @@
 (define me-dcon-uid    (encode-uid mt-mesh 0 pt-control 6))
 (define me-voxw-uid    (encode-uid mt-mesh 0 pt-control 7))   ; VOXWIRE toggle (hexagon-3d icon)
 (define me-voxo-uid    (encode-uid mt-mesh 0 pt-control 8))   ; VOX OPACITY slider (wire overlay alpha)
+(define me-wpow-uid    (encode-uid mt-mesh 0 pt-control 9))   ; WPOW slider (dcon QEF per-edge weight exponent)
+(define me-proj-uid    (encode-uid mt-mesh 0 pt-control 10))  ; PROJ slider (snets Newton projection steps, 0..2)
 (define me-norm-label-uid (encode-uid mt-mesh 0 pt-text 1))
 (define me-view-cap-uid  (encode-uid mt-mesh 0 pt-text 2))
 (define me-save-cap-uid  (encode-uid mt-mesh 0 pt-text 3))
@@ -48,14 +55,16 @@
 (define me-snets-label-uid (encode-uid mt-mesh 0 pt-text 6))
 (define me-dcon-label-uid  (encode-uid mt-mesh 0 pt-text 7))
 (define me-voxo-label-uid  (encode-uid mt-mesh 0 pt-text 8))
+(define me-wpow-label-uid  (encode-uid mt-mesh 0 pt-text 9))
+(define me-proj-label-uid  (encode-uid mt-mesh 0 pt-text 10))
 
 ;; Content width = the label+slider+readout column (same as the brush
 ;; widget, so the left-docked panels align).
 (define me-content-w (+ ui-label-w ui-gap ui-slider-w ui-gap ui-val-w))
-;; Panel size: height = top of the last row (VOX OPACITY on ui-row 6) + element
+;; Panel size: height = top of the last row (PROJ on ui-row 8) + element
 ;; height + bottom padding.
 (define mesh-width  (+ ui-pad me-content-w ui-pad))
-(define mesh-height (+ (ui-row 6) ui-row-h ui-pad))
+(define mesh-height (+ (ui-row 8) ui-row-h ui-pad))
 (define mesh-anchors ANCHOR_NONE)
 
 ;; Row 0 — the VOXWIRE icon square sits at the right end, spanning rows 0..1
@@ -107,4 +116,14 @@
       ;; Row 6 — VOX OPACITY: wire-overlay alpha 0..1 (an amount of strength ->
       ;; grip slider), default 0.5 = 50% transparent.
       (ui-label-slider mesh-id me-voxo-label-uid me-voxo-uid "OPACITY" (ui-row 6)
-                       ui-slider-w 0.5 0.0 1.0 0.05 0.01))))
+                       ui-slider-w 0.5 0.0 1.0 0.05 0.01)
+      ;; Row 7 — WPOW: dcon QEF per-edge sharpness weight exponent
+      ;; |n.e|^p (how strongly face-piercing edges dominate the QEF ->
+      ;; grip), 0..4, default 0 = uniform weights (bitwise classic).
+      (ui-label-slider mesh-id me-wpow-label-uid me-wpow-uid "WPOW" (ui-row 7)
+                       ui-slider-w 0.0 0.0 4.0 0.5 0.1)
+      ;; Row 8 — PROJ: snets Newton/gradient-projection refinement steps on
+      ;; the crossing-average vertex (a COUNT -> ribbon), 0..2 integer,
+      ;; default 0 = plain crossing average (bitwise classic).
+      (ui-ribbon-label-slider mesh-id me-proj-label-uid me-proj-uid "PROJ" (ui-row 8)
+                       ui-slider-w 0.0 0.0 2.0 1.0 0.0))))

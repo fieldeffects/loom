@@ -767,6 +767,152 @@ static void test_dcon_qef_sharp_edges(void) {
     sfield_free(&f);
 }
 
+/* Trilinear sample of the cell-centred SDF at a world point, reading the
+ * authoritative field directly (mirrors sn_sample_world's math) — used to
+ * measure how far a vertex sits from the interpolated zero set. */
+static float test_trilinear(const SField* f, float wx, float wy, float wz) {
+    const float ux = wx - 0.5f, uy = wy - 0.5f, uz = wz - 0.5f;
+    const int32_t x0 = (int32_t)floorf(ux), y0 = (int32_t)floorf(uy), z0 = (int32_t)floorf(uz);
+    const float tx = ux - (float)x0, ty = uy - (float)y0, tz = uz - (float)z0;
+    const float c000 = sfield_get_sdf(f, x0, y0, z0),         c100 = sfield_get_sdf(f, x0 + 1, y0, z0);
+    const float c010 = sfield_get_sdf(f, x0, y0 + 1, z0),     c110 = sfield_get_sdf(f, x0 + 1, y0 + 1, z0);
+    const float c001 = sfield_get_sdf(f, x0, y0, z0 + 1),     c101 = sfield_get_sdf(f, x0 + 1, y0, z0 + 1);
+    const float c011 = sfield_get_sdf(f, x0, y0 + 1, z0 + 1), c111 = sfield_get_sdf(f, x0 + 1, y0 + 1, z0 + 1);
+    const float cx00 = c000 + (c100 - c000) * tx, cx10 = c010 + (c110 - c010) * tx;
+    const float cx01 = c001 + (c101 - c001) * tx, cx11 = c011 + (c111 - c011) * tx;
+    const float cxy0 = cx00 + (cx10 - cx00) * ty, cxy1 = cx01 + (cx11 - cx01) * ty;
+    return cxy0 + (cxy1 - cxy0) * tz;
+}
+
+/* Max |f(v)| over all mesh vertices, f = the trilinear field the extractor
+ * sees — how far the vertices sit from the interpolated iso-zero. */
+static float max_abs_field_at_verts(const SField* f, const MeshStore* s) {
+    float best = 0.0f;
+    for (uint32_t ci = 0; ci < s->cap; ++ci)
+        for (uint32_t i = 0; i < s->m[ci].vert_count; ++i) {
+            const SNVertex* v = &s->m[ci].v[i];
+            const float a = fabsf(test_trilinear(f, v->px, v->py, v->pz));
+            if (a > best) best = a;
+        }
+    return best;
+}
+
+/* SNETS PROJ (Newton/gradient projection, ctx->proj): proj=0 is the plain
+ * crossing average (default, bitwise); proj=2 must land the vertices ON the
+ * trilinear zero set (max |f(v)| strictly smaller), stay watertight across the
+ * 8-chunk borders, finite, deterministic, and actually differ from proj=0. */
+static void test_snets_proj(void) {
+    printf("[snets] PROJ: Newton projection lands vertices on the iso-zero\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    /* sphere at a chunk corner (32,32,32) crossing all 8 touching chunks */
+    sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);
+
+    MeshStore s0, s2, s2b;
+    mstore_init(&s0, f.chunk, EXT_SNETS);
+    mstore_init(&s2, f.chunk, EXT_SNETS);
+    mstore_init(&s2b, f.chunk, EXT_SNETS);
+    s0.sn.proj = 0;
+    s2.sn.proj = 2;
+    s2b.sn.proj = 2;
+    remesh_all(&f, &s0);
+    remesh_all(&f, &s2);
+    remesh_all(&f, &s2b);
+
+    uint32_t dups0 = 0, dups2 = 0;
+    CHECK(census_open_edges(&f, &s0, &dups0) == 0, "proj=0 watertight (%u dups)", dups0);
+    CHECK(census_open_edges(&f, &s2, &dups2) == 0, "proj=2 watertight across chunk borders (%u dups)", dups2);
+
+    bool finite = true;
+    for (uint32_t ci = 0; ci < s2.cap && finite; ++ci)
+        for (uint32_t i = 0; i < s2.m[ci].vert_count; ++i) {
+            const SNVertex* v = &s2.m[ci].v[i];
+            if (!isfinite(v->px) || !isfinite(v->py) || !isfinite(v->pz) ||
+                !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) { finite = false; break; }
+        }
+    CHECK(finite, "all proj=2 vertices/normals finite");
+
+    /* determinism at proj=2: a second store must be byte-identical */
+    bool identical = s2.cap == s2b.cap;
+    for (uint32_t ci = 0; identical && ci < s2.cap; ++ci)
+        if (s2.m[ci].vert_count != s2b.m[ci].vert_count ||
+            memcmp(s2.m[ci].v, s2b.m[ci].v, (size_t)s2.m[ci].vert_count * sizeof(SNVertex)) != 0)
+            identical = false;
+    CHECK(identical, "proj=2 remesh byte-identical across stores");
+
+    /* proj=2 actually moves the vertices onto the zero set */
+    const float e0 = max_abs_field_at_verts(&f, &s0);
+    const float e2 = max_abs_field_at_verts(&f, &s2);
+    CHECK(e2 < e0, "proj=2 vertices closer to the iso-zero (max |f| %.4f -> %.4f)", e0, e2);
+    bool same = s0.cap == s2.cap;
+    for (uint32_t ci = 0; same && ci < s0.cap; ++ci)
+        if (s0.m[ci].vert_count != s2.m[ci].vert_count ||
+            (s0.m[ci].vert_count != 0 &&
+             memcmp(s0.m[ci].v, s2.m[ci].v, (size_t)s0.m[ci].vert_count * sizeof(SNVertex)) != 0))
+            same = false;
+    CHECK(!same, "proj=2 changes the mesh vs proj=0");
+
+    mstore_free(&s0);
+    mstore_free(&s2);
+    mstore_free(&s2b);
+    sfield_free(&f);
+}
+
+/* DCON WPOW (per-edge sharpness weights |n.e|^p in the QEF, ctx->wpow):
+ * wpow=0 is the uniform QEF (default, bitwise); wpow=4 must stay watertight
+ * across the 8-chunk borders, finite, deterministic, and differ from wpow=0. */
+static void test_dcon_wpow(void) {
+    printf("[dcon ] WPOW: per-edge QEF weights stay watertight + deterministic\n");
+    SField f;
+    sfield_init(&f, 32, (SFCoord){ -64, -64, 0 }, (SFCoord){ 64, 64, 64 });
+    sfield_brush_box(&f, (SFCoord){ 16, 16, 16 }, 4.0f, 4.0f, 4.0f, 0.0f, 3, SFIELD_UNION);
+    sfield_brush_sphere(&f, (SFCoord){ 32, 32, 32 }, 9.0f, 1, SFIELD_UNION);
+
+    MeshStore d0, d4, d4b;
+    mstore_init(&d0, f.chunk, EXT_DCON);
+    mstore_init(&d4, f.chunk, EXT_DCON);
+    mstore_init(&d4b, f.chunk, EXT_DCON);
+    d0.dc.wpow = 0.0f;
+    d4.dc.wpow = 4.0f;
+    d4b.dc.wpow = 4.0f;
+    remesh_all(&f, &d0);
+    remesh_all(&f, &d4);
+    remesh_all(&f, &d4b);
+
+    uint32_t dups0 = 0, dups4 = 0;
+    CHECK(census_open_edges(&f, &d0, &dups0) == 0, "wpow=0 watertight (%u dups)", dups0);
+    CHECK(census_open_edges(&f, &d4, &dups4) == 0, "wpow=4 watertight across chunk borders (%u dups)", dups4);
+
+    bool finite = true;
+    for (uint32_t ci = 0; ci < d4.cap && finite; ++ci)
+        for (uint32_t i = 0; i < d4.m[ci].vert_count; ++i) {
+            const SNVertex* v = &d4.m[ci].v[i];
+            if (!isfinite(v->px) || !isfinite(v->py) || !isfinite(v->pz) ||
+                !isfinite(v->nx) || !isfinite(v->ny) || !isfinite(v->nz)) { finite = false; break; }
+        }
+    CHECK(finite, "all wpow=4 vertices/normals finite");
+
+    bool identical = d4.cap == d4b.cap;
+    for (uint32_t ci = 0; identical && ci < d4.cap; ++ci)
+        if (d4.m[ci].vert_count != d4b.m[ci].vert_count ||
+            memcmp(d4.m[ci].v, d4b.m[ci].v, (size_t)d4.m[ci].vert_count * sizeof(SNVertex)) != 0)
+            identical = false;
+    CHECK(identical, "wpow=4 remesh byte-identical across stores");
+
+    bool same = d0.cap == d4.cap;
+    for (uint32_t ci = 0; same && ci < d0.cap; ++ci)
+        if (d0.m[ci].vert_count != d4.m[ci].vert_count ||
+            (d0.m[ci].vert_count != 0 &&
+             memcmp(d0.m[ci].v, d4.m[ci].v, (size_t)d0.m[ci].vert_count * sizeof(SNVertex)) != 0))
+            same = false;
+    CHECK(!same, "wpow=4 changes the mesh vs wpow=0");
+
+    mstore_free(&d0);
+    mstore_free(&d4);
+    mstore_free(&d4b);
+    sfield_free(&f);
+}
+
 /* A slab filling the WHOLE workspace xy (grid-sized terrain footprint) must
  * mesh with NO vertical side faces at the workspace boundary planes — the
  * camera-facing "walls". (The far-side boundary edges are unowned, so they
@@ -866,6 +1012,8 @@ int main(void) {
     test_multichunk_borders(EXT_SNETS, "snets");
     test_multichunk_borders(EXT_DCON,  "dcon ");
     test_dcon_qef_sharp_edges();
+    test_dcon_wpow();
+    test_snets_proj();
     test_determinism_and_dirty();
     test_plane_roundtrip();
     test_terrain();

@@ -52,10 +52,13 @@
  * solid), never from triangle faces — smooth on smooth fields, exact at
  * sharp field discontinuities.
  *
- * TUNABLES: the iso level (solid = sdf < ctx->iso, default 0) and the
- * gradient step ctx->h (default 0.5) live in SNetsCtx so the host can drive
- * them (editor toolbar ISO / NORM sliders); snets_ctx_init sets the classic
- * defaults, so existing callers are unaffected.
+ * TUNABLES: the iso level (solid = sdf < ctx->iso, default 0), the gradient
+ * step ctx->h (default 0.5) and the projection step count ctx->proj (default
+ * 0) live in SNetsCtx so the host can drive them (editor toolbar ISO / NORM /
+ * PROJ sliders); snets_ctx_init sets the classic defaults, so existing
+ * callers are unaffected. proj > 0 Newton-refines the crossing-average vertex
+ * onto the true iso-surface of the trilinear field (proj = 0 keeps the plain
+ * average bitwise).
  *
  * Header-only, single-translation-unit style like the rest of editor/.
  */
@@ -104,6 +107,8 @@ typedef struct {
     /* tunables (host-driven, e.g. toolbar sliders; defaults = classic snets) */
     float     iso;           ///< iso level: solid = sdf < iso (default 0.0)
     float     h;             ///< normal gradient central-difference step (default 0.5)
+    int       proj;          ///< Newton/gradient-projection refinement steps applied to the
+                             ///< crossing-average vertex (0..2; default 0 = plain average, bitwise)
     float     tex_blend;     ///< texture-border blend radius in cells (0 = hard
                              ///< border; the BLEND width slider in texture.scm)
 } SNetsCtx;
@@ -113,6 +118,7 @@ static inline bool snets_ctx_init(SNetsCtx* restrict c, uint32_t n) {
     c->n = n;
     c->iso = 0.0f;
     c->h = 0.5f;
+    c->proj = 0;
     c->tex_blend = 0.0f;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
@@ -373,6 +379,31 @@ static bool snets_extract(SField* restrict f, uint32_t ci,
                     vx /= (float)crossings;
                     vy /= (float)crossings;
                     vz /= (float)crossings;
+
+                    /* optional Newton/gradient-projection refinement
+                     * (ctx->proj steps): pull the crossing-average vertex
+                     * onto the true iso-surface of the trilinear field with
+                     *   x <- x - f(x) * grad f(x) / |grad f(x)|^2
+                     * sampled WORLD-exact (sn_sample_world), so border
+                     * vertices stay bitwise identical across chunks for any
+                     * proj. proj = 0 skips the loop entirely (bitwise the
+                     * classic snets average). */
+                    {
+                        const int proj = ctx->proj;
+                        const float ph = ctx->h;
+                        for (int it = 0; it < proj; ++it) {
+                            const float f0 = sn_sample_world(f, ctx, c0, vx, vy, vz);
+                            const float qx = sn_sample_world(f, ctx, c0, vx + ph, vy, vz) - sn_sample_world(f, ctx, c0, vx - ph, vy, vz);
+                            const float qy = sn_sample_world(f, ctx, c0, vx, vy + ph, vz) - sn_sample_world(f, ctx, c0, vx, vy - ph, vz);
+                            const float qz = sn_sample_world(f, ctx, c0, vx, vy, vz + ph) - sn_sample_world(f, ctx, c0, vx, vy, vz - ph);
+                            const float gl2 = qx * qx + qy * qy + qz * qz;
+                            if (gl2 < 1e-12f) break;   /* degenerate gradient: stop */
+                            const float s = f0 / gl2;
+                            vx -= s * qx;
+                            vy -= s * qy;
+                            vz -= s * qz;
+                        }
+                    }
 
                     /* gradient normal at the vertex, sampled in WORLD-exact
                      * coordinates (cells outside the halo fall back to the

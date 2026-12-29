@@ -317,7 +317,9 @@ typedef struct {
     uint8_t*    tex_px[EDITOR_TEX_MAX + 1];
     uint32_t    tex_w[EDITOR_TEX_MAX + 1], tex_h[EDITOR_TEX_MAX + 1];
     Entity*     brush_slider;
-    Entity*     norm_slider;                ///< gradient step h slider (shared by both extractors)
+    Entity*     norm_slider;                ///< NORM slider: gradient step h (shared by both extractors)
+    Entity*     wpow_slider;               ///< WPOW slider (mesh widget): dcon QEF per-edge weight exponent 0..4
+    Entity*     proj_slider;               ///< PROJ slider (mesh widget): snets Newton projection steps 0..2
     Entity*     voxo_slider;                ///< VOX OPACITY slider (mesh widget): voxel-wire overlay alpha 0..1
     float       voxw_opacity;               ///< wire overlay opacity 0..1 (default 0.5 = 50%)
     Entity*     view_btn, *save_btn, *load_btn;
@@ -380,6 +382,8 @@ typedef struct {
     SFieldOp    brush_op;
     float       snets_iso;      ///< iso level (solid = sdf < iso); shared by both extractors
     float       snets_h;        ///< normal gradient step h; shared by both extractors
+    int         snets_proj;     ///< snets Newton projection steps 0..2 (0 = plain average); SNetsCtx.proj
+    float       dcon_wpow;      ///< dcon QEF per-edge sharpness exponent |n.e|^p (0 = uniform); DConCtx.wpow
 
     /* per-frame metrics (toolbar stats line) */
     double      remesh_ms;         ///< EMA of dirty-chunk remesh time
@@ -717,6 +721,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
     ed->shape_square_box = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-shape-square-uid"));
     ed->cong_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-cong-uid"));
     ed->norm_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-norm-uid"));
+    ed->wpow_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-wpow-uid"));
+    ed->proj_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-proj-uid"));
     ed->view_btn      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-view-uid"));
     ed->voxw_box      = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxw-uid"));
     ed->voxo_slider   = field_find_entity_by_id(f, editor_s7_uid(ed, "editor-voxo-uid"));
@@ -770,7 +776,8 @@ static void editor_build_ui(Editor* restrict ed, uint32_t w, uint32_t h) {
         !ed->snets_box || !ed->dcon_box ||
         !ed->texture_box || !ed->tex_planar_box || !ed->tex_tri_box ||
         !ed->blend_box || !ed->blend_slider ||
-        !ed->brush_slider || !ed->norm_slider || !ed->freeze_box ||
+        !ed->brush_slider || !ed->norm_slider || !ed->wpow_slider || !ed->proj_slider ||
+        !ed->freeze_box ||
         !ed->shape_circle_box || !ed->shape_square_box || !ed->cong_box ||
         !ed->view_btn || !ed->mode_box || !ed->voxw_box || !ed->voxo_slider ||
         !ed->save_btn || !ed->load_btn ||
@@ -875,6 +882,8 @@ static void editor_world_init(Editor* restrict ed, bool seed_demo) {
     /* extractor tunable defaults (match the toolbar sliders' dv) */
     ed->snets_iso = 0.0f;
     ed->snets_h   = 0.5f;
+    ed->snets_proj = 0;        /* plain crossing average (bitwise classic) */
+    ed->dcon_wpow  = 0.0f;     /* uniform QEF weights (bitwise classic) */
     /* texture-border blend defaults (match texture.scm's BLEND toggle/slider dv) */
     ed->tex_blend_on = false;
     ed->tex_blend_r  = 1.0f;
@@ -1106,8 +1115,10 @@ static void editor_remesh_dirty_impl(Editor* restrict ed, double budget_s) {
      * share the iso level and the normal gradient step) */
     ed->snctx.iso   = ed->snets_iso;
     ed->snctx.h     = ed->snets_h;
+    ed->snctx.proj  = ed->snets_proj;
     ed->dconctx.iso = ed->snets_iso;
     ed->dconctx.h   = ed->snets_h;
+    ed->dconctx.wpow = ed->dcon_wpow;
     /* the blend weight is baked into the vertices at extraction, so the
      * BLEND state goes to the scratch too (0 = off -> hard border) */
     ed->snctx.tex_blend  = ed->tex_blend_on ? ed->tex_blend_r : 0.0f;
@@ -1905,7 +1916,8 @@ static void editor_poll_texture(Editor* restrict ed) {
 }
 
 /** @brief Poll the mesh/tools widget (mesh.scm): SNETS/DCON extractor radio,
- *  NORM gradient step, VIEW cycle, SAVE/LOAD. */
+ *  the extraction tunables (NORM h, WPOW, PROJ — the latter two queue a
+ *  full remesh on change), VIEW cycle, SAVE/LOAD. */
 static void editor_poll_mesh(Editor* restrict ed) {
     /* MESH radio (group 2): SNETS (default) / DCON — a change queues a full
      * remesh with the new extractor via editor_set_extractor */
@@ -1921,6 +1933,34 @@ static void editor_poll_mesh(Editor* restrict ed) {
          * gradient step), so the dirty marking must reach that far or
          * un-remeshed neighbours keep stale border vertices (gaps) */
         ed->world.dirty_halo = 2 + (int)ceilf(ed->snets_h);
+    }
+    /* WPOW: dcon QEF per-edge sharpness exponent |n.e|^p — baked into the QEF
+     * vertices at extraction, so a change queues a full remesh */
+    if (ed->wpow_slider) {
+        const float v = ed->wpow_slider->value[CP_COARSE] + ed->wpow_slider->value[CP_FINE];
+        const float c = v < 0.0f ? 0.0f : (v > 4.0f ? 4.0f : v);
+        if (c != ed->dcon_wpow) {
+            ed->dcon_wpow = c;
+            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+                ed->world.chunks[i].dirty = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] dcon QEF wpow %.2f (full remesh queued)\n", c);
+        }
+    }
+    /* PROJ: snets Newton projection steps (integer count 0..2) — likewise baked
+     * into the vertices at extraction, so a change queues a full remesh */
+    if (ed->proj_slider) {
+        const float v = ed->proj_slider->value[CP_COARSE] + ed->proj_slider->value[CP_FINE];
+        int p = (int)floorf(v + 0.5f);
+        if (p < 0) p = 0;
+        if (p > 2) p = 2;
+        if (p != ed->snets_proj) {
+            ed->snets_proj = p;
+            for (uint32_t i = 0; i < ed->world.chunk_count; ++i)
+                ed->world.chunks[i].dirty = true;
+            ed->field->repaint = true;
+            LOOM_ERR("[editor] snets proj steps %d (full remesh queued)\n", p);
+        }
     }
     if (ed->voxo_slider) {
         /* VOX OPACITY: wire-overlay alpha 0..1 -> 0..255; the viewport's scene
@@ -3941,6 +3981,43 @@ static int editor_headless(uint32_t w, uint32_t h) {
               ed.norm_slider ? (int)(ed.norm_slider->bounds.l - me->at[0].bounds.l) : -1,
               pad + labelw + gap,
               ed.norm_slider ? (int)(ed.norm_slider->bounds.b - ed.norm_slider->bounds.t) : -1, rowh);
+        /* WPOW (row 7) and PROJ (row 8) sliders sit in the same control column */
+        CHECK(ed.wpow_slider && ed.proj_slider && me &&
+              ed.wpow_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 7 * pitch) &&
+              ed.proj_slider->bounds.t - me->at[0].bounds.t == (int32_t)(pad + 8 * pitch) &&
+              ed.wpow_slider->bounds.l == me->at[0].bounds.l + (int32_t)(pad + labelw + gap) &&
+              ed.proj_slider->bounds.l == me->at[0].bounds.l + (int32_t)(pad + labelw + gap),
+              "mesh widget WPOW/PROJ sliders on the grid (wpow t-off=%d proj t-off=%d want %u)",
+              ed.wpow_slider && me ? (int)(ed.wpow_slider->bounds.t - me->at[0].bounds.t) : -1,
+              ed.proj_slider && me ? (int)(ed.proj_slider->bounds.t - me->at[0].bounds.t) : -1,
+              pad + 8 * pitch);
+    }
+
+    /* WPOW/PROJ start on the classic defaults (0 = uniform QEF weights /
+     * plain crossing average, bitwise the pre-feature behavior) and drive
+     * the extraction scratch + queue a full remesh on change */
+    CHECK(ed.wpow_slider && fabsf(editor_slider_val(ed.wpow_slider) - 0.0f) < 1e-6f &&
+          ed.dcon_wpow == 0.0f && ed.dconctx.wpow == 0.0f,
+          "WPOW starts at 0 (slider + ctx)");
+    CHECK(ed.proj_slider && fabsf(editor_slider_val(ed.proj_slider) - 0.0f) < 1e-6f &&
+          ed.snets_proj == 0 && ed.snctx.proj == 0,
+          "PROJ starts at 0 (slider + ctx)");
+    {
+        for (uint32_t i = 0; i < ed.world.chunk_count; ++i) ed.world.chunks[i].dirty = false;
+        editor_set_slider(ed.wpow_slider, 2.0f);
+        editor_poll_mesh(&ed);
+        bool all_dirty = ed.world.chunk_count > 0;
+        for (uint32_t i = 0; i < ed.world.chunk_count && all_dirty; ++i)
+            all_dirty = ed.world.chunks[i].dirty;
+        CHECK(fabsf(ed.dcon_wpow - 2.0f) < 1e-6f && all_dirty,
+              "WPOW slider -> dcon_wpow 2 + full remesh queued");
+        editor_set_slider(ed.proj_slider, 2.0f);
+        editor_poll_mesh(&ed);
+        CHECK(ed.snets_proj == 2, "PROJ slider -> snets_proj 2");
+        editor_set_slider(ed.wpow_slider, 0.0f);
+        editor_set_slider(ed.proj_slider, 0.0f);
+        editor_poll_mesh(&ed);
+        CHECK(ed.dcon_wpow == 0.0f && ed.snets_proj == 0, "WPOW/PROJ restored to 0");
     }
 
     /* tuning table actually drove the host values; texture-index materials 1

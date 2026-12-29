@@ -90,6 +90,8 @@
 (define editor-voxo-uid      me-voxo-uid)
 (define editor-mode-uid      me-mode-uid)
 (define editor-norm-uid      me-norm-uid)
+(define editor-wpow-uid      me-wpow-uid)
+(define editor-proj-uid      me-proj-uid)
 (define editor-save-uid      me-save-uid)
 (define editor-load-uid      me-load-uid)
 (define editor-stats-uid     st-stats-uid)

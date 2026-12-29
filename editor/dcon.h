@@ -48,8 +48,12 @@
  *
  * TUNABLES (host-driven, same meaning as SNetsCtx): iso (default 0) and h
  * (default 0.5) are shared with the NORM/ISO controls; lambda (QEF
- * regularization weight, default 0.01, 0 = raw QEF with centroid fallback)
- * and clamp (default true) are DC-specific.
+ * regularization weight, default 0.01, 0 = raw QEF with centroid fallback),
+ * clamp (default true) and wpow (per-edge sharpness weight exponent, default
+ * 0 = uniform weights) are DC-specific. wpow > 0 weights each crossing row of
+ * the QEF by w = |n.e|^wpow (edge alignment with its own gradient), which
+ * is what makes DC reproduce sharp edges; wpow = 0 keeps every weight at 1,
+ * bitwise the classic uniform QEF.
  *
  * Header-only, single-translation-unit style like the rest of editor/.
  */
@@ -71,8 +75,10 @@ typedef struct {
     /* tunables (host-driven; defaults = classic DC) */
     float     iso;           ///< iso level: solid = sdf < iso (default 0.0)
     float     h;             ///< gradient central-difference step (default 0.5)
-    float     lambda;        ///< QEF Tikhonov weight relative to crossing count (default 0.01; 0 = raw)
+    float     lambda;        ///< QEF Tikhonov weight relative to the (weighted) crossing count (default 0.01; 0 = raw)
     bool      clamp;         ///< clamp the QEF vertex into its dual cell (default true)
+    float     wpow;          ///< per-edge sharpness exponent: each QEF crossing row is weighted
+                             ///< w = |n.e|^wpow (edge/gradient alignment; default 0 = uniform 1)
     float     tex_blend;     ///< texture-border blend radius in cells (0 = hard border; same as SNetsCtx)
 } DConCtx;
 
@@ -83,6 +89,7 @@ static inline bool dcon_ctx_init(DConCtx* restrict c, uint32_t n) {
     c->h = 0.5f;
     c->lambda = 0.01f;
     c->clamp = true;
+    c->wpow = 0.0f;
     const uint32_t g = n + 4;
     c->sdf  = malloc((size_t)g * g * g * sizeof(float));
     c->mat  = malloc((size_t)g * g * g);
@@ -288,11 +295,21 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         {0,1},{0,2},{0,4},{1,3},{1,5},{2,3},{2,6},{3,7},{4,5},{4,6},{5,7},{6,7},
                     };
 
-                    /* QEF accumulation: A = sum n n^T, b = sum n (n.p),
-                     * centroid c = mean(p) as the regularization anchor. */
+                    /* QEF accumulation: A = sum w_e n n^T, b = sum w_e n (n.p),
+                     * centroid c = weighted mean(p) as the regularization
+                     * anchor. Each crossing row is weighted by
+                     * w_e = |n.e|^wpow (ctx->wpow): the edge's alignment with
+                     * its own gradient — the classic sharp-feature weighting
+                     * that makes DC reproduce edges/corners. wpow = 0 leaves
+                     * every w_e at exactly 1.0f, bitwise the classic uniform
+                     * QEF. n is sampled world-exact (dc_gradient), so the
+                     * weights — and hence border vertices — stay bitwise
+                     * identical across chunks for any wpow. */
+                    const float wpow = ctx->wpow;
                     float A[3][3] = { {0,0,0},{0,0,0},{0,0,0} };
                     float b[3] = { 0, 0, 0 };
                     float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+                    float wsum = 0.0f;
                     uint32_t crossings = 0;
                     for (int e = 0; e < 12; ++e) {
                         const float sa = s8[DC_EDGES[e][0]];
@@ -314,24 +331,30 @@ static bool dcon_extract(SField* restrict f, uint32_t ci,
                         if (!dc_gradient(f, ctx, c0, px, py, pz, &nx, &ny, &nz)) {
                             nx = ex; ny = ey; nz = ez;
                         }
-                        A[0][0] += nx * nx; A[0][1] += nx * ny; A[0][2] += nx * nz;
-                        A[1][0] += ny * nx; A[1][1] += ny * ny; A[1][2] += ny * nz;
-                        A[2][0] += nz * nx; A[2][1] += nz * ny; A[2][2] += nz * nz;
+                        /* per-edge sharpness weight (1.0f exactly when
+                         * wpow == 0); a real crossing always has n.e != 0, but
+                         * floor the weight so a degenerate case can never NaN */
+                        float we = wpow != 0.0f ? powf(fabsf(nx * ex + ny * ey + nz * ez), wpow) : 1.0f;
+                        if (we <= 0.0f) we = 1e-6f;
+                        A[0][0] += we * nx * nx; A[0][1] += we * nx * ny; A[0][2] += we * nx * nz;
+                        A[1][0] += we * ny * nx; A[1][1] += we * ny * ny; A[1][2] += we * ny * nz;
+                        A[2][0] += we * nz * nx; A[2][1] += we * nz * ny; A[2][2] += we * nz * nz;
                         const float nd = nx * px + ny * py + nz * pz;
-                        b[0] += nx * nd; b[1] += ny * nd; b[2] += nz * nd;
-                        cx += px; cy += py; cz += pz;
+                        b[0] += we * nx * nd; b[1] += we * ny * nd; b[2] += we * nz * nd;
+                        cx += we * px; cy += we * py; cz += we * pz;
+                        wsum += we;
                         ++crossings;
                     }
                     if (!crossings) continue;
-                    cx /= (float)crossings;
-                    cy /= (float)crossings;
-                    cz /= (float)crossings;
+                    cx /= wsum;
+                    cy /= wsum;
+                    cz /= wsum;
 
                     /* Tikhonov toward the centroid: (A + wI) x = b + w*c,
-                     * w = lambda * crossings (scale-invariant). lambda == 0
+                     * w = lambda * wsum (scale-invariant). lambda == 0
                      * tries the raw QEF first; any failure escalates w. */
                     float vx = cx, vy = cy, vz = cz;
-                    float w = ctx->lambda * (float)crossings;
+                    float w = ctx->lambda * wsum;
                     for (int attempt = 0; attempt < 4; ++attempt) {
                         float A2[3][3];
                         for (int r = 0; r < 3; ++r)
